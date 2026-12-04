@@ -50,8 +50,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
     MAPVK_VK_TO_CHAR, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
     VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F12, VK_F3, VK_F4, VK_F5, VK_F6, VK_HOME, VK_INSERT,
-    VK_LEFT, VK_MENU,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -1539,12 +1538,7 @@ impl Pane {
 
     /// Moves the light in the glass on to now, and keeps its clock running
     /// while anything moves.
-    fn fx(
-        &self,
-        frame: &frame::Frame,
-        at: Option<(usize, usize)>,
-        cell: &CellSize,
-    ) -> Fx {
+    fn fx(&self, frame: &frame::Frame, at: Option<(usize, usize)>, cell: &CellSize) -> Fx {
         let session = self.is_session() && self.console.exit_code().is_none();
         // Where the cursor is parked, drawn or not: agents hide it and draw
         // their own, and a blink would break the glide.

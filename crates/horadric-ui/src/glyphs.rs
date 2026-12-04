@@ -318,7 +318,9 @@ pub fn tab_layout(width: f32, count: usize, shown: usize, scroll: f32) -> TabLay
     let step = |i: usize| if i == shown { wide } else { each };
     let total: f32 = (0..count).map(step).sum();
     // Shares that add up to the room can miss it by a hair.
-    let reach = Some(total - room).filter(|over| *over > 0.01).unwrap_or(0.0);
+    let reach = Some(total - room)
+        .filter(|over| *over > 0.01)
+        .unwrap_or(0.0);
     let scroll = scroll.clamp(0.0, reach);
     let mut at = left - scroll;
     let tabs: Vec<(f32, f32)> = (0..count)
@@ -1863,8 +1865,13 @@ impl GridTarget {
                 seg[0].0 + (seg[1].0 - seg[0].0) * f,
                 seg[0].1 + (seg[1].1 - seg[0].1) * f,
             );
-            self.rt
-                .DrawLine(place(seg[0]), place(end), &self.brush, TAB_RUNE_STROKE, None);
+            self.rt.DrawLine(
+                place(seg[0]),
+                place(end),
+                &self.brush,
+                TAB_RUNE_STROKE,
+                None,
+            );
             left -= l;
         }
     }
@@ -3024,7 +3031,10 @@ mod tests {
         let some = tab_layout(1000.0, 8, 3, 0.0);
         let each = some.tabs[1].0 - some.tabs[0].0;
         assert!(each < TAB_MAX);
-        assert!(some.tabs.iter().all(|&(a, b)| (b - a + TAB_GAP - each).abs() < 0.01));
+        assert!(some
+            .tabs
+            .iter()
+            .all(|&(a, b)| (b - a + TAB_GAP - each).abs() < 0.01));
         assert!(some.crosses.iter().all(Option::is_some));
         assert!(some.forge + TAB_NEW <= 1000.0 - BEZEL - TAB_INSET + 0.01);
 
@@ -3074,7 +3084,9 @@ mod tests {
         assert!((l.reach - (total - room)).abs() < 0.01);
         assert_eq!(l.scroll, 0.0);
         // No tab is ever narrower than the floor.
-        assert!(l.tabs[1..].iter().all(|&(a, b)| (b - a + TAB_GAP - TAB_MIN).abs() < 0.01));
+        assert!(l.tabs[1..]
+            .iter()
+            .all(|&(a, b)| (b - a + TAB_GAP - TAB_MIN).abs() < 0.01));
         // The buttons stay at the strip's end, where the tabs are cut off.
         assert!((l.new - (BEZEL + TAB_INSET + room)).abs() < 0.01);
         assert_eq!(l.view, (BEZEL + TAB_INSET, l.new));
@@ -3089,7 +3101,10 @@ mod tests {
         assert_eq!(tab_layout(width, 20, 0, -50.0).scroll, 0.0);
 
         // A tab cut off by the new tab key is not clicked through it.
-        let cut = l.tabs.iter().position(|&(a, b)| a < l.view.1 && b > l.view.1);
+        let cut = l
+            .tabs
+            .iter()
+            .position(|&(a, b)| a < l.view.1 && b > l.view.1);
         let cut = cut.expect("a tab straddles the end of the view");
         assert_eq!(tab_hit(&l, l.view.1 + 1.0), Some(TabHit::New));
         assert_eq!(tab_hit(&l, l.view.1 - 1.0), Some(TabHit::Tab(cut)));

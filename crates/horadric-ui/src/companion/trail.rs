@@ -327,10 +327,7 @@ fn records(bytes: &[u8]) -> Vec<(u64, &[u8])> {
             i += HEAD + sealed.len();
             continue;
         }
-        let Some(next) = bytes[i + 1..]
-            .windows(MAGIC.len())
-            .position(|w| w == MAGIC)
-        else {
+        let Some(next) = bytes[i + 1..].windows(MAGIC.len()).position(|w| w == MAGIC) else {
             break;
         };
         i += 1 + next;
@@ -642,7 +639,12 @@ mod tests {
         let now = 10_000;
         let entries = [
             entry(now - 720, "OUTLOOK.EXE", "Inbox", ""),
-            entry(now - 30, "msedge.exe", "Offer", "Dear Anna\nThe price is 12"),
+            entry(
+                now - 30,
+                "msedge.exe",
+                "Offer",
+                "Dear Anna\nThe price is 12",
+            ),
         ];
         assert_eq!(
             render(&entries, now, 10_000),

@@ -150,7 +150,10 @@ pub fn stamp(b: &Block) -> u64 {
         } => {
             (request_id, tool, summary, *state as u8).hash(&mut h);
             hash_text(&mut h, shown);
-            suggestions.as_array().is_some_and(|a| !a.is_empty()).hash(&mut h);
+            suggestions
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+                .hash(&mut h);
         }
         Block::Question {
             request_id,
@@ -315,9 +318,9 @@ pub fn block(b: &Block) -> Value {
             let list: Vec<Value> = list
                 .iter()
                 .map(|im| {
-                    let (w, h) = im.size.map_or((Value::Null, Value::Null), |(w, h)| {
-                        (json!(w), json!(h))
-                    });
+                    let (w, h) = im
+                        .size
+                        .map_or((Value::Null, Value::Null), |(w, h)| (json!(w), json!(h)));
                     // Counts only for now: thumbnails come with a decoder.
                     json!({"media": im.media_type, "w": w, "h": h, "thumb": null})
                 })
@@ -999,7 +1002,13 @@ pub fn apply(f: &mut Folio, act: &Act) -> Result<Vec<Typed>, &'static str> {
             }
             return Ok(vec![Typed::Start(f.push_prompt_with_images(text, images))]);
         }
-        Act::Stop => return Ok(if f.busy { vec![Typed::Interrupt] } else { Vec::new() }),
+        Act::Stop => {
+            return Ok(if f.busy {
+                vec![Typed::Interrupt]
+            } else {
+                Vec::new()
+            })
+        }
     };
     // Waiting, yet not the kind of request the command answers.
     line.map(|l| vec![Typed::Write(l)]).ok_or(NOT_WAITING)
@@ -1112,7 +1121,8 @@ mod tests {
             pre_tokens: 1,
             post_tokens: None,
         }));
-        f.blocks.push(Block::Notice(Notice::Info("Heads up\nmore".into())));
+        f.blocks
+            .push(Block::Notice(Notice::Info("Heads up\nmore".into())));
         f.blocks.push(Block::Raw("?".into()));
         let v = of(&f).blocks;
         let types: Vec<&str> = v.iter().map(|b| b["type"].as_str().unwrap()).collect();
@@ -1125,7 +1135,10 @@ mod tests {
         );
         assert_eq!(v[0]["text"], "hello");
         assert!(v[0].get("cut").is_none());
-        assert_eq!(v[1]["list"][0], json!({"media": "image/png", "w": 4, "h": 3, "thumb": null}));
+        assert_eq!(
+            v[1]["list"][0],
+            json!({"media": "image/png", "w": 4, "h": 3, "thumb": null})
+        );
         assert_eq!(v[2]["line"], "Thinking \u{b7} weigh it");
         assert_eq!(v[3]["md"], "**hi**");
         assert_eq!(v[4]["state"], "done");
@@ -1215,7 +1228,8 @@ mod tests {
     fn talk(n: usize, size: usize) -> Folio {
         let mut f = Folio::new();
         for i in 0..n {
-            f.blocks.push(Block::Reply(format!("{i} {}", "x".repeat(size))));
+            f.blocks
+                .push(Block::Reply(format!("{i} {}", "x".repeat(size))));
         }
         f
     }
@@ -1232,7 +1246,10 @@ mod tests {
         let mut sent = Sent::default();
         let ms = sent.messages("s", &of(&f));
         assert_eq!(ms.len(), 1);
-        assert_eq!((ms[0]["seq"].as_u64(), ms[0]["len"].as_u64()), (Some(1), Some(3)));
+        assert_eq!(
+            (ms[0]["seq"].as_u64(), ms[0]["len"].as_u64()),
+            (Some(1), Some(3))
+        );
         assert_eq!(ms[0]["first"], 0);
         assert_eq!(indices(&ms[0]), [0, 1, 2]);
         assert!(sent.messages("s", &of(&f)).is_empty());
@@ -1304,7 +1321,10 @@ mod tests {
             // Every part but the last says more follow.
             let last = n + 1 == ms.len();
             assert_eq!(m.get("more"), (!last).then_some(&json!(true)));
-            assert_eq!((m["len"].as_u64(), m["first"].as_u64()), (Some(12), Some(0)));
+            assert_eq!(
+                (m["len"].as_u64(), m["first"].as_u64()),
+                (Some(12), Some(0))
+            );
             assert_eq!(m["seq"].as_u64(), Some(seq + 1 + n as u64));
             all.extend(indices(m));
         }
@@ -1328,7 +1348,10 @@ mod tests {
         sent.messages("s", &of(&talk(1000, 100)));
         // Cleared, then its history loaded again in one go.
         let ms = sent.messages("s", &of(&talk(0, 0)));
-        assert_eq!((ms[0]["first"].as_u64(), ms[0]["len"].as_u64()), (Some(0), Some(0)));
+        assert_eq!(
+            (ms[0]["first"].as_u64(), ms[0]["len"].as_u64()),
+            (Some(0), Some(0))
+        );
         let ms = sent.messages("s", &of(&talk(1000, 100)));
         assert_eq!(ms.len(), 1);
         assert_eq!(ms[0]["first"], 800);
@@ -1342,7 +1365,10 @@ mod tests {
         let mut sent = Sent::default();
         sent.messages("s", &of(&talk(0, 0)));
         let ms = sent.messages("s", &of(&talk(3, 10)));
-        assert_eq!((ms[0]["first"].as_u64(), indices(&ms[0])), (Some(0), vec![0, 1, 2]));
+        assert_eq!(
+            (ms[0]["first"].as_u64(), indices(&ms[0])),
+            (Some(0), vec![0, 1, 2])
+        );
     }
 
     #[test]
@@ -1404,7 +1430,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let acts = apply(&mut f, &a).unwrap();
-        assert!(matches!(&acts[..], [Typed::Write(l)] if l.contains("allow") && !l.contains("updatedPermissions")));
+        assert!(
+            matches!(&acts[..], [Typed::Write(l)] if l.contains("allow") && !l.contains("updatedPermissions"))
+        );
     }
 
     #[test]
@@ -1434,10 +1462,17 @@ mod tests {
     #[test]
     fn a_send_starts_a_turn_or_folds_into_the_one_running_and_stop_interrupts() {
         let mut f = Folio::new();
-        let send = act(&json!({"t": "folio_send", "text": "fix it"})).unwrap().unwrap();
-        assert!(matches!(&apply(&mut f, &send).unwrap()[..], [Typed::Start(_)]));
+        let send = act(&json!({"t": "folio_send", "text": "fix it"}))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &apply(&mut f, &send).unwrap()[..],
+            [Typed::Start(_)]
+        ));
         assert!(f.busy);
-        assert!(matches!(&apply(&mut f, &send).unwrap()[..], [Typed::Write(l)] if l.contains("next")));
+        assert!(
+            matches!(&apply(&mut f, &send).unwrap()[..], [Typed::Write(l)] if l.contains("next"))
+        );
         assert_eq!(f.queued.len(), 1);
         let stop = act(&json!({"t": "folio_stop"})).unwrap().unwrap();
         assert_eq!(apply(&mut f, &stop).unwrap(), [Typed::Interrupt]);
@@ -1475,7 +1510,9 @@ mod tests {
         let a = act(&json!({"t": "folio_plan", "req": "p", "do": "approve_edits"}))
             .unwrap()
             .unwrap();
-        assert!(matches!(&apply(&mut f, &a).unwrap()[..], [Typed::Write(l)] if l.contains("acceptEdits")));
+        assert!(
+            matches!(&apply(&mut f, &a).unwrap()[..], [Typed::Write(l)] if l.contains("acceptEdits"))
+        );
         let mut f = Folio::new();
         f.blocks.push(Block::Question {
             request_id: "q".into(),
@@ -1490,7 +1527,9 @@ mod tests {
         let no = act(&json!({"t": "folio_pick", "req": "q", "decline": true}))
             .unwrap()
             .unwrap();
-        assert!(matches!(&apply(&mut f, &no).unwrap()[..], [Typed::Write(l)] if l.contains("deny")));
+        assert!(
+            matches!(&apply(&mut f, &no).unwrap()[..], [Typed::Write(l)] if l.contains("deny"))
+        );
         assert_eq!(apply(&mut f, &pick), Err(NOT_WAITING));
     }
 }

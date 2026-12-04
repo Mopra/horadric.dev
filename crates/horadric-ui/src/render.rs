@@ -1817,10 +1817,27 @@ impl Painter<'_> {
         let y = r.y + r.h / 2.0;
         let line = theme::text_dim().with_alpha(0.25);
         let (from, to) = (r.x + INNER_PAD, r.right() - INNER_PAD);
-        self.fill_rounded(&Rect::new(from, y - 0.5, left - apart - from, 1.0), 0.0, line);
-        self.fill_rounded(&Rect::new(right + apart, y - 0.5, to - right - apart, 1.0), 0.0, line);
-        let chevron = if scene.lower_hidden { '\u{E70D}' } else { '\u{E70E}' };
-        self.icon(&gpu.icon_small, ink, chevron, Rect::new(left, r.y, glyph_w, r.h));
+        self.fill_rounded(
+            &Rect::new(from, y - 0.5, left - apart - from, 1.0),
+            0.0,
+            line,
+        );
+        self.fill_rounded(
+            &Rect::new(right + apart, y - 0.5, to - right - apart, 1.0),
+            0.0,
+            line,
+        );
+        let chevron = if scene.lower_hidden {
+            '\u{E70D}'
+        } else {
+            '\u{E70E}'
+        };
+        self.icon(
+            &gpu.icon_small,
+            ink,
+            chevron,
+            Rect::new(left, r.y, glyph_w, r.h),
+        );
         if scene.quests_call {
             self.quest_mark(gpu, &Rect::new(left + glyph_w, r.y, call_w, r.h));
         }

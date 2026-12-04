@@ -2586,7 +2586,10 @@ mod tests {
         assert_eq!(keys[4].value, "Ctrl+Space");
         assert_eq!(keys[0].control, Control::Button);
         assert_eq!(keys[NOTE].control, Control::Note);
-        assert_eq!(keys[NOTE].value, "Click a shortcut, then press its new keys");
+        assert_eq!(
+            keys[NOTE].value,
+            "Click a shortcut, then press its new keys"
+        );
         v.listening = Some(Action::Listen);
         let keys = lines(Section::Keys, &v);
         assert_eq!(keys[1].value, "Press the keys\u{2026}");
@@ -2621,7 +2624,10 @@ mod tests {
         v.keys[1].live = false;
         let keys = lines(Section::Keys, &v);
         assert_eq!(keys[1].value, "Ctrl+Alt+Home, taken");
-        assert_eq!(keys[hotkey::COUNT].value, "Ctrl+Alt+Home is taken by another program");
+        assert_eq!(
+            keys[hotkey::COUNT].value,
+            "Ctrl+Alt+Home is taken by another program"
+        );
     }
 
     #[test]

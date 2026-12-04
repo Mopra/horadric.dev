@@ -141,8 +141,6 @@ pub fn calm(x: f32, (cx, cw): (f32, f32)) -> f32 {
     CALM + (1.0 - CALM) * smooth
 }
 
-
-
 /// A subagent's folded line with its model after its type, as the open
 /// lane's header names it: "Explore · haiku · 4 tool uses".
 pub fn with_model(line: String, lane: &Lane, model: &str) -> String {
@@ -160,7 +158,6 @@ pub fn with_model(line: String, lane: &Lane, model: &str) -> String {
         None => format!("{line} \u{b7} {model}"),
     }
 }
-
 
 /// Whether fetched text reads as markdown rather than plain words: a
 /// heading, a list, a fence, a quote or a link among its first lines.
@@ -180,7 +177,6 @@ pub fn looks_like_markdown(text: &str) -> bool {
     }
     marks >= 2
 }
-
 
 /// What an answered or lapsed ask's card says where its buttons were.
 pub fn ask_said(state: AskState) -> &'static str {
@@ -233,7 +229,6 @@ pub fn clip(r: &Rect, to: &Rect) -> Option<Rect> {
     let (right, bottom) = (r.right().min(to.right()), r.bottom().min(to.bottom()));
     (right > x && bottom > y).then(|| Rect::new(x, y, right - x, bottom - y))
 }
-
 
 /// What the composer holds, as a prompt to send, or None when it says
 /// nothing.
@@ -580,5 +575,4 @@ mod tests {
         assert!(!looks_like_markdown("Just a plain answer.\nOn two lines."));
         assert!(!looks_like_markdown("#hashtag\n2024. A year."));
     }
-
 }

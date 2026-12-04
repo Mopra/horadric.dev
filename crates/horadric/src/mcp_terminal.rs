@@ -115,7 +115,10 @@ mod tests {
         assert_eq!(a[0]["text"], "ready on http://localhost:3000");
         assert!(call("forge_open", &json!({}), &mut app).is_none());
         let sent = sent.borrow();
-        assert_eq!(sent[0], json!({ "op": "terminal_open", "command": "npm run dev" }));
+        assert_eq!(
+            sent[0],
+            json!({ "op": "terminal_open", "command": "npm run dev" })
+        );
         assert_eq!(sent[1]["id"], "agent-terminal-7");
         assert_eq!(sent[1]["lines"], 5);
     }

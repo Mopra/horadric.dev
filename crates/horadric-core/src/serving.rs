@@ -2129,19 +2129,40 @@ mod tests {
             ..Fake::default()
         };
         let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "folio": 1}));
-        let msgs = say(&mut server, &mut serve, 1, json!({"t": "watch", "id": "s1"}), 0);
+        let msgs = say(
+            &mut server,
+            &mut serve,
+            1,
+            json!({"t": "watch", "id": "s1"}),
+            0,
+        );
         assert!(of(&msgs, "screen").is_empty());
         let folio = of(&msgs, "folio");
         assert_eq!(folio[0]["seq"], 1);
-        assert_eq!(folio[0]["blocks"][0], json!({"i": 0, "type": "reply", "md": "hi"}));
+        assert_eq!(
+            folio[0]["blocks"][0],
+            json!({"i": 0, "type": "reply", "md": "hi"})
+        );
         // Nothing changed, nothing sent; a sync starts over.
         server.looked = None;
         assert!(of(&sent(server.tick(&mut serve)), "folio").is_empty());
-        let msgs = say(&mut server, &mut serve, 2, json!({"t": "folio_sync", "id": "s1"}), 0);
+        let msgs = say(
+            &mut server,
+            &mut serve,
+            2,
+            json!({"t": "folio_sync", "id": "s1"}),
+            0,
+        );
         assert_eq!(of(&msgs, "folio")[0]["seq"], 1);
         // A page that never said folio is served the screen.
         let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello"}));
-        let msgs = say(&mut server, &mut serve, 1, json!({"t": "watch", "id": "s1"}), 0);
+        let msgs = say(
+            &mut server,
+            &mut serve,
+            1,
+            json!({"t": "watch", "id": "s1"}),
+            0,
+        );
         assert_eq!(of(&msgs, "screen").len(), 1);
         assert!(of(&msgs, "folio").is_empty());
     }
@@ -2157,7 +2178,13 @@ mod tests {
         let error = |msgs: &[Value]| of(msgs, "error")[0]["text"].clone();
         let msgs = say(&mut server, &mut serve, 1, more("s1"), 0);
         assert_eq!(error(&msgs), wire::NOT_WATCHED);
-        say(&mut server, &mut serve, 2, json!({"t": "watch", "id": "s1"}), 0);
+        say(
+            &mut server,
+            &mut serve,
+            2,
+            json!({"t": "watch", "id": "s1"}),
+            0,
+        );
         let msgs = say(&mut server, &mut serve, 3, more("s1"), 0);
         assert_eq!(
             of(&msgs, "folio_done")[0],
@@ -2180,7 +2207,13 @@ mod tests {
             ..Fake::default()
         };
         let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "folio": 1}));
-        say(&mut server, &mut serve, 1, json!({"t": "watch", "id": "s1"}), 0);
+        say(
+            &mut server,
+            &mut serve,
+            1,
+            json!({"t": "watch", "id": "s1"}),
+            0,
+        );
         let mut look = |serve: &mut Fake| {
             server.looked = None;
             sent(server.tick(serve))
@@ -2204,13 +2237,25 @@ mod tests {
         let now = server.heard(1, "viewer", &stop, 0, || unreachable!());
         assert_eq!(now[0]["text"], VIEW_ONLY);
         let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "folio": 1}));
-        let msgs = say(&mut server, &mut serve, 1, json!({"t": "folio_stop", "id": "s1"}), 0);
+        let msgs = say(
+            &mut server,
+            &mut serve,
+            1,
+            json!({"t": "folio_stop", "id": "s1"}),
+            0,
+        );
         assert_eq!(
             of(&msgs, "folio_done")[0],
             &json!({"t": "folio_done", "id": "s1", "for": "folio_stop"})
         );
         assert_eq!(serve.acted, [("s1".to_string(), Act::Stop)]);
-        let msgs = say(&mut server, &mut serve, 2, json!({"t": "folio_stop", "id": "p1"}), 0);
+        let msgs = say(
+            &mut server,
+            &mut serve,
+            2,
+            json!({"t": "folio_stop", "id": "p1"}),
+            0,
+        );
         assert_eq!(of(&msgs, "error")[0]["text"], wire::NOT_RUNNING);
         let bad = json!({"t": "folio_send", "id": "s1", "images": [{"media": "image/png", "data": "eA=="}]});
         let msgs = say(&mut server, &mut serve, 3, bad, 0);

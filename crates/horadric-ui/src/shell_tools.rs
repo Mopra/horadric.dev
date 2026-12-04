@@ -85,7 +85,8 @@ impl App {
             .unwrap_or_default();
         open.retain(|(id, _)| (self.consoles.get(id)).is_some_and(|c| c.exit_code().is_none()));
         let listed = || {
-            let all: Vec<String> = (open.iter().map(|(id, name)| format!("{id} ({name})"))).collect();
+            let all: Vec<String> =
+                (open.iter().map(|(id, name)| format!("{id} ({name})"))).collect();
             all.join(", ")
         };
         match id {

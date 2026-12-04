@@ -109,11 +109,9 @@ mod caption;
 #[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
-mod contextpanel;
-#[cfg(windows)]
-pub mod explorer;
-#[cfg(windows)]
 mod console;
+#[cfg(windows)]
+mod contextpanel;
 #[cfg(windows)]
 pub mod credential;
 #[cfg(windows)]
@@ -122,6 +120,8 @@ mod dialog;
 mod dictate;
 #[cfg(windows)]
 pub mod discord;
+#[cfg(windows)]
+pub mod explorer;
 #[cfg(windows)]
 mod haiku;
 #[cfg(windows)]
@@ -170,9 +170,15 @@ mod link_interop;
 #[cfg(windows)]
 pub use horadric_memory::service as memory;
 #[cfg(windows)]
-mod folio;
+pub mod companion;
 #[cfg(windows)]
-mod folio_session;
+pub mod desk;
+#[cfg(windows)]
+mod favicon;
+#[cfg(windows)]
+mod finder;
+#[cfg(windows)]
+mod folio;
 #[cfg(windows)]
 mod folio_cli;
 #[cfg(windows)]
@@ -180,7 +186,11 @@ mod folio_review;
 #[cfg(windows)]
 mod folio_rewind;
 #[cfg(windows)]
+mod folio_session;
+#[cfg(windows)]
 mod folio_slash;
+#[cfg(windows)]
+mod light;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
@@ -207,12 +217,6 @@ mod project;
 #[cfg(windows)]
 mod questlog;
 #[cfg(windows)]
-pub mod desk;
-#[cfg(windows)]
-pub mod companion;
-#[cfg(windows)]
-mod light;
-#[cfg(windows)]
 mod quests;
 #[cfg(windows)]
 mod recent;
@@ -234,14 +238,6 @@ mod snapping;
 mod sound;
 #[cfg(windows)]
 mod start;
-#[cfg(windows)]
-pub mod town;
-#[cfg(windows)]
-mod town_settings;
-#[cfg(windows)]
-mod favicon;
-#[cfg(windows)]
-mod finder;
 mod store;
 #[cfg(windows)]
 mod suggest;
@@ -253,6 +249,10 @@ mod terminal;
 mod tip;
 #[cfg(windows)]
 mod toast;
+#[cfg(windows)]
+pub mod town;
+#[cfg(windows)]
+mod town_settings;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]

@@ -497,7 +497,13 @@ fn write_tree(top: &Path) -> Result<String, String> {
 /// `node_modules` installed before its `.gitignore` line) stayed in every
 /// later one, and each turn hashed and stored it again.
 fn drop_ignored(top: &Path, env: &[(&str, std::ffi::OsString)]) -> Result<(), String> {
-    let listed = ["ls-files", "-z", "--cached", "--ignored", "--exclude-standard"];
+    let listed = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--ignored",
+        "--exclude-standard",
+    ];
     let ignored = git(top, &listed, env, None)?;
     if ignored.is_empty() {
         return Ok(());
@@ -829,21 +835,36 @@ mod tests {
     fn what_is_ignored_later_leaves_the_next_snapshot() {
         let dir = repo();
         fs::create_dir_all(dir.join("junk")).unwrap();
-        fs::write(dir.join("junk/big.bin"), "x
-").unwrap();
-        fs::write(dir.join("kept.txt"), "one
-").unwrap();
+        fs::write(
+            dir.join("junk/big.bin"),
+            "x
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("kept.txt"),
+            "one
+",
+        )
+        .unwrap();
         let files = |tree: &str| {
             let names = ["ls-tree", "-r", "--name-only", tree];
             text(git(&dir, &names, &[], None).unwrap())
         };
         let before = write_tree(&dir).unwrap();
         assert!(files(&before).contains("junk/big.bin"));
-        fs::write(dir.join(".gitignore"), "junk/
-").unwrap();
+        fs::write(
+            dir.join(".gitignore"),
+            "junk/
+",
+        )
+        .unwrap();
         let after = write_tree(&dir).unwrap();
-        assert_eq!(files(&after), ".gitignore
-kept.txt");
+        assert_eq!(
+            files(&after),
+            ".gitignore
+kept.txt"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -30,10 +30,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
     UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HeaderItemControlTypeId,
     UIA_HyperlinkControlTypeId, UIA_IsPasswordPropertyId, UIA_IsTextPatternAvailablePropertyId,
-    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
-    UIA_NamePropertyId, UIA_ScrollBarControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TextControlTypeId, UIA_TextPatternId, UIA_TitleBarControlTypeId, UIA_ToolTipControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValueValuePropertyId, UIA_CONTROLTYPE_ID, UIA_PROPERTY_ID,
+    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_NamePropertyId,
+    UIA_ScrollBarControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId,
+    UIA_TitleBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeItemControlTypeId,
+    UIA_ValueValuePropertyId, UIA_CONTROLTYPE_ID, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
@@ -424,7 +424,10 @@ mod tests {
     #[test]
     fn tidy_makes_lines_plain() {
         assert_eq!(
-            tidy("Dear Anna\r\n\r\n\r\n\r\nThe price\u{FFFC} is 12  \rBye\n\n", 1_000),
+            tidy(
+                "Dear Anna\r\n\r\n\r\n\r\nThe price\u{FFFC} is 12  \rBye\n\n",
+                1_000
+            ),
             "Dear Anna\n\nThe price is 12\nBye"
         );
         assert_eq!(tidy("\n\n  \n", 1_000), "");
@@ -450,7 +453,10 @@ mod tests {
         got.piece("Anna, Offer, Monday", None);
         got.piece("  ", None);
         got.piece("Bo, Meeting, Tuesday", None);
-        assert_eq!(got.text, "Inbox\nAnna, Offer, Monday\nBo, Meeting, Tuesday\n");
+        assert_eq!(
+            got.text,
+            "Inbox\nAnna, Offer, Monday\nBo, Meeting, Tuesday\n"
+        );
     }
 
     #[test]

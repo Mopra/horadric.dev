@@ -240,9 +240,7 @@ pub(crate) fn begin() {
     let now = crate::app::unix_now();
     let read = std::thread::Builder::new()
         .name("trail-taken".into())
-        .spawn(move || {
-            trail::render(&trail::recent(TAKEN_MINUTES, now), now, TAKEN_CHARS)
-        });
+        .spawn(move || trail::render(&trail::recent(TAKEN_MINUTES, now), now, TAKEN_CHARS));
     let Ok(trail) = read else { return };
     *TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Taken { front, trail });
 }
@@ -274,13 +272,10 @@ pub(crate) fn said(words: Option<String>) {
     let hand_on = move || {
         let trail = taken.trail.join().unwrap_or_default();
         let prompt = prompt(&instruction, &taken.front, &trail);
-        READY
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Ready {
-                instruction,
-                prompt,
-            });
+        READY.lock().unwrap_or_else(|e| e.into_inner()).push(Ready {
+            instruction,
+            prompt,
+        });
         crate::app::wake();
     };
     if std::thread::Builder::new()

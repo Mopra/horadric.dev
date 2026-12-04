@@ -15,8 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, HWND, WAIT_ABANDONED, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, HWND, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_SWITCHDESKTOP,
@@ -32,9 +31,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINF
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowExW, GetForegroundWindow, GetMessageW, GetWindowTextW,
     GetWindowThreadProcessId, SetTimer, SystemParametersInfoW, CHILDID_SELF,
-    EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW,
-    SPI_GETSCREENSAVERRUNNING, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_TIMER,
+    EVENT_OBJECT_NAMECHANGE, EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW, SPI_GETSCREENSAVERRUNNING,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_TIMER,
 };
 
 use super::{never, read, trail};
@@ -245,7 +243,8 @@ unsafe extern "system" fn on_event(
 ) {
     // Names change all over a program: every label and list row. Only
     // the window's own name is its title.
-    if event == EVENT_OBJECT_NAMECHANGE && (object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32)
+    if event == EVENT_OBJECT_NAMECHANGE
+        && (object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32)
     {
         return;
     }
@@ -611,7 +610,9 @@ fn file_name(path: &str) -> String {
 /// minutes, so the human can see what is kept of their work.
 fn show(minutes: Option<&String>) -> Result<(), String> {
     let minutes = match minutes {
-        Some(m) => m.parse().map_err(|_| format!("{m} is not a number of minutes"))?,
+        Some(m) => m
+            .parse()
+            .map_err(|_| format!("{m} is not a number of minutes"))?,
         None => 15,
     };
     let now = std::time::SystemTime::now()
@@ -787,7 +788,10 @@ mod tests {
             ..clock(now)
         };
         // Nothing done since: not at the next tick, and not ever.
-        assert!(!due(&spinning(read_at + u64::from(TICK_MS), read_at - 1_000)));
+        assert!(!due(&spinning(
+            read_at + u64::from(TICK_MS),
+            read_at - 1_000
+        )));
         assert!(!due(&spinning(read_at + 10 * AGAIN_MS, read_at - 1_000)));
         // The human works on: again only as often as any window.
         let typed = read_at + 200;

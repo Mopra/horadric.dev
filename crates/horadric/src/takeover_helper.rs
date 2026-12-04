@@ -1392,7 +1392,11 @@ impl Gate {
             Bypassing::AskBypass { claim, until } => (claim, until),
         };
         // Held after nobody answered: the question it holds says so.
-        if self.refused.left(&(), Question::Risky, Instant::now()).is_some() {
+        if self
+            .refused
+            .left(&(), Question::Risky, Instant::now())
+            .is_some()
+        {
             return Ok(false);
         }
         let shown = clock_after(local_seconds(), until.saturating_sub(now));

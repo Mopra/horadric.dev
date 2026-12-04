@@ -327,9 +327,10 @@ fn serves_http(name: &str, port: Option<&str>) -> bool {
     };
     // Every label a real one, so a question that ends in ".local" stays a
     // search.
-    let kept = [".localhost", ".local", ".test"]
-        .iter()
-        .any(|end| name.strip_suffix(end).is_some_and(|rest| rest.split('.').all(label)));
+    let kept = [".localhost", ".local", ".test"].iter().any(|end| {
+        name.strip_suffix(end)
+            .is_some_and(|rest| rest.split('.').all(label))
+    });
     let numbered = port.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
     kept || (label(&name) && numbered)
 }
@@ -338,10 +339,8 @@ fn serves_http(name: &str, port: Option<&str>) -> bool {
 /// address of it: taken for a host it would be `https://C:\x`.
 fn file_address(typed: &str) -> Option<String> {
     let b = typed.as_bytes();
-    let drive = b.len() >= 3
-        && b[0].is_ascii_alphabetic()
-        && b[1] == b':'
-        && matches!(b[2], b'\\' | b'/');
+    let drive =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
     if !drive {
         return None;
     }
@@ -983,17 +982,33 @@ mod tests {
             http(typed);
         }
         // Just outside them.
-        for typed in ["11.0.0.1", "172.15.0.1", "172.32.0.1", "192.169.1.1", "8.8.8.8:53"] {
+        for typed in [
+            "11.0.0.1",
+            "172.15.0.1",
+            "172.32.0.1",
+            "192.169.1.1",
+            "8.8.8.8:53",
+        ] {
             https(typed);
         }
         // The names kept for local use.
-        for typed in ["app.localhost:3000", "nas.local", "printer.local/jobs", "my.site.test:8080"] {
+        for typed in [
+            "app.localhost:3000",
+            "nas.local",
+            "printer.local/jobs",
+            "my.site.test:8080",
+        ] {
             http(typed);
         }
         // A name with a port and no dot is a machine next door.
         http("devbox:8080");
         http("my-nas:5000/login");
-        for typed in ["example.com:8080", "local.example.com", "latest", "contest.com"] {
+        for typed in [
+            "example.com:8080",
+            "local.example.com",
+            "latest",
+            "contest.com",
+        ] {
             assert_ne!(address(typed), Some(format!("http://{typed}")), "{typed}");
         }
         https("example.com:8080");
@@ -1085,7 +1100,10 @@ mod tests {
         assert_eq!(pick_tab(&[None], 0, true, true, "a", true), Pick::New);
         assert_eq!(pick_tab(&[None], 0, true, true, "a", false), Pick::At(0));
         // Its own tab is its own whatever the user types.
-        assert_eq!(pick_tab(&[Some("a")], 0, true, true, "a", true), Pick::At(0));
+        assert_eq!(
+            pick_tab(&[Some("a")], 0, true, true, "a", true),
+            Pick::At(0)
+        );
     }
 
     #[test]
@@ -1129,7 +1147,12 @@ mod tests {
         let now = at(4, 2, 7);
         assert!(same_page(&Aim::Ref, Some(now), now, false).is_ok());
         // No snapshot, another tab shown, a navigation, a later snapshot.
-        for seen in [None, Some(at(5, 2, 7)), Some(at(4, 1, 7)), Some(at(4, 2, 6))] {
+        for seen in [
+            None,
+            Some(at(5, 2, 7)),
+            Some(at(4, 1, 7)),
+            Some(at(4, 2, 6)),
+        ] {
             let said = same_page(&Aim::Ref, seen, now, true).unwrap_err();
             assert!(said.contains("browser_snapshot"), "{said}");
         }

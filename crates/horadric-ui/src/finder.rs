@@ -1055,11 +1055,14 @@ impl List {
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
-                let clicked = self.hit(lparam).and_then(|i| self.found.borrow().get(i).cloned());
+                let clicked = self
+                    .hit(lparam)
+                    .and_then(|i| self.found.borrow().get(i).cloned());
                 if let Some(f) = clicked {
                     *self.clicked.borrow_mut() = Some(f);
                     unsafe {
-                        let _ = PostMessageW(Some(self.owner), WM_FINDER_PICK, WPARAM(0), LPARAM(0));
+                        let _ =
+                            PostMessageW(Some(self.owner), WM_FINDER_PICK, WPARAM(0), LPARAM(0));
                     }
                 }
                 Some(LRESULT(0))

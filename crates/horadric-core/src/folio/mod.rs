@@ -2652,7 +2652,11 @@ fn failure(v: &Value) -> String {
     if !errors.is_empty() {
         return errors.join(" ");
     }
-    if let Some(text) = v["result"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some(text) = v["result"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
         return text.to_string();
     }
     match v["subtype"].as_str().unwrap_or_default() {
@@ -4153,7 +4157,10 @@ mod tests {
         let mut f = Folio::new();
         f.push_prompt("p");
         f.feed(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Tool crashed"]}"#);
-        assert_eq!(notices(&f), [&Notice::Info("The turn failed: Tool crashed".into())]);
+        assert_eq!(
+            notices(&f),
+            [&Notice::Info("The turn failed: Tool crashed".into())]
+        );
         f.push_prompt("again");
         f.feed(r#"{"type":"result","subtype":"error_max_turns","is_error":true}"#);
         assert_eq!(notices(&f).len(), 2);

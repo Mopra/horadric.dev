@@ -297,8 +297,7 @@ impl App {
                          human a text.",
                     ));
                 }
-                let Some(text) = call.body["text"].as_str().filter(|t| !t.trim().is_empty())
-                else {
+                let Some(text) = call.body["text"].as_str().filter(|t| !t.trim().is_empty()) else {
                     return call.reply.send(error("say what to offer: text"));
                 };
                 if let Err(why) = takeover::offer(text) {
@@ -357,14 +356,14 @@ impl App {
                     })
                 });
             match started {
-                Ok(_) => self.toasts.show(
-                    Kind::Info,
-                    "The companion took it over",
-                    &ready.instruction,
-                ),
-                Err(e) => self
-                    .toasts
-                    .show(Kind::Failed, "The companion could not take it over", &e),
+                Ok(_) => {
+                    self.toasts
+                        .show(Kind::Info, "The companion took it over", &ready.instruction)
+                }
+                Err(e) => {
+                    self.toasts
+                        .show(Kind::Failed, "The companion could not take it over", &e)
+                }
             }
         }
     }

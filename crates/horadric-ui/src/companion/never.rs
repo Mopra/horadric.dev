@@ -149,7 +149,8 @@ pub fn listed(program: &str, title: &str) -> bool {
         // seen at the next question, not missed.
         *kept = Some((modified, list));
     }
-    kept.as_ref().is_some_and(|(_, list)| list.hit(program, title))
+    kept.as_ref()
+        .is_some_and(|(_, list)| list.hit(program, title))
 }
 
 fn start(path: &std::path::Path) {
@@ -226,9 +227,7 @@ mod tests {
 
     #[test]
     fn the_list_names_programs_and_pieces_of_titles() {
-        let list = List::parse(
-            "# my own\n\n  Signal.exe  \nteams\nOnline Banking\n#notepad.exe\n",
-        );
+        let list = List::parse("# my own\n\n  Signal.exe  \nteams\nOnline Banking\n#notepad.exe\n");
         assert_eq!(
             list,
             List(vec![

@@ -19,8 +19,8 @@ use crate::board::{Board, Ink};
 pub(crate) mod runner;
 pub(crate) mod warriv;
 
-pub(crate) use runner::{Menu, Runner, State};
 pub(crate) use runner::Merge;
+pub(crate) use runner::{Menu, Runner, State};
 pub(crate) use warriv::Warriv;
 
 /// How a notification looks, as each app shows it.

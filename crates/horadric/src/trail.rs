@@ -155,7 +155,12 @@ mod tests {
     #[test]
     fn a_recall_sends_only_what_was_given_and_marks_the_answer_as_seen() {
         if !HAS_TRAIL {
-            assert!(call("trail_recall", &json!({ "why": "x" }), &mut |_| Ok(json!({}))).is_none());
+            assert!(
+                call("trail_recall", &json!({ "why": "x" }), &mut |_| Ok(json!(
+                    {}
+                )))
+                .is_none()
+            );
             return;
         }
         let mut sent = Vec::new();
@@ -174,7 +179,9 @@ mod tests {
         assert!(none.is_err());
         assert_eq!(
             sent,
-            [json!({ "op": "trail.recall", "why": "To answer the mail the user means", "minutes": 5 })]
+            [
+                json!({ "op": "trail.recall", "why": "To answer the mail the user means", "minutes": 5 })
+            ]
         );
         let told = a[0]["text"].as_str().unwrap();
         assert!(told.ends_with("Outlook: Offer for Acme"), "{told}");
@@ -195,10 +202,16 @@ mod tests {
         };
         let a = call("companion_offer", &args, &mut no).unwrap();
         assert_eq!(a, Err("The companion is off.".to_string()));
-        assert_eq!(sent, json!({ "op": "companion.offer", "text": " Kind regards" }));
+        assert_eq!(
+            sent,
+            json!({ "op": "companion.offer", "text": " Kind regards" })
+        );
         let a = call("companion_offer", &args, &mut |_| Err("off".into())).unwrap();
         assert_eq!(a, Err("off".to_string()));
         let a = call("companion_offer", &args, &mut |_| Ok(json!({}))).unwrap();
-        assert!(a.unwrap()[0]["text"].as_str().unwrap().starts_with("Offered"));
+        assert!(a.unwrap()[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Offered"));
     }
 }

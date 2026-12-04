@@ -39,11 +39,11 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
     ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2_15,
-    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_PROCESS_FAILED_KIND,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_KEY_EVENT_KIND,
+    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PROCESS_FAILED_KIND,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment10, ICoreWebView2Environment15, ICoreWebView2Profile8,
@@ -53,12 +53,11 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     CallDevToolsProtocolMethodCompletedHandler, ContentLoadingEventHandler,
-    CoreWebView2EnvironmentOptions,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
-    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler,
-    SourceChangedEventHandler, WindowCloseRequestedEventHandler, ZoomFactorChangedEventHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
+    DocumentTitleChangedEventHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    WindowCloseRequestedEventHandler, ZoomFactorChangedEventHandler,
 };
 use webview2_com::{
     FaviconChangedEventHandler, FindStartCompletedHandler, GetFaviconCompletedHandler,
@@ -1534,7 +1533,10 @@ pub fn reload_crashed(key: &str, id: u64) {
     });
     // What the dead renderer was asked, it never answers.
     let view = state.map(|(view, calls)| {
-        fail(calls, "the page's process died before the call was answered");
+        fail(
+            calls,
+            "the page's process died before the call was answered",
+        );
         view
     });
     match view {
@@ -2192,12 +2194,13 @@ fn start_env() {
                 return Ok(());
             }
         };
-        let waiting = ENV.with(|e| {
-            match std::mem::replace(&mut *e.borrow_mut(), Env::Ready(env.clone())) {
-                Env::Starting(waiting) => waiting,
-                _ => Vec::new(),
-            }
-        });
+        let waiting =
+            ENV.with(
+                |e| match std::mem::replace(&mut *e.borrow_mut(), Env::Ready(env.clone())) {
+                    Env::Starting(waiting) => waiting,
+                    _ => Vec::new(),
+                },
+            );
         for (key, id) in waiting {
             make_controller(&env, &key, id);
         }
@@ -2442,9 +2445,7 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
                 // Only the page's own navigation, the one under way: were
                 // a frame's content ever told of here, every advert that
                 // loads would cost the agent its refs.
-                if (nav.is_none() || tab.busy == nav)
-                    && another_document(&mut tab.counted, nav)
-                {
+                if (nav.is_none() || tab.busy == nav) && another_document(&mut tab.counted, nav) {
                     tab.doc += 1;
                 }
             }

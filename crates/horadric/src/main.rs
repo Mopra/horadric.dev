@@ -30,12 +30,6 @@ mod heavy;
 #[cfg(windows)]
 mod install;
 mod lore;
-#[cfg(windows)]
-mod takeover;
-#[cfg(windows)]
-mod takeover_helper;
-#[cfg(windows)]
-mod takeover_programs;
 mod mcp;
 #[cfg(target_os = "linux")]
 mod node;
@@ -58,6 +52,12 @@ mod secret;
 #[cfg(windows)]
 mod setup;
 mod status;
+#[cfg(windows)]
+mod takeover;
+#[cfg(windows)]
+mod takeover_helper;
+#[cfg(windows)]
+mod takeover_programs;
 #[cfg(windows)]
 mod takeover_watch;
 #[cfg(not(target_os = "linux"))]
@@ -219,9 +219,7 @@ Environment:
 ";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args()
-        .skip(1)
-        .collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     // The hand is started by a RunOnce value, which carries no
     // environment: its flag stands in, before anything asks whether this
     // is a dev instance.

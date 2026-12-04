@@ -11477,7 +11477,10 @@ mod tests {
         let (inside, span) = gap_bands(&stood, 0, &g, 12, 12);
         assert_eq!(inside, vec![rect(12, 100, 312, 112)]);
         assert_eq!(span, Some((12, 300)));
-        assert_eq!(gap_strip(312, 324, span, None), Some(rect(312, 12, 324, 300)));
+        assert_eq!(
+            gap_strip(312, 324, span, None),
+            Some(rect(312, 12, 324, 300))
+        );
         // Beside a taller column the strip reaches down as far as it does.
         assert_eq!(
             gap_strip(312, 324, span, Some((12, 500))),

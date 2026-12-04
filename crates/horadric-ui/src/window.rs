@@ -608,7 +608,9 @@ impl Cluster {
     fn shape(&self, n: usize, items: Option<&[Item]>, files: Option<f32>) -> ClusterLayout {
         let hidden = self.lower_hidden.get();
         let tasks = self.task_rows(items).filter(|_| !hidden);
-        let tome = self.stone_count(self.stones().as_deref()).filter(|_| !hidden);
+        let tome = self
+            .stone_count(self.stones().as_deref())
+            .filter(|_| !hidden);
         layout::cluster_folding(
             &self.shared.metrics,
             n,
@@ -1140,10 +1142,7 @@ impl Cluster {
         let now = Instant::now();
         let looks = self.tiles.borrow_mut().step(now, &inputs);
         // Only the bays rise and sink; the other buttons are lit or not.
-        let bay = matches!(
-            hot,
-            Hit::Folio | Hit::Web | Hit::Forge
-        ) && pressed.is_none();
+        let bay = matches!(hot, Hit::Folio | Hit::Web | Hit::Forge) && pressed.is_none();
         self.glow.borrow_mut().step(now, bay.then_some(hot));
         let glow = self.glow.borrow();
         let glowing = glow.moving();
@@ -1259,8 +1258,7 @@ impl Cluster {
             tasks: tasks_scene,
             tome: tome_scene,
             lower_hidden: self.lower_hidden.get(),
-            quests_call: self.lower_hidden.get()
-                && items.as_deref().is_some_and(Self::quests_call),
+            quests_call: self.lower_hidden.get() && items.as_deref().is_some_and(Self::quests_call),
             hot: self.hot.get(),
             pressed: self.pressed.get(),
             glow: &glow,
@@ -1615,11 +1613,9 @@ impl Cluster {
                             app::push(Input::TileMenu(s.id.clone()));
                         }
                     }
-                    Hit::Header
-                    | Hit::Folio
-                    | Hit::Web
-                    | Hit::Forge
-                    | Hit::Page(_) => app::push(Input::ProjectMenu(self.key.clone())),
+                    Hit::Header | Hit::Folio | Hit::Web | Hit::Forge | Hit::Page(_) => {
+                        app::push(Input::ProjectMenu(self.key.clone()))
+                    }
                     Hit::Task(i) | Hit::TaskApprove(i) => {
                         if let Some(item) = self.item_at(i) {
                             app::push(Input::TaskMenu(self.key.clone(), item.line, item.title));
