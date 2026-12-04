@@ -296,6 +296,9 @@ pub(super) struct Ctx<'a> {
     pub(super) dir: &'a std::path::Path,
     /// Step result images, decoded once.
     pub(super) thumbs: &'a StepThumbs,
+    /// The room free either side of the column, which a table too wide
+    /// for the column may run out into.
+    pub(super) room: f32,
 }
 
 /// Decoded thumbnails by key, None where one would not decode.
@@ -774,12 +777,15 @@ impl Ctx<'_> {
                 align,
                 rows,
             } => {
-                s = self.table(header, align, rows, w);
+                // A table in a quote or a callout stays inside its card.
+                let room = if p.bars.is_empty() { self.room } else { 0.0 };
+                let (t, out) = self.table(header, align, rows, w, room);
+                s = t;
                 // First, so the links and buttons in its cells win a click.
                 if let Some((key, frame)) = super::table::slider(header, rows) {
                     s.hits.insert(0, (frame, Hit::Tr(Act::Table(key))));
                 }
-                s = moved(s, x);
+                s = moved(s, x - out);
             }
             Kind::Rule => {
                 s.fill(Rect::new(x, 14.0, w, 1.0), 0.0, self.pal.fg.with_alpha(0.1));

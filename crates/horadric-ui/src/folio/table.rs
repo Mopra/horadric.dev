@@ -45,6 +45,9 @@ const READ_LEAST: f32 = 96.0;
 /// A sliding table has room to spare, so its wide columns wrap at a
 /// comfortable measure rather than running a line across many screens.
 const WIDE_MOST: f32 = 280.0;
+/// The widest a table runs when it leaves the column for the room beside
+/// it: wider still and a row is too long to follow across.
+const BREAKOUT_MOST: f32 = 1080.0;
 /// A cell taller than this many lines is cut to them, with an ellipsis:
 /// one long note must not make its row a page tall. Copy has it whole.
 const CELL_LINES: usize = 8;
@@ -247,6 +250,21 @@ fn plan(natural: &[f32], w: f32, can_slide: bool) -> (Vec<f32>, bool) {
     (natural.iter().map(|n| n.min(WIDE_MOST)).collect(), true)
 }
 
+/// How wide a table whose columns want `natural` is set, in a column `w`
+/// wide with `room` free either side of it. One that fits keeps to the
+/// column, so it lines up with the prose. One that does not runs out into
+/// the room before any column is squeezed, as far as it wants up to
+/// [`BREAKOUT_MOST`]: wrapping a column of names to a sliver while the
+/// window beside it stands empty reads worst of all. A single column has
+/// nothing beside it to make room for and wraps in the column like prose.
+fn breakout(natural: &[f32], w: f32, room: f32) -> f32 {
+    let total: f32 = natural.iter().sum();
+    if natural.len() < 2 || total <= w {
+        return w;
+    }
+    total.min(w + 2.0 * room.max(0.0)).min(BREAKOUT_MOST.max(w))
+}
+
 /// The scroll indicator's thumb under a table `content` wide seen through
 /// a view `view` wide, slid `at` of `most`: its left and width.
 fn thumb(at: f32, most: f32, view: f32, content: f32) -> (f32, f32) {
@@ -278,18 +296,22 @@ fn capped(lines: &[f32], most: usize) -> Option<f32> {
 
 impl Ctx<'_> {
     /// A table: columns as wide as their widest cell, the wide ones
-    /// wrapping when the table does not fit.
+    /// wrapping when the table does not fit. A column `w` wide with `room`
+    /// free either side: a table too wide for the column takes some of
+    /// that, centred on it. Returns the scene and how far it runs left of
+    /// the column.
     pub(super) unsafe fn table(
         &self,
         header: &[Inline],
         align: &[Align],
         rows: &[Vec<Inline>],
         w: f32,
-    ) -> Scene {
+        room: f32,
+    ) -> (Scene, f32) {
         let mut s = Scene::default();
         let cols = header.len();
         if cols == 0 {
-            return s;
+            return (s, 0.0);
         }
         fn cell(row: &[Inline], c: usize) -> &str {
             row.get(c).map_or("", |i| i.text.as_str())
@@ -345,6 +367,9 @@ impl Ctx<'_> {
             let (l, r) = pad(c);
             *n += l + r + 2.0;
         }
+        let column = w;
+        let w = breakout(&natural, column, room);
+        let out = (w - column) / 2.0;
         let can_slide = LIVE.with(Cell::get);
         let (widths, wide) = plan(&natural, w, can_slide);
         let total_w: f32 = widths.iter().sum();
@@ -501,7 +526,7 @@ impl Ctx<'_> {
 
         self.copy_button(&mut s, header, rows, w, top, hh);
         s.h = y + 4.0;
-        s
+        (s, out)
     }
 
     /// A sliding table's frame: what was drawn from `first` on clipped to
@@ -1020,6 +1045,37 @@ mod tests {
         assert!(w.iter().sum::<f32>() <= 300.01);
         assert!(w.iter().all(|x| *x >= 64.0 - 0.01));
         assert_eq!(fit(&[100.0, 50.0], 64.0, 300.0), vec![100.0, 50.0]);
+    }
+
+    #[test]
+    fn a_table_that_fits_keeps_to_the_column() {
+        assert_eq!(breakout(&[200.0, 300.0], 680.0, 400.0), 680.0);
+    }
+
+    #[test]
+    fn a_wide_table_runs_out_as_far_as_it_wants() {
+        assert_eq!(breakout(&[300.0, 500.0], 680.0, 400.0), 800.0);
+    }
+
+    #[test]
+    fn a_wide_table_runs_out_no_further_than_the_room() {
+        assert_eq!(breakout(&[300.0, 900.0], 680.0, 100.0), 880.0);
+        assert_eq!(breakout(&[300.0, 900.0], 680.0, 0.0), 680.0);
+    }
+
+    #[test]
+    fn a_wide_table_runs_out_no_further_than_reads() {
+        assert_eq!(breakout(&[600.0, 3000.0], 680.0, 2000.0), BREAKOUT_MOST);
+    }
+
+    #[test]
+    fn one_column_wraps_in_the_column() {
+        assert_eq!(breakout(&[3000.0], 680.0, 2000.0), 680.0);
+    }
+
+    #[test]
+    fn a_narrow_view_never_narrows_a_table_below_its_column() {
+        assert_eq!(breakout(&[900.0, 900.0], 1200.0, 0.0), 1200.0);
     }
 
     #[test]

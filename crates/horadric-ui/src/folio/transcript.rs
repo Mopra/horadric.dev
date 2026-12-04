@@ -340,10 +340,11 @@ type Thumbs = HashMap<(usize, usize), Option<(ID2D1Bitmap, u32, u32)>>;
 pub(super) struct Cache {
     /// The render target and colours the scenes were built for.
     made_for: (usize, [u32; 2], String),
-    /// The column width the scenes were built at, and the last one asked
+    /// The column width and the room beside it the scenes were built at
+    /// (a wide table runs out into that room), and the last pair asked
     /// for with when it changed, to tell a drag from a settled size.
-    built_w: f32,
-    asked_w: f32,
+    built_w: (f32, f32),
+    asked_w: (f32, f32),
     asked_at: Option<Instant>,
     fonts: Option<Fonts>,
     brushes: RefCell<HashMap<u32, ID2D1SolidColorBrush>>,
@@ -1525,13 +1526,13 @@ impl View {
     /// at every step. So while the width keeps changing the blocks keep
     /// the one they were built at, and are built again once it holds: the
     /// wait for that comes back with it, in milliseconds.
-    fn layout_width(&self, cache: &mut Cache, cw: f32) -> (f32, Option<u32>) {
+    fn layout_width(&self, cache: &mut Cache, cw: (f32, f32)) -> ((f32, f32), Option<u32>) {
         let now = Instant::now();
-        if cache.asked_w.to_bits() != cw.to_bits() {
+        if cache.asked_w != cw {
             cache.asked_w = cw;
             cache.asked_at = Some(now);
         }
-        if cache.built_w.to_bits() == cw.to_bits() {
+        if cache.built_w == cw {
             return (cw, None);
         }
         let built = cache.blocks.iter().any(Option::is_some);
@@ -1587,7 +1588,8 @@ impl View {
                 ..Cache::default()
             };
         }
-        let (lw, settle) = self.layout_width(cache, cw);
+        let room = (cx - area.x - look::COLUMN_MARGIN).max(0.0);
+        let ((lw, room), settle) = self.layout_width(cache, (cw, room));
         // A Copy button says Copied for a moment; the frame after it is
         // over says Copy again. One timer serves both waits, so the sooner.
         let now = Instant::now();
@@ -1620,6 +1622,7 @@ impl View {
             brushes,
             dir: &chat.dir,
             thumbs: step_thumbs,
+            room,
         };
 
         // The todo list stays at the top, the conversation scrolling under.
@@ -1796,7 +1799,9 @@ impl View {
                 continue;
             }
             let gap = gap_after(b, chat.folio.blocks.get(i + 1));
-            let whole = Rect::new(cx - 8.0, top, cw + 16.0, s.h + gap);
+            // As wide as the room a table may run out into, so its Copy
+            // button shows over a table that has.
+            let whole = Rect::new(cx - 8.0 - room, top, cw + 16.0 + 2.0 * room, s.h + gap);
             let hovered = mouse.is_some_and(|(mx, my)| whole.contains(mx, my));
             rich::draw(gfx, fonts, s, cx, top, hovered);
             if !waits {
