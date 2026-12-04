@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "horadric"
-version = "0.45.0"
+version = "0.45.1"
 dependencies = [
  "horadric-core",
  "horadric-hooks",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "horadric-core"
-version = "0.45.0"
+version = "0.45.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "horadric-hooks"
-version = "0.45.0"
+version = "0.45.1"
 dependencies = [
  "horadric-core",
  "serde_json",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "horadric-link"
-version = "0.45.0"
+version = "0.45.1"
 dependencies = [
  "horadric-core",
  "p256",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "horadric-memory"
-version = "0.45.0"
+version = "0.45.1"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "horadric-pty"
-version = "0.45.0"
+version = "0.45.1"
 dependencies = [
  "libc",
  "serde",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "horadric-ui"
-version = "0.45.0"
+version = "0.45.1"
 dependencies = [
  "alacritty_terminal",
  "horadric-core",
