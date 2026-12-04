@@ -2740,7 +2740,15 @@ mod tests {
         assert_eq!(rows[0].value, "site");
         assert_eq!(rows[0].control, Control::List);
         assert!(!tallest(&v).is_nan());
-        assert_eq!(tallest(&v), height(Section::Projects, &v));
+        // Which section is tallest moves as sections grow; what matters is
+        // that it is one of the others, never the Secrets section.
+        let others: Vec<f32> = Section::ALL
+            .iter()
+            .filter(|s| **s != Section::Secrets)
+            .map(|s| height(*s, &v))
+            .collect();
+        assert!(others.iter().all(|h| *h <= tallest(&v)));
+        assert!(others.contains(&tallest(&v)));
         v.project = None;
         assert_eq!(lines(Section::Secrets, &v)[0].control, Control::Fixed);
         // It stands after the identities, and the arrows reach it.
