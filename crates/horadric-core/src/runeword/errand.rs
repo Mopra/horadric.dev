@@ -68,23 +68,21 @@ pub fn hears(errand: &Errand, event: Event) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Errand {
     pub every: Every,
-    /// Seconds a cast may run before it is stopped. 0 for a cloud stone:
-    /// this machine never casts it, so it has no cast to stop.
+    /// Seconds a cast may run before it is stopped. Nothing reads it for
+    /// a cloud stone: this machine never casts it, so it has no cast to
+    /// stop.
     pub most: u64,
     /// `"mode": "bypass"`: its session skips every permission prompt
     /// rather than stop at one as the project's sessions do.
     pub bypass: bool,
+    /// `"cloud": true`: Claude's cloud runs it, not this machine.
+    pub cloud: bool,
 }
-
-/// What `most` is for a cloud stone. No `"for"` reads as it, so no stone
-/// cast here has it. Kept in a field that is there already, since an
-/// errand is written out field by field where it is made.
-const CLOUD: u64 = 0;
 
 impl Errand {
     /// Whether Claude's cloud runs it, not this machine: `"cloud": true`.
     pub fn cloud(&self) -> bool {
-        self.most == CLOUD
+        self.cloud
     }
 }
 
@@ -327,7 +325,6 @@ pub(super) fn errand_of(
         }
     }
     let most = match value.get("for") {
-        None if cloud => CLOUD,
         None => FOR_DEFAULT,
         Some(v) => span(v.as_str().ok_or("\"for\" is text like \"30m\"")?)?,
     };
@@ -348,6 +345,7 @@ pub(super) fn errand_of(
         every,
         most,
         bypass,
+        cloud,
     }))
 }
 
@@ -782,6 +780,7 @@ mod tests {
                 every,
                 most: FOR_DEFAULT,
                 bypass: false,
+                cloud: false,
             },
             armed: Armed {
                 steps: 0,
@@ -918,6 +917,7 @@ mod tests {
                 every: Every::Span(3600),
                 most: FOR_DEFAULT,
                 bypass,
+                cloud: false,
             }),
         }
     }
@@ -984,8 +984,9 @@ mod tests {
         let mut s = stone(steps, false);
         s.errand = Some(Errand {
             every,
-            most: CLOUD,
+            most: FOR_DEFAULT,
             bypass: false,
+            cloud: true,
         });
         s
     }
@@ -996,6 +997,8 @@ mod tests {
         let of = |v: &str| errand_of(&serde_json::from_str(v).unwrap(), &steps);
         let e = of(r#"{"every":"day 09:00","cloud":true}"#).unwrap().unwrap();
         assert!(e.cloud());
+        // Not a mark in another field: it reads as any errand's does.
+        assert_eq!(e.most, FOR_DEFAULT);
         assert_eq!(e.every, Every::Day(540));
         assert!(!e.bypass);
         // Left out or false, it is cast here as it always was.
@@ -1024,7 +1027,7 @@ mod tests {
     #[test]
     fn the_clock_here_never_casts_a_cloud_stone() {
         let mut cloud = clocked("Cloud", Every::Span(3600), 500);
-        cloud.errand.most = CLOUD;
+        cloud.errand.cloud = true;
         let here = clocked("Here", Every::Span(3600), 1000);
         assert_eq!(tick(std::slice::from_ref(&cloud), u64::MAX - 1, 0, None), []);
         assert_eq!(
@@ -1059,7 +1062,7 @@ mod tests {
         assert!(!armed.fits(&cloud_stone(say(), Every::Day(600))));
         // Moved back to this machine, or to the cloud after arming.
         let mut here = cloud_stone(say(), daily);
-        here.errand.as_mut().unwrap().most = FOR_DEFAULT;
+        here.errand.as_mut().unwrap().cloud = false;
         assert!(!armed.fits(&here));
         assert!(!Armed::new(&here, 10).fits(&cloud_stone(say(), daily)));
         // One cast here is still armed for any clock, as before.

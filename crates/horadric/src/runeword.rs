@@ -198,7 +198,14 @@ fn show(s: &Stone) -> String {
         }
         Err(why) => out.push_str(&format!("  CRACKED: {why}\n")),
     }
-    if let Some(e) = &s.errand {
+    // A cloud stone has no cast here to stop, so no "for" to tell.
+    if let Some(e) = s.errand.as_ref().filter(|e| e.cloud()) {
+        out.push_str(&format!(
+            "  an errand: {}, in Claude's cloud, once armed in the tome
+",
+            runeword::describe(e.every)
+        ));
+    } else if let Some(e) = &s.errand {
         out.push_str(&format!(
             "  an errand: {}, for {} at most{}, once armed in the tome\n",
             runeword::describe(e.every),
@@ -245,6 +252,18 @@ mod tests {
         assert!(
             shown.ends_with(
                 "  an errand: every day at 03:00, for 30m at most, once armed in the tome\n"
+            ),
+            "{shown}"
+        );
+        let stones = runeword::stones(
+            r#"{ "runewords": { "Watch": { "every": "day 03:00", "cloud": true, "steps": [ "Check the dependencies" ] } } }"#,
+            "",
+        );
+        let shown = show(stones.last().unwrap());
+        assert!(
+            shown.ends_with(
+                "  an errand: every day at 03:00, in Claude's cloud, once armed in the tome
+"
             ),
             "{shown}"
         );

@@ -1471,6 +1471,7 @@ mod tests {
                 every,
                 most: FOR_DEFAULT,
                 bypass: false,
+                cloud: false,
             }),
         };
         let say = |t: &str| Rune::Say(t.into());

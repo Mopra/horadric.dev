@@ -1581,6 +1581,7 @@ mod tests {
                 every: Every::Week(6, 720),
                 most: 600,
                 bypass: false,
+                cloud: false,
             })
         );
         assert_eq!(
@@ -1589,6 +1590,7 @@ mod tests {
                 every: Every::Span(3600),
                 most: FOR_DEFAULT,
                 bypass: true,
+                cloud: false,
             })
         );
         assert!(get("Ship")
