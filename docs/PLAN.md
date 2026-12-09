@@ -67,6 +67,7 @@ one. The registry is an `Arc<Mutex<Registry>>`, each console's grid an
 - [The Forge](plan/the-forge.md): built, pins on web pages too; left: pins on PDF and Word files, and keeping web pins.
 - [Remote screen](plan/remote-screen.md): built, a remote Windows machine's desktop watched and driven in the browser pane through an SSH tunnel, each destination allowed by the human once per project; left: the human's test against a real remote.
 - [GPU light](plan/gpu-light.md): steps 1 to 7 built, steps 1 and 2 approved; left: the human's look at steps 3 to 7, measuring the UI thread cost again, and a remote desktop run.
+- [The cloud](plan/cloud.md): work that runs while the PC is off, decided 2026-12-09. A quest marked `Runs: cloud` is sent to Claude's cloud, and a tome stone with `"cloud": true` is a schedule there; both are one trigger, and a result is a `claude/` branch to review, never landed by itself. Nothing built; the working answers are not yet confirmed by the human.
 ## Reference
 
 Specifications of built parts that the code follows. Where one and the
