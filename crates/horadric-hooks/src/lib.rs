@@ -12,6 +12,7 @@
 
 pub mod checkpoint;
 pub mod client;
+pub mod cloud;
 pub mod given;
 pub mod install;
 pub mod listener;

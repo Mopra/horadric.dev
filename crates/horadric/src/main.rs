@@ -15,6 +15,8 @@
 mod applog;
 #[cfg(windows)]
 mod backup;
+#[cfg(windows)]
+mod cloud;
 mod code;
 mod console;
 #[cfg(not(target_os = "linux"))]
@@ -94,6 +96,9 @@ Usage:
                                the project's quest log (.horadric/quests.md).
                                `horadric task` is the same, from before the rename
                                `quest add|list --project NAME` works on another project
+  horadric cloud list|send TITLE|look|runs TITLE|stop TITLE
+                               Quests sent to Claude's cloud, which run whatever state
+                               this machine is in. `horadric cloud` lists every command
   horadric context [off NAME|on NAME|--all]
                                What every session of this project carries before it
                                works (connectors, plugins, skills) and what it costs a
@@ -253,6 +258,8 @@ fn main() -> ExitCode {
         // `task` is how sessions started before the rename report back.
         #[cfg(not(target_os = "linux"))]
         Some("quest" | "task") => task::run(&args[1..]),
+        #[cfg(windows)]
+        Some("cloud") => cloud::run(&args[1..]),
         #[cfg(not(target_os = "linux"))]
         Some("projects") => task::projects(),
         #[cfg(not(target_os = "linux"))]

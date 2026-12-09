@@ -44,7 +44,8 @@ usage: horadric quest done [\"summary\"]  The quest this session works is comple
        horadric quest add \"title\"       Add a quest to the end of the log
              [--notes \"text\"]          with notes for the agent under it,
              [--after \"title\"]         to start once that quest is done,
-             [--below \"title\"]         right under that quest
+             [--below \"title\"]         right under that quest,
+             [--cloud]                 to run in Claude's cloud, see `horadric cloud`
        horadric quest move \"title\" --below \"title\"
                                         Move a quest and its notes under another,
              [--above \"title\"]         or above it
@@ -514,14 +515,17 @@ fn sweep(project: &Path) {
 /// The title and the notes of `quest add`: the words before the first flag
 /// make the title, on one line, the words after `--notes` the notes, and
 /// each `--after` an `After:` line under them. Last, the quest it goes
-/// right under, from `--below`.
+/// right under, from `--below`. `--cloud` adds the line that asks for the
+/// quest to run in Claude's cloud.
 fn title_and_notes(args: &[String]) -> Result<(String, String, Option<String>), String> {
-    let is_flag = |a: &String| a == "--notes" || a == "--after" || a == "--below";
+    let is_flag =
+        |a: &String| a == "--notes" || a == "--after" || a == "--below" || a == "--cloud";
     let first = args.iter().position(is_flag).unwrap_or(args.len());
     let title = tasks::one_line(&args[..first].join(" "));
     let mut notes = Vec::new();
     let mut after = Vec::new();
     let mut below = None;
+    let mut cloud = false;
     let mut rest = &args[first..];
     while let [flag, tail @ ..] = rest {
         let end = tail.iter().position(is_flag).unwrap_or(tail.len());
@@ -536,11 +540,17 @@ fn title_and_notes(args: &[String]) -> Result<(String, String, Option<String>), 
                 return Err("say which quest: --below \"title\"".into());
             }
             below = Some(tasks::one_line(&value));
+        } else if flag == "--cloud" {
+            if !value.trim().is_empty() {
+                return Err("--cloud takes no words: put the title before the flags".into());
+            }
+            cloud = true;
         } else {
             notes.push(value);
         }
         rest = &tail[end..];
     }
+    notes.extend(cloud.then(|| horadric_core::cloud::MARK.to_string()));
     notes.extend(after);
     Ok((title, notes.join("\n"), below))
 }
