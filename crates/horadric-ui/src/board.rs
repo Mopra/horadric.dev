@@ -1,6 +1,7 @@
 //! What a project's tasks tile shows: its list as last read from disk, and
 //! how each item reads on a row, given how the session holding it is doing.
 
+use horadric_core::cloud;
 use horadric_core::registry::Registry;
 use horadric_core::tasks::{self, Mark, Mode, Ready, Task, Wait, Waits};
 use horadric_core::Phase;
@@ -25,6 +26,9 @@ pub struct Board {
     /// The commands blocked quests wait on that this machine has not
     /// approved, so they never run. They came with the log.
     pub unapproved: Vec<String>,
+    /// The quests the cloud did not take when last tried, by title, each
+    /// with why. Kept in memory by the runner, not read from the log.
+    pub unsent: Vec<(String, String)>,
 }
 
 impl Board {
@@ -73,6 +77,16 @@ impl Board {
     /// that a wait on a command this machine has not approved says so
     /// first: nothing else would tell the human why it never ends.
     pub fn why(&self, task: &Task) -> Option<String> {
+        if let Some(why) = self.unsent_why(task) {
+            return Some(format!("Not sent to the cloud: {why}"));
+        }
+        if let Some(sent) = cloud::sent_of(task) {
+            return Some(format!(
+                "Sent to the cloud {}. Its work comes back on {}.",
+                tasks::utc(sent.at),
+                sent.branch
+            ));
+        }
         match &task.wait {
             Some(Wait::Cmd(c)) if task.mark == Mark::Blocked && self.unapproved.contains(c) => {
                 Some(format!(
@@ -80,6 +94,34 @@ impl Board {
                 ))
             }
             _ => why(task).map(str::to_string),
+        }
+    }
+
+    /// Why the cloud did not take `task` when last tried, while it still
+    /// waits to be sent.
+    fn unsent_why(&self, task: &Task) -> Option<&str> {
+        let why = self.unsent.iter().find(|(t, _)| *t == task.title);
+        why.filter(|_| cloud::wanted(task)).map(|(_, w)| w.as_str())
+    }
+
+    /// How a quest of the cloud's reads on this board, see [`cloud_row`].
+    pub fn cloud_row(&self, task: &Task, now: u64) -> Option<CloudRow> {
+        cloud_row(task, self.unsent_why(task).is_some(), now)
+    }
+
+    /// What the right end of a row says, as [`row_note`] does, except
+    /// that a quest the cloud did not take says so: the board knows it,
+    /// the log does not.
+    pub fn row_note(
+        &self,
+        task: &Task,
+        ready: &Ready,
+        state: RowState,
+        now: u64,
+    ) -> Option<String> {
+        match self.cloud_row(task, now) {
+            Some(CloudRow::Unready) => Some("not ready".into()),
+            _ => row_note(task, ready, state, now),
         }
     }
 
@@ -109,10 +151,80 @@ pub fn note(task: &Task, ready: &Ready, now: u64) -> Option<String> {
         .map(|w| w.label(now))
 }
 
+/// How a quest marked to run in the cloud stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudRow {
+    /// Open, and sent when the runner or a click gets to it.
+    Waiting,
+    /// Open, and the last try to send it came to nothing.
+    Unready,
+    /// Out since then, in Unix seconds.
+    Out(u64),
+    /// Out since then, for [`cloud::QUIET`] or longer, with no branch.
+    Silent(u64),
+    /// Its branch came back and waits for the human to review and merge.
+    Landed,
+}
+
+/// How the runner asks for a review of a branch that came back, before
+/// the branch's name.
+const REVIEW: &str = "Review ";
+
+/// The branch of a quest back from the cloud and not merged yet: marked
+/// for the cloud, waiting on the human with nobody holding it, and asked
+/// to review the very branch its notes say it was sent for.
+pub fn landed_branch(task: &Task) -> Option<String> {
+    let waits = task.mark == Mark::Blocked && task.wait.is_none() && task.holder.is_none();
+    if !waits || !cloud::marked(task) {
+        return None;
+    }
+    let branch = task.ask.as_deref()?.strip_prefix(REVIEW)?.trim();
+    cloud::claimed(std::slice::from_ref(task))
+        .into_iter()
+        .find(|b| b == branch)
+}
+
+/// How `task` stands with the cloud, none for a quest that is not the
+/// cloud's or is done. `unsent` says the last try to send it failed.
+pub fn cloud_row(task: &Task, unsent: bool, now: u64) -> Option<CloudRow> {
+    if cloud::wanted(task) {
+        return Some(match unsent {
+            true => CloudRow::Unready,
+            false => CloudRow::Waiting,
+        });
+    }
+    if let Some(sent) = cloud::sent_of(task) {
+        return Some(match now.saturating_sub(sent.at) >= cloud::QUIET {
+            true => CloudRow::Silent(sent.at),
+            false => CloudRow::Out(sent.at),
+        });
+    }
+    landed_branch(task).map(|_| CloudRow::Landed)
+}
+
+/// What the right end of a cloud quest's row says, none where the row
+/// reads as any other quest's does: one that waits for another quest
+/// says that first, since it is not sent before.
+fn cloud_note(task: &Task, ready: &Ready, now: u64) -> Option<String> {
+    match cloud_row(task, false, now)? {
+        CloudRow::Waiting if *ready == Ready::Yes => Some("to the cloud".into()),
+        CloudRow::Waiting | CloudRow::Unready => None,
+        CloudRow::Out(at) => Some(format!("in the cloud {}", tasks::age(at, now))),
+        CloudRow::Silent(at) => Some(format!("silent {}", tasks::age(at, now))),
+        CloudRow::Landed => Some(match task.since {
+            Some(since) => format!("review {}", tasks::age(since, now)),
+            None => "review".into(),
+        }),
+    }
+}
+
 /// What the right end of a row says, given how it reads: [`note`], and
 /// for a blocked quest that says since when, how long it has waited, so a
 /// question left standing for days shows it.
 pub fn row_note(task: &Task, ready: &Ready, state: RowState, now: u64) -> Option<String> {
+    if let Some(said) = cloud_note(task, ready, now) {
+        return Some(said);
+    }
     let base = note(task, ready, now);
     let age = task
         .since
@@ -200,6 +312,10 @@ pub enum RowState {
     Tangled,
     /// Blocked or tangled, and Warriv is at it before the human hears.
     Warriv,
+    /// Sent to the cloud, which is at it or silent.
+    Cloud,
+    /// Back from the cloud as a branch the human reviews and merges.
+    Landed,
 }
 
 /// How `task` reads, from its holder's phase among the sessions in `r`.
@@ -211,6 +327,13 @@ pub fn state_in(task: &Task, r: &Registry) -> RowState {
 /// How `task` reads, given the phase of the session that holds it, none
 /// when that session is gone.
 pub fn row_state(task: &Task, holder: Option<&Phase>) -> RowState {
+    // Before the mark: both are blocked lines, and neither is blocked.
+    if cloud::sent_of(task).is_some() {
+        return RowState::Cloud;
+    }
+    if landed_branch(task).is_some() {
+        return RowState::Landed;
+    }
     match task.mark {
         Mark::Open | Mark::Done => RowState::Open,
         Mark::Review => RowState::Review,
@@ -240,6 +363,8 @@ impl RowState {
             RowState::After => "after",
             RowState::Tangled => "tangled",
             RowState::Warriv => "Warriv",
+            RowState::Cloud => "in the cloud",
+            RowState::Landed => "review",
         }
     }
 
@@ -256,6 +381,8 @@ impl RowState {
             RowState::Waits | RowState::After => '\u{E823}',
             RowState::Tangled => '\u{E7BA}',
             RowState::Warriv => '\u{E99A}',
+            RowState::Cloud => theme::BACKGROUND_ICON,
+            RowState::Landed => '\u{E73E}',
         }
     }
 
@@ -264,8 +391,8 @@ impl RowState {
     pub fn color(self) -> Color {
         match self {
             RowState::Open | RowState::After => theme::text_dim(),
-            RowState::Working | RowState::Warriv => theme::working(),
-            RowState::Asks | RowState::Review => theme::waiting(),
+            RowState::Working | RowState::Warriv | RowState::Cloud => theme::working(),
+            RowState::Asks | RowState::Review | RowState::Landed => theme::waiting(),
             RowState::Blocked | RowState::Tangled => theme::error(),
             RowState::Paused | RowState::Gone | RowState::Waits => theme::idle(),
         }
@@ -280,6 +407,7 @@ impl RowState {
                 | RowState::Blocked
                 | RowState::Gone
                 | RowState::Tangled
+                | RowState::Landed
         )
     }
 }
@@ -299,7 +427,125 @@ mod tests {
             orchestrator: false,
             aims: Vec::new(),
             unapproved: Vec::new(),
+            unsent: Vec::new(),
         }
+    }
+
+    const CLOUD: &str = "- [ ] Fix the login\n\
+        \x20 Runs: cloud\n\
+        - [ ] Write the notes\n\
+        \x20 Runs: cloud\n\
+        \x20 After: Fix the login\n\
+        - [ ] Tidy the footer\n";
+
+    fn sent() -> cloud::Sent {
+        cloud::Sent {
+            id: "trig_01EXAMPLE".into(),
+            at: tasks::parse_utc("2026-12-09T10:00Z").unwrap(),
+            branch: "claude/fix-the-login".into(),
+        }
+    }
+
+    fn out() -> String {
+        cloud::send_line(CLOUD, 0, "Fix the login", &sent()).unwrap()
+    }
+
+    /// As the runner writes a quest whose branch came back.
+    fn landed() -> String {
+        let line = "- [!] Fix the login {you: Review claude/fix-the-login} \
+                    {since: 2026-12-09T11:00Z}";
+        tasks::replace_line(&out(), 0, line).unwrap()
+    }
+
+    #[test]
+    fn a_cloud_quest_reads_as_where_it_stands() {
+        let at = sent().at;
+        let row = |text: &str, i: usize, now| cloud_row(&parse(text)[i], false, now);
+        assert_eq!(row(CLOUD, 0, at), Some(CloudRow::Waiting));
+        assert_eq!(cloud_row(&parse(CLOUD)[0], true, at), Some(CloudRow::Unready));
+        assert_eq!(row(CLOUD, 2, at), None);
+        assert_eq!(row(&out(), 0, at + 60), Some(CloudRow::Out(at)));
+        let quiet = at + cloud::QUIET;
+        assert_eq!(row(&out(), 0, quiet - 1), Some(CloudRow::Out(at)));
+        assert_eq!(row(&out(), 0, quiet), Some(CloudRow::Silent(at)));
+        assert_eq!(row(&landed(), 0, quiet), Some(CloudRow::Landed));
+        // Merged and done, or taken back, it is no cloud row any more.
+        assert_eq!(row(&landed().replace("[!]", "[x]"), 0, at), None);
+        let back = cloud::take_back(&out(), 0, "Fix the login").unwrap();
+        assert_eq!(row(&back, 0, at), None);
+        // A failed try says nothing of a quest that is out by now.
+        assert_eq!(cloud_row(&parse(&out())[0], true, at), Some(CloudRow::Out(at)));
+    }
+
+    #[test]
+    fn only_the_asked_review_of_its_own_branch_reads_as_landed() {
+        let branch = |text: &str| landed_branch(&parse(text)[0]);
+        assert_eq!(branch(&landed()).as_deref(), Some("claude/fix-the-login"));
+        assert_eq!(branch(&out()), None);
+        assert_eq!(branch(CLOUD), None);
+        // Another branch, another ask, or a session holding it: not it.
+        assert_eq!(branch(&landed().replace("Review claude/fix", "Review claude/mix")), None);
+        assert_eq!(branch(&landed().replace("{you: Review", "{you: Merge")), None);
+        assert_eq!(branch("- [!] A @a-1: why {you: Review claude/a}\n  Runs: cloud\n"), None);
+    }
+
+    #[test]
+    fn a_cloud_row_says_where_it_is_and_since_when() {
+        let at = sent().at;
+        let said = |text: &str, i: usize, now| {
+            let list = parse(text);
+            let ready = tasks::readiness(&list);
+            let state = gated(row_state(&list[i], None), &ready[i]);
+            (state, row_note(&list[i], &ready[i], state, now))
+        };
+        assert_eq!(said(CLOUD, 0, at), (RowState::Open, Some("to the cloud".into())));
+        // What waits for another quest says that, as any quest does.
+        assert_eq!(said(CLOUD, 1, at), (RowState::After, Some("after Fix the login".into())));
+        assert_eq!(said(CLOUD, 2, at), (RowState::Open, None));
+        assert_eq!(
+            said(&out(), 0, at + 2 * 3600),
+            (RowState::Cloud, Some("in the cloud 2h".into()))
+        );
+        assert_eq!(
+            said(&out(), 0, at + 7 * 3600),
+            (RowState::Cloud, Some("silent 7h".into()))
+        );
+        assert_eq!(
+            said(&landed(), 0, at + 3 * 3600),
+            (RowState::Landed, Some("review 2h".into()))
+        );
+        assert!(RowState::Landed.needs_you() && !RowState::Cloud.needs_you());
+        // No approve button: approving would skip the merge.
+        assert_ne!(RowState::Landed, RowState::Review);
+        assert_eq!(RowState::Cloud.color(), RowState::Working.color());
+        assert_eq!(RowState::Landed.color(), RowState::Review.color());
+    }
+
+    #[test]
+    fn a_quest_the_cloud_did_not_take_says_why_until_it_is_sent() {
+        let mut b = board(CLOUD);
+        b.unsent = vec![("Fix the login".into(), "Push first.".into())];
+        let ready = tasks::readiness(&b.tasks);
+        let t = &b.tasks[0];
+        assert_eq!(
+            b.row_note(t, &ready[0], RowState::Open, 0).as_deref(),
+            Some("not ready")
+        );
+        assert_eq!(b.why(t).as_deref(), Some("Not sent to the cloud: Push first."));
+        assert_eq!(b.row_note(&b.tasks[2], &ready[2], RowState::Open, 0), None);
+        assert_eq!(b.why(&b.tasks[2]), None);
+        // Sent since, the old reason is not said of it.
+        let mut b = board(&out());
+        b.unsent = vec![("Fix the login".into(), "Push first.".into())];
+        let at = sent().at;
+        assert_eq!(
+            b.row_note(&b.tasks[0], &Ready::Yes, RowState::Cloud, at + 3600).as_deref(),
+            Some("in the cloud 1h")
+        );
+        assert_eq!(
+            b.why(&b.tasks[0]).as_deref(),
+            Some("Sent to the cloud 2026-12-09T10:00Z. Its work comes back on claude/fix-the-login.")
+        );
     }
 
     #[test]

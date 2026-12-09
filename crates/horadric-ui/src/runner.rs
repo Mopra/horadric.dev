@@ -18,6 +18,7 @@ use crate::ask;
 use crate::board::{Board, Ink, RowState};
 use crate::menu::{self, Item};
 use crate::questlog::Ask;
+use crate::quests::cloud::{self, Cloud, Pick};
 use crate::quests::{self, Host, Menu, Runner, SessionSpec, Toast, Warriv};
 use crate::window::project_name;
 
@@ -228,6 +229,19 @@ fn toast_kind(kind: Toast) -> crate::toast::Kind {
 }
 
 impl App {
+    /// The quest a cloud tile stands for, as its project, line and title.
+    /// None for any other tile, and for one whose quest is gone.
+    pub(super) fn cloud_tile_quest(&self, id: &str) -> Option<(String, usize, String)> {
+        if !crate::cloud_tiles::is_tile(id) {
+            return None;
+        }
+        let key = self.project_of(id)?;
+        let boards = self.shared.boards.borrow();
+        let list = &boards.get(&key)?.tasks;
+        let t = crate::cloud_tiles::quest_of(id, list, quests::unix_now())?;
+        Some((key.clone(), t.line, t.title.clone()))
+    }
+
     /// The projects the tray's "Warriv drives" lists: each with a quest
     /// log, and each Warriv drives, by name.
     pub(super) fn driven(&self) -> Vec<crate::tray::Driven> {
@@ -279,6 +293,17 @@ pub(super) fn show_menu(menu: Menu) {
         Menu::Ship(key) => {
             with_app(|app| app.fill_stage(&key));
             runeword::stone_clicked(&key, ship::STONE);
+        }
+        Menu::Cloud(key, line, title) => cloud_menu(&key, line, &title),
+        Menu::Said(title, text) => {
+            super::ask(&crate::dialog::Dialog {
+                tone: crate::dialog::Tone::Question,
+                title: &format!("The cloud on \"{title}\""),
+                text: &text,
+                buttons: &["Close"],
+                default: 0,
+                check: None,
+            });
         }
         Menu::Merge(m) => {
             let into = crate::worktree::checked_out(&m.main).unwrap_or_else(|| "main".into());
@@ -392,6 +417,65 @@ fn item_menu(key: &str, line: usize, title: &str) {
         Some(UP) => app.change_list(key, |text| tasks::shift(text, line, title, true)),
         Some(DOWN) => app.change_list(key, |text| tasks::shift(text, line, title, false)),
         Some(DELETE) => app.change_list(key, |text| tasks::remove(text, line, title)),
+        _ => {}
+    });
+}
+
+/// What a line of a cloud quest's menu says.
+fn pick_label(pick: Pick) -> &'static str {
+    match pick {
+        Pick::Merge => "Review and merge",
+        Pick::Browser => "Open in browser",
+        Pick::Ask => "Ask the cloud",
+        Pick::Teleport => "Teleport here",
+        Pick::TakeBack => "Take it back",
+    }
+}
+
+/// The menu of a quest out in the cloud or back from it, from its row or
+/// its tile.
+fn cloud_menu(key: &str, line: usize, title: &str) {
+    // After the picks, which are numbered from one in the order shown.
+    const EDIT: usize = 100;
+    const LOG: usize = 101;
+    let Some((t, picks)) = with_app(|app| {
+        let t = app.task_at(key, line, title)?;
+        let boards = app.shared.boards.borrow();
+        let row = boards.get(key)?.cloud_row(&t, quests::unix_now())?;
+        let picks = cloud::picks(row, cloud::session_of(&t).as_ref());
+        Some((t, picks))
+    })
+    .flatten() else {
+        return;
+    };
+    if picks.is_empty() {
+        return;
+    }
+    let mut items: Vec<Item> = picks
+        .iter()
+        .enumerate()
+        .map(|(i, p)| Item::action(i + 1, pick_label(*p)))
+        .collect();
+    items.push(Item::Separator);
+    items.push(Item::action(EDIT, "Edit the quest log"));
+    items.push(Item::action(LOG, "Quest log..."));
+    // Outside the app's borrow: the menu's loop dispatches its messages.
+    let picked = menu::popup(&items);
+    if picked == Some(LOG) {
+        return push(Input::QuestLog(Ask::Open(key.to_string())));
+    }
+    let pick = picked.and_then(|i| picks.get(i.wrapping_sub(1)).copied());
+    with_app(|app| match (picked, pick) {
+        (Some(EDIT), _) => app.edit_list(key),
+        (_, Some(Pick::Merge)) => app.cloud_review(key, &t),
+        (_, Some(Pick::Browser)) => {
+            if let Some((_, Some(url))) = cloud::session_of(&t) {
+                app.open_web_tab(key, &url);
+            }
+        }
+        (_, Some(Pick::Ask)) => app.cloud_ask(key, &t),
+        (_, Some(Pick::Teleport)) => app.cloud_teleport(key, &t),
+        (_, Some(Pick::TakeBack)) => app.cloud_take_back(key, &t),
         _ => {}
     });
 }

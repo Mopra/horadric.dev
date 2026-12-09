@@ -7756,6 +7756,11 @@ impl App {
     /// a session that already has the keyboard in front lets go of it
     /// instead, which is what a second click on its tile means.
     fn reveal(&mut self, id: &str, toggle: bool) {
+        // No session here stands behind a cloud quest's tile: a click
+        // offers what its row offers.
+        if let Some((key, line, title)) = self.cloud_tile_quest(id) {
+            return runner::ask_for(self, crate::quests::Menu::Cloud(key, line, title));
+        }
         // Asked for by name, a parked session comes back onto the stage.
         if self.shared.parked.borrow_mut().remove(id) {
             self.refresh_parked();

@@ -28,9 +28,9 @@ use horadric_hooks::cloud::{self as helper, Cli};
 use horadric_hooks::tasks as file;
 use horadric_pty::headless;
 
-use super::runner::{Merge, Runner};
-use super::{unix_now, Toast};
-use crate::board::Board;
+use super::runner::{Menu, Merge, Runner};
+use super::{unix_now, SessionSpec, Toast};
+use crate::board::{self, Board, CloudRow};
 
 /// What every trigger of Horadric's is named by, as `horadric cloud send`
 /// names them, so the human can tell them apart in the web list.
@@ -78,6 +78,27 @@ pub(crate) struct State {
     /// What each project was last told is in the way, as the quest and
     /// the why, so it is said once while it holds.
     unready: HashMap<String, (String, String)>,
+    /// Why each quest was last not sent, by project and title, for its
+    /// row: a toast is gone in seconds, and the quest stays open for as
+    /// long as the reason holds.
+    reasons: HashMap<(String, String), String>,
+    /// The quests whose runs the cloud is being asked for, by project and
+    /// title, so a second click costs no second turn.
+    asking: HashSet<(String, String)>,
+}
+
+impl State {
+    /// The quests of project `key` that were last not sent, each with why.
+    pub(crate) fn reasons(&self, key: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .reasons
+            .iter()
+            .filter(|((k, _), _)| k == key)
+            .map(|((_, title), why)| (title.clone(), why.clone()))
+            .collect();
+        out.sort();
+        out
+    }
 }
 
 /// What a thread found.
@@ -95,6 +116,125 @@ enum Back {
         /// and fetched, or why GitHub could not be asked.
         result: Result<(Vec<String>, Vec<Landed>), String>,
     },
+    /// The human asked the cloud about a quest.
+    Asked {
+        key: String,
+        title: String,
+        result: Result<Vec<(Run, Option<String>)>, String>,
+    },
+    /// A quest taken back had its trigger stopped, or not.
+    Stopped {
+        title: String,
+        id: String,
+        result: Result<(), String>,
+    },
+}
+
+/// What the menu of a quest that is out or back offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pick {
+    /// The merge the notification offered.
+    Merge,
+    /// Its session's page, in the project's browser pane.
+    Browser,
+    /// Its runs and the newest one's log, which costs model turns.
+    Ask,
+    /// Its session carried on in a terminal here.
+    Teleport,
+    /// Open again and this machine's, its trigger stopped.
+    TakeBack,
+}
+
+/// What a click on a cloud quest's row offers, in the menu's order. A
+/// page and a teleport need the session, which is known once the cloud
+/// was asked. Nothing is taken back once the work is here: only the merge
+/// is left to do. A quest not sent yet has no menu, a click sends it.
+pub(crate) fn picks(row: CloudRow, session: Option<&(String, Option<String>)>) -> Vec<Pick> {
+    let mut out = Vec::new();
+    let landed = match row {
+        CloudRow::Out(_) | CloudRow::Silent(_) => false,
+        CloudRow::Landed => true,
+        CloudRow::Waiting | CloudRow::Unready => return out,
+    };
+    if landed {
+        out.push(Pick::Merge);
+    }
+    if session.is_some_and(|(_, url)| url.is_some()) {
+        out.push(Pick::Browser);
+    }
+    out.push(Pick::Ask);
+    if session.is_some() {
+        out.push(Pick::Teleport);
+    }
+    if !landed {
+        out.push(Pick::TakeBack);
+    }
+    out
+}
+
+/// The trigger a quest was last sent as, kept in its notes after its
+/// branch came back too, so its runs can still be asked for.
+pub(crate) fn trigger_of(task: &Task) -> Option<String> {
+    task.notes.iter().rev().find_map(|n| {
+        let id = n.strip_prefix(cloud::NOTE)?.split_whitespace().next()?;
+        id.starts_with("trig_").then(|| id.to_string())
+    })
+}
+
+/// How many lines of a run's log a dialog shows: its end says how the run
+/// went, and a dialog is no pager.
+const LOG_LINES: usize = 20;
+
+/// What the human reads after asking the cloud: each run on a line,
+/// newest first, then the end of the newest one's log.
+pub(crate) fn said(runs: &[(Run, Option<String>)]) -> String {
+    if runs.is_empty() {
+        return "It has not run yet.".into();
+    }
+    let mut out: Vec<String> = runs
+        .iter()
+        .map(|(r, _)| {
+            let state = r.worker.as_deref().or(r.status.as_deref()).unwrap_or("?");
+            match r.at {
+                Some(at) => format!("{state}, started {}", tasks::utc(at)),
+                None => state.to_string(),
+            }
+        })
+        .collect();
+    if let Some(log) = runs.iter().find_map(|(_, log)| log.as_deref()) {
+        let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+        let from = lines.len().saturating_sub(LOG_LINES);
+        out.push(String::new());
+        out.extend(lines[from..].iter().map(|l| tasks::one_line(l)));
+    }
+    out.join("\n")
+}
+
+/// Asks the cloud for the runs of trigger `id` and the log of the newest.
+/// On a thread: two model turns at most.
+fn ask(dir: &Path, id: &str) -> Result<Vec<(Run, Option<String>)>, String> {
+    let exe = headless::claude_exe().ok_or("Claude Code is not installed")?;
+    let cli = Cli {
+        exe: &exe,
+        unset: headless::ENV_REMOVE,
+    };
+    let ((runs, _), _) = helper::runs(cli, dir, id).map_err(|f| f.why)?;
+    let mut out: Vec<(Run, Option<String>)> = runs.into_iter().map(|r| (r, None)).collect();
+    if let Some((run, log)) = out.first_mut() {
+        // A run with no log yet is still worth its line.
+        *log = helper::run_log(cli, dir, &run.id).ok().map(|(said, _)| said);
+    }
+    Ok(out)
+}
+
+/// Stops trigger `id` from firing. On a thread: a model turn.
+fn stop(dir: &Path, id: &str) -> Result<(), String> {
+    let exe = headless::claude_exe().ok_or("Claude Code is not installed")?;
+    let cli = Cli {
+        exe: &exe,
+        unset: headless::ENV_REMOVE,
+    };
+    helper::disable(cli, dir, id).map(|_| ()).map_err(|f| f.why)
 }
 
 /// A sent quest whose branch came back.
@@ -167,6 +307,11 @@ pub(crate) fn may_send(g: &Gate, by_hand: bool) -> Result<(), Hold> {
 /// sessions by itself, but not under Warriv, who does not send yet.
 pub(crate) fn sends(mode: Mode) -> bool {
     matches!(mode, Mode::Review | Mode::Auto)
+}
+
+/// Whether a quest is out in the cloud now.
+pub(crate) fn is_out(task: &Task) -> bool {
+    cloud::sent_of(task).is_some()
 }
 
 /// Whether a quest is the cloud's, whatever state it is in, so no session
@@ -266,8 +411,6 @@ fn session_note(run: &Run) -> String {
 /// The cloud session of a quest whose branch came back, as its id and
 /// where the human sees it: what the quest's menu teleports to and opens.
 /// None when the cloud was not asked, or did not say.
-// Read by the quest menu, which the next package builds.
-#[allow(dead_code)]
 pub(crate) fn session_of(task: &Task) -> Option<(String, Option<String>)> {
     task.notes.iter().rev().find_map(|n| {
         let mut words = n.strip_prefix(SESSION)?.split_whitespace();
@@ -526,6 +669,25 @@ pub(crate) trait Cloud: Runner {
                         Err(e) => eprintln!("horadric: cannot look for cloud branches: {e}"),
                     }
                 }
+                Back::Asked { key, title, result } => {
+                    self.tasks_mut()
+                        .cloud
+                        .asking
+                        .remove(&(key.clone(), title.clone()));
+                    self.cloud_answered(&key, &title, result);
+                }
+                Back::Stopped { title, id, result } => match result {
+                    Ok(()) => self.toast(
+                        Toast::Done,
+                        &format!("Taken back: {title}"),
+                        "Its cloud task is off and fires no more.",
+                    ),
+                    Err(why) => self.toast(
+                        Toast::Failed,
+                        &format!("Taken back, but not stopped: {title}"),
+                        &format!("{why} Stop it at {}", cloud::link(&id)),
+                    ),
+                },
             }
         }
     }
@@ -561,6 +723,7 @@ pub(crate) trait Cloud: Runner {
             return;
         }
         let state = &mut self.tasks_mut().cloud;
+        state.reasons.remove(&id);
         state.fails.remove(&id);
         state.tried.remove(key);
         state.unready.remove(key);
@@ -580,6 +743,20 @@ pub(crate) trait Cloud: Runner {
             .cloud
             .tried
             .insert(key.to_string(), Instant::now());
+        let id = (key.to_string(), title.to_string());
+        let reason = match &trouble {
+            Trouble::Wait => None,
+            Trouble::Unready(why) | Trouble::Failed(why) => Some(why.clone()),
+        };
+        let reasons = &mut self.tasks_mut().cloud.reasons;
+        let changed = match reason {
+            Some(why) => reasons.insert(id, why.clone()) != Some(why),
+            None => reasons.remove(&id).is_some(),
+        };
+        if changed {
+            // The rows draw from the boards, which carry the reasons.
+            self.refresh_boards(true);
+        }
         match trouble {
             Trouble::Wait => {}
             Trouble::Unready(why) => {
@@ -728,6 +905,139 @@ pub(crate) trait Cloud: Runner {
             });
         }
     }
+
+    /// The human asked what the cloud says of a quest: its runs and the
+    /// newest one's log, once per click and never by itself.
+    fn cloud_ask(&mut self, key: &str, task: &Task) {
+        let (Some(dir), Some(id)) = (self.project_dir(key), trigger_of(task)) else {
+            return;
+        };
+        let asking = (key.to_string(), task.title.clone());
+        if !self.tasks_mut().cloud.asking.insert(asking.clone()) {
+            return;
+        }
+        self.toast(
+            Toast::Info,
+            &format!("Asking the cloud: {}", tasks::one_line(&task.title)),
+            "This takes a moment.",
+        );
+        let back = Arc::clone(&self.tasks().cloud.back);
+        let (key, title) = asking;
+        std::thread::spawn(move || {
+            let result = ask(&dir, &id);
+            if let Ok(mut b) = back.lock() {
+                b.push(Back::Asked { key, title, result });
+            }
+        });
+    }
+
+    /// The cloud answered: the human reads it, and the newest run's
+    /// session is kept with the quest, for its page and a teleport.
+    fn cloud_answered(
+        &mut self,
+        key: &str,
+        title: &str,
+        result: Result<Vec<(Run, Option<String>)>, String>,
+    ) {
+        let runs = match result {
+            Ok(runs) => runs,
+            Err(why) => {
+                let what = format!("The cloud did not answer: {}", tasks::one_line(title));
+                return self.toast(Toast::Failed, &what, &why);
+            }
+        };
+        if let Some((run, _)) = runs.first() {
+            let note = session_note(run);
+            self.change_list(key, |text| {
+                let t = tasks::parse(text)
+                    .into_iter()
+                    .find(|t| t.title == title && cloud::marked(t))?;
+                if t.notes.contains(&note) {
+                    return None;
+                }
+                Some(tasks::insert_note(text, tasks::end_of(text, t.line), &note))
+            });
+        }
+        self.ask(Menu::Said(tasks::one_line(title), said(&runs)));
+    }
+
+    /// Takes a quest that is out back: open again and this machine's in
+    /// the log at once, and its trigger stopped, which costs a turn.
+    fn cloud_take_back(&mut self, key: &str, task: &Task) {
+        let (Some(dir), Some(sent)) = (self.project_dir(key), cloud::sent_of(task)) else {
+            return;
+        };
+        let mut written = false;
+        self.change_list(key, |text| {
+            let new = cloud::take_back(text, task.line, &task.title)?;
+            written = true;
+            Some(new)
+        });
+        if !written {
+            return;
+        }
+        let back = Arc::clone(&self.tasks().cloud.back);
+        let title = task.title.clone();
+        std::thread::spawn(move || {
+            let result = stop(&dir, &sent.id);
+            if let Ok(mut b) = back.lock() {
+                b.push(Back::Stopped {
+                    title,
+                    id: sent.id,
+                    result,
+                });
+            }
+        });
+    }
+
+    /// Asks whether to merge the branch of a quest back from the cloud,
+    /// as a click on its notification does.
+    fn cloud_review(&mut self, key: &str, task: &Task) {
+        let (Some(main), Some(branch)) = (self.project_dir(key), board::landed_branch(task)) else {
+            return;
+        };
+        self.ask(Menu::Merge(Merge {
+            main,
+            // The fetch left it as a remote branch, which is what merges.
+            branch: format!("origin/{branch}"),
+            title: task.title.clone(),
+        }));
+    }
+
+    /// Carries a quest's cloud session on in a terminal here.
+    fn cloud_teleport(&mut self, key: &str, task: &Task) {
+        let (Some(dir), Some((id, _))) = (self.project_dir(key), session_of(task)) else {
+            return;
+        };
+        let spec = SessionSpec {
+            name: Some(tasks::one_line(&task.title)),
+            args: vec!["--teleport".into(), id],
+            show: true,
+            ..SessionSpec::new(dir, false)
+        };
+        if let Err(e) = self.start_session(spec) {
+            self.toast(Toast::Failed, "Not teleported", &e);
+        }
+    }
+
+    /// A branch was merged by hand: the quest whose work came back on it
+    /// is done, as a quest worked here is before its branch is offered.
+    fn cloud_merged(&mut self, main: &Path, branch: &str, title: &str) {
+        let key = crate::project::folder_key(&main.to_string_lossy());
+        let branch = branch.strip_prefix("origin/").unwrap_or(branch);
+        self.change_list(&key, |text| merged_text(text, title, branch));
+    }
+}
+
+/// The log with the quest `title`, back from the cloud on `branch`, marked
+/// done now that the branch is merged. None for any other quest: a quest
+/// worked here was done before its merge.
+pub(crate) fn merged_text(text: &str, title: &str, branch: &str) -> Option<String> {
+    let line = tasks::parse(text)
+        .into_iter()
+        .find(|t| t.title == title && board::landed_branch(t).as_deref() == Some(branch))?
+        .line;
+    tasks::set_mark(text, line, title, Mark::Done)
 }
 
 impl<T: Runner> Cloud for T {}
@@ -893,6 +1203,96 @@ mod tests {
             ..sent()
         };
         assert!(quiet_due(&q, &later, later.at + cloud::QUIET));
+    }
+
+    fn landed_log() -> String {
+        let run = Run {
+            id: "cse_01EXAMPLE".into(),
+            status: None,
+            worker: Some("idle".into()),
+            at: Some(sent().at + 120),
+            title: None,
+            url: Some("https://claude.ai/code/session_01EXAMPLE".into()),
+        };
+        let title = "Fix the login redirect";
+        landed_text(&out_log(), 1, title, &sent(), Some(&run), sent().at + 3600).unwrap()
+    }
+
+    #[test]
+    fn the_menu_offers_what_the_quests_state_allows() {
+        let none = None;
+        let bare = Some(("cse_1".to_string(), None));
+        let full = Some(("cse_1".to_string(), Some("https://example.com/s".to_string())));
+        let out = CloudRow::Out(0);
+        assert_eq!(picks(out, none.as_ref()), [Pick::Ask, Pick::TakeBack]);
+        assert_eq!(
+            picks(out, bare.as_ref()),
+            [Pick::Ask, Pick::Teleport, Pick::TakeBack]
+        );
+        assert_eq!(
+            picks(CloudRow::Silent(0), full.as_ref()),
+            [Pick::Browser, Pick::Ask, Pick::Teleport, Pick::TakeBack]
+        );
+        assert_eq!(picks(CloudRow::Landed, none.as_ref()), [Pick::Merge, Pick::Ask]);
+        assert_eq!(
+            picks(CloudRow::Landed, full.as_ref()),
+            [Pick::Merge, Pick::Browser, Pick::Ask, Pick::Teleport]
+        );
+        assert!(picks(CloudRow::Waiting, full.as_ref()).is_empty());
+        assert!(picks(CloudRow::Unready, full.as_ref()).is_empty());
+    }
+
+    #[test]
+    fn a_merged_cloud_quest_is_done_and_no_other_is() {
+        let back = landed_log();
+        let title = "Fix the login redirect";
+        let branch = "claude/fix-the-login-redirect";
+        let done = merged_text(&back, title, branch).unwrap();
+        assert!(done.contains("- [x] Fix the login redirect\n"));
+        let quest = tasks::parse(&done).remove(1);
+        assert_eq!(board::cloud_row(&quest, false, 0), None);
+        // Its notes stay, so its runs can still be asked for.
+        assert_eq!(trigger_of(&quest).as_deref(), Some("trig_01EXAMPLE"));
+        // Not another branch, not twice, not one still out, not a local one.
+        assert_eq!(merged_text(&back, title, "claude/other"), None);
+        assert_eq!(merged_text(&done, title, branch), None);
+        assert_eq!(merged_text(&out_log(), title, branch), None);
+        assert_eq!(merged_text(LOG, "Tidy the footer", "tidy-the-footer"), None);
+    }
+
+    #[test]
+    fn the_trigger_is_read_from_a_quest_out_or_back() {
+        assert_eq!(
+            trigger_of(&tasks::parse(&out_log())[1]).as_deref(),
+            Some("trig_01EXAMPLE")
+        );
+        assert_eq!(
+            trigger_of(&tasks::parse(&landed_log())[1]).as_deref(),
+            Some("trig_01EXAMPLE")
+        );
+        assert_eq!(trigger_of(&tasks::parse(LOG)[1]), None);
+    }
+
+    #[test]
+    fn the_answer_lists_the_runs_then_the_end_of_the_log() {
+        assert_eq!(said(&[]), "It has not run yet.");
+        let run = Run {
+            id: "cse_1".into(),
+            status: Some("active".into()),
+            worker: Some("idle".into()),
+            at: tasks::parse_utc("2026-12-09T19:20Z"),
+            title: None,
+            url: None,
+        };
+        let log: String = (1..=30).map(|n| format!("line {n}\n\n")).collect();
+        let text = said(&[(run.clone(), Some(log)), (run, None)]);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "idle, started 2026-12-09T19:20Z");
+        assert_eq!(lines[1], lines[0]);
+        assert_eq!(lines[2], "");
+        assert_eq!(lines[3], "line 11");
+        assert_eq!(lines.len(), 3 + LOG_LINES);
+        assert_eq!(lines.last(), Some(&"line 30"));
     }
 
     #[test]

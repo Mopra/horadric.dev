@@ -91,6 +91,8 @@ mod accounts;
 #[cfg(windows)]
 mod agents;
 #[cfg(windows)]
+mod cloud_tiles;
+#[cfg(windows)]
 pub mod app;
 #[cfg(windows)]
 mod appear;

@@ -259,6 +259,12 @@ pub(crate) enum Menu {
     Merge(Merge),
     /// Casting the project's "Ship Local" stone, by project key.
     Ship(String),
+    /// What can be done with a quest out in the cloud or back from it,
+    /// by its line and title.
+    Cloud(String, usize, String),
+    /// What the cloud answered about a quest, to read: its title, then
+    /// the answer.
+    Said(String, String),
 }
 
 /// A running session that `main` moved under, and what to type to it.
@@ -416,6 +422,8 @@ fn read_board(dir: &Path) -> Board {
             .filter_map(|t| unapproved_wait(dir, t))
             .map(str::to_string)
             .collect(),
+        // The runner's, filled in by whoever reads for it.
+        unsent: Vec::new(),
     }
 }
 
@@ -695,13 +703,21 @@ pub(crate) trait Runner: Host {
         }
         let mut changed = Vec::new();
         let mut ended = Vec::new();
+        let mut tiles = false;
         for (key, dir) in &keys {
             let now = stamp(dir);
             if !force && self.tasks().stamps.get(key) == Some(&now) {
                 continue;
             }
             self.tasks_mut().stamps.insert(key.clone(), now);
-            let fresh = read_board(dir);
+            let mut fresh = read_board(dir);
+            fresh.unsent = self.tasks().cloud.reasons(key);
+            // The cloud's tiles come from the log, so they follow each read.
+            #[cfg(windows)]
+            if let Ok(mut r) = self.registry().lock() {
+                let dir = dir.to_string_lossy();
+                tiles |= crate::cloud_tiles::sync(&mut r, key, &dir, &fresh.tasks, unix_now());
+            }
             let mut boards = self.boards().borrow_mut();
             if boards.get(key) != Some(&fresh) {
                 let at = unix_now();
@@ -758,7 +774,7 @@ pub(crate) trait Runner: Host {
             }
         }
         self.lists_changed(&changed);
-        self.listed() != before
+        self.listed() != before || tiles
     }
 
     /// The commits made under the item `title` of `key` that just
@@ -1158,6 +1174,11 @@ pub(crate) trait Runner: Host {
         let Some(task) = self.task_at(key, line, title) else {
             return;
         };
+        // No session here holds it, so there is none to show and nothing
+        // to brief: the click offers what can be done with it there.
+        if cloud::is_out(&task) || board::landed_branch(&task).is_some() {
+            return self.ask(Menu::Cloud(key.to_string(), line, title.to_string()));
+        }
         let brief = |app: &mut Self| {
             // The human reads the brief while memory recalls for it.
             app.prepare_recall(key, &task);
@@ -2168,6 +2189,7 @@ pub(crate) trait Runner: Host {
         match crate::worktree::merge(&m.main, &m.branch) {
             Ok(()) => {
                 self.merged(&m.main, &m.branch, &m.title, &into, "");
+                self.cloud_merged(&m.main, &m.branch, &m.title);
                 true
             }
             Err(e) => {
