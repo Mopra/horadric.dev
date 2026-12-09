@@ -5,8 +5,8 @@ when it is off only Claude's cloud is awake. They want two things: to
 send a task to the cloud that runs whatever the PC's state, and a place
 to schedule things such as daily security checks and PR reviews.
 
-The core logic, the stones, the helper, the CLI, the runner branch and
-the quest UI are built, see the steps at the end. The working answers
+The core logic, the stones, the helper, the CLI, the runner branch, the
+quest UI and the tome UI are built, see the steps at the end. The working answers
 below are the planner's and are not yet confirmed by the human, and two
 questions are open for them.
 
@@ -46,7 +46,10 @@ By experiment, the calls run for real on 2026-12-09:
 The shapes of the answers:
 
 - List gives
-  `{"data":[{id, name, cron_expression, run_once_at, enabled, ended_reason, last_fired_at, next_run_at, job_config, ...}], "has_more": false}`.
+  `{"data":[{id, name, created_at, cron_expression, run_once_at, enabled, ended_reason, last_fired_at, next_run_at, job_config, ...}], "has_more": false}`.
+  The repository is in
+  `job_config.ccr.session_context.sources[].git_repository.url`. How a
+  next page is asked for when `has_more` is true is not known.
 - Create takes a name, one of `cron_expression` (UTC, at least hourly)
   or `run_once_at`, and a job config with the environment, the git
   repository URL, the model and the prompt. It answers
@@ -70,6 +73,34 @@ Both parts are one object, a trigger. A cloud quest is a trigger with
 Because a call costs a model turn, calls happen only on the human's
 action, on a send, and once when git shows a branch. Never on a timer
 of seconds.
+
+### Whose trigger it is
+
+Every project of the account names its triggers alike, as
+`horadric: <title>`, so the name says nothing of the project. **A
+trigger is a project's own only when it has that name and clones the
+project's repository.** The two URLs are compared whatever way each is
+written: in any case, with `.git` or a slash at the end, over https or
+ssh. A trigger that names no repository is nobody's.
+
+Nothing is adopted, stopped or shown as a project's own by its name
+alone. By the name alone a stuck quest "Daily check" in one project
+could adopt the armed schedule "Daily check" of another, and taking the
+quest back would have turned that schedule off.
+
+### A list that is not whole
+
+A list is one call and one page. How the next page is asked for is not
+known, and a guessed argument would be a call nobody asked for, so
+there is no paging. The answer's `has_more` says whether the page is
+all there is, and a flag that is missing or does not read counts as
+more.
+
+**From a list that is not whole, nothing is concluded from what is
+missing.** No row or command says "not made" and none advises
+`unsend`. They say the list is too long to be sure and point to
+claude.ai/code/routines. What is on the page that was read is still
+found and used.
 
 ### The helper
 
@@ -125,6 +156,11 @@ A model is the courier, so it is not trusted to carry the body right.
   `git ls-remote --heads origin "claude/*"` every 5 minutes while quests
   are out. On a hit the branch is fetched and the quest reads "Needs
   you" with `{you: Review claude/<slug>}`. Nothing lands by itself.
+- **The runs of a quest are asked for once.** When its branch comes,
+  one `list_runs` gives the session. That is once per quest in a run of
+  the app, whatever follows. If the log cannot be written then, one
+  toast says so, and every later look tries the write again with what
+  the cloud already said, at no turn.
 - **Silence.** After 6 hours with no branch, one toast. Never a resend.
 - **The menu**: ask the cloud (the runs and the run log), open in the
   browser, teleport and follow up when a session id is known, take it
@@ -160,6 +196,25 @@ order:
    is certain that nothing was made, open the quest again. On any other
    error, or no answer at all, leave it as `sending`.
 
+The quest can be open again by the time the answer comes: a stale copy
+of the log written over the file, `horadric cloud unsend`, or "It was
+not sent". The trigger is there all the same, and a click on the open
+quest would make a second. So step 4 has two more rules:
+
+- **A trigger that was made is written on the open quest of that title
+  marked for the cloud, when none is `sending`.** The quest is then out
+  as that trigger.
+- **When the log holds neither, the trigger just made is turned off**,
+  and a toast says so. It is the one trigger the create's own answer
+  named, and no other. Nothing would ever have looked for its branch.
+
+And a quest is not opened while its create may still land:
+
+- "It was sent" and "It was not sent" do nothing but say so while the
+  send of that quest is still at work in the app.
+- `horadric cloud unsend` refuses a quest that is `sending` and not yet
+  stuck. `--force` opens it all the same.
+
 A quest that reads `sending` is never sent, by the runner, a click or
 the CLI: only an open quest is. So closing the app in the middle of a
 send, a crash, a lost answer or a log that cannot be written after the
@@ -174,15 +229,35 @@ happened or not, and only a person can tell which, by looking in the
 cloud. Its row reads "stuck", its tile waits on the human, and the
 folded quests chevron counts it.
 
-- **"It was sent"** on its row or tile asks the cloud's list once. If
-  exactly one of Horadric's triggers has the quest's name, the quest is
-  out as that one. If none or several have it, a toast says so and
-  points to `horadric cloud adopt "title" <trig id>`.
+- **"It was sent"** on its row or tile asks the cloud's list once. The
+  quest is out as a trigger only when exactly one fits, by the rule
+  below. If none or several fit, a toast says so and why, and points to
+  `horadric cloud adopt "title" <trig id>`.
 - **"It was not sent"** opens the quest again, as
   `horadric cloud unsend "title"` does. This is the human's word: if a
   run was made after all, the next send makes a second.
-- `horadric cloud list` names each stuck quest and the triggers of its
-  name. If its branch shows up on GitHub it comes back like any other.
+- `horadric cloud list` names each stuck quest and the trigger that
+  fits it, or says why those of its name do not. If its branch shows up
+  on GitHub it comes back like any other.
+
+**A quest adopts a trigger only when all of this holds:**
+
+- it is the project's own, by its name and its repository;
+- its name is the quest's, `horadric: <title>`;
+- it fires once, with `run_once_at`. Never a cron;
+- it was made, or is set to run, within 30 minutes after the quest was
+  written down as `sending`. An earlier send of the same title, taken
+  back since, does not fit.
+
+`horadric cloud adopt "title" <trig id>` checks the id it is given
+against the cloud's list by the same rule, and refuses with what does
+not match. `--force` takes the id on the human's word and asks the
+cloud nothing.
+
+`horadric cloud stop "title"` stops only the trigger this project's own
+quest log keeps for that quest, and `runs "title"` reads only that one.
+Neither looks a trigger up by name in the cloud. Any other trigger is
+named by its id, `trig_...`.
 
 ### Schedules
 
@@ -195,8 +270,9 @@ The local clock skips cloud stones.
   errands live in the running app, and arming is the human's yes.
 - Listed only when the tome opens, with "as of" beside it.
 - Only Horadric's own triggers are shown.
-- Results: `claude/` heads that no quest claims become blocked "Review"
-  quests.
+- Results: not built. The plan was that `claude/` heads no quest claims
+  become blocked "Review" quests. Today only `horadric cloud look`
+  names them, as "No quest's", and the app does nothing with them.
 
 ## Working answers, not yet confirmed
 
@@ -231,9 +307,15 @@ The planner's recommendations. The human has not said yes to them.
 - **A lost answer needs a person.** Nothing here can tell a create
   that never arrived from one whose answer was lost, so a stuck quest
   waits until the human has looked. The price of never sending twice.
-- **Triggers are found by name.** "It was sent" matches on
-  `horadric: <title>`, so a quest sent, taken back and sent again under
-  the same title has several, and the human picks with `adopt`.
+- **The 30 minutes are a guess.** A quest sent, taken back and sent
+  again under the same title within the half hour has two triggers that
+  fit, and the human picks with `adopt`.
+- **Lists are not paged.** One-off triggers cannot be deleted from here
+  and pile up in the account's list, so one day it is longer than a
+  page. From then on a trigger on a later page is not found: "It was
+  sent" and `adopt` say the list is too long to be sure, and the human
+  looks at claude.ai/code/routines and uses `adopt --force`. Pruning
+  old triggers on the web brings the list back to one page.
 - **Every create, update and run rests on auto mode's review.** If
   that review says no, or the open question above is answered no,
   nothing is sent unattended.
@@ -259,7 +341,7 @@ The planner's recommendations. The human has not said yes to them.
    (3de90716, 04a948a7, b20345d3). `horadric cloud list`, `send`,
    `look`, `runs`, `stop`, `adopt`, `unsend` and `probe`, and
    `quest add --cloud`. Arm, disarm and run now are not commands, they
-   come with step 6.
+   are the tome's, step 6.
 3. **Stones.** Built (53c33da6). `"cloud": true` on a stone, and the
    local clock skipping it.
 4. **The runner branch.** Built (aa6b1970), then the write ahead and
@@ -267,5 +349,6 @@ The planner's recommendations. The human has not said yes to them.
    state.
 5. **The quest UI.** Built (b8bbbfcf). The row, the reasons, the menu,
    the tile, and "It was sent" and "It was not sent" for a stuck quest.
-6. **The tome UI.** Not started. Arm, disarm, run now, the list with
-   "as of". Together with step 5.
+6. **The tome UI.** Built (eb1a9154, ed094397). Arming, disarming, run
+   now, and the list with "as of" when a tome opens.
+7. **Unclaimed branches as Review quests.** Not built, see Schedules.
