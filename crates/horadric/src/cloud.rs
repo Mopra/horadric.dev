@@ -26,9 +26,6 @@ usage: horadric cloud list              The cloud triggers Horadric made, with t
        horadric cloud runs \"title\"      The cloud runs of that quest
              [--log]                   with the log of the newest
        horadric cloud stop \"title\"      Stop that quest's trigger from firing
-       horadric cloud arm <stone>       Make a stone with \"every\" a cloud schedule
-       horadric cloud disarm <stone>    Stop that schedule
-       horadric cloud run <stone>       Run that schedule now
        horadric cloud probe             Send a run that changes nothing, to see that
                                         the cloud reaches this repository
        horadric quest add \"title\" --cloud
@@ -77,9 +74,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
             no_more(&rest)?;
             probe(&ask?, &place(&cwd), env)
         }
-        Some("arm") => arm(&place(&cwd), &title(&args[1..], "arm")?),
-        Some("disarm") => disarm(&place(&cwd), &title(&args[1..], "disarm")?),
-        Some("run") => run_now(&place(&cwd), &title(&args[1..], "run")?),
         _ => Err(USAGE.into()),
     }
 }
@@ -479,22 +473,8 @@ fn probe(ask: &Ask, project: &Path, env: Option<String>) -> Result<(), String> {
     Ok(())
 }
 
-// The schedule side waits on stones that can say `"cloud": true`. Each of
-// these will read the stone, ask `cloud::schedulable` and call the helper
-// (`create` with a cron line, `disable`, `run`), keeping the trigger's id
-// with the stone.
-
-const NOT_BUILT: &str = "not built yet: cloud schedules wait on stones that can be marked for \
-                         the cloud";
-
-fn arm(_project: &Path, _stone: &str) -> Result<(), String> {
-    Err(NOT_BUILT.into())
-}
-
-fn disarm(_project: &Path, _stone: &str) -> Result<(), String> {
-    Err(NOT_BUILT.into())
-}
-
-fn run_now(_project: &Path, _stone: &str) -> Result<(), String> {
-    Err(NOT_BUILT.into())
-}
+// No command arms a cloud stone, disarms it or runs it now. The armed
+// errands are the running app's: it holds them in memory and writes its
+// state file whole, so one changed from here would be overwritten, and
+// nothing the app listens for arms an errand. Arming is also the human's
+// yes to an unattended run, which the tome asks for with the steps shown.
