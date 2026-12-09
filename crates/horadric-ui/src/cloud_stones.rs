@@ -6,14 +6,24 @@
 //! Every call to the cloud is a model turn on the human's subscription,
 //! and a create starts unattended runs, so the fuses are these:
 //! - nothing here calls the cloud on a timer: only the human's yes, their
-//!   pick from a menu, a stone that was disarmed, and a tome that opens;
-//! - one call in flight a stone, one a trigger, one list at a time, and no
-//!   call is tried again by itself;
-//! - no call while a usage limit is at 90 % or more;
-//! - a stone is armed only once the cloud answered with a trigger's id;
-//! - a trigger that could not be switched off is kept in a file and tried
-//!   again when a tome next opens, and the human is told it may still
-//!   fire.
+//!   pick from a menu, a stone that was disarmed, a tome that opens, and
+//!   the app's start for what is still to be switched off;
+//! - one call in flight a stone, one a trigger, one list at a time;
+//! - no call that spends while a usage limit is at 90 % or more. A switch
+//!   off is never held back: it is what stops the spending;
+//! - that a stone's schedule is asked for is written to a file before the
+//!   cloud is asked, and while that stands the stone is not armed again,
+//!   so a lost answer or a restart never makes a second schedule;
+//! - a stone is armed only once the cloud answered with a trigger's id, or
+//!   a list shows the one schedule of this repository under its name;
+//! - a trigger to be switched off is written to the file first, shows in
+//!   the tome as still on until the cloud says it is off, and is tried
+//!   once more when a tome opens and when the app starts;
+//! - a schedule is this project's by its repository as well as its name:
+//!   every project of the account names its schedules the same way;
+//! - a stone is taken for gone only when its file reads whole without it
+//!   for a minute. A stash, a checkout or a save caught in the middle
+//!   switches nothing off.
 //!
 //! What calls the cloud runs on a thread, and what it found is heard on
 //! the errands' next tick, a second later at most.
@@ -22,8 +32,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use horadric_core::cloud::{self, Facts, Spec, Trigger, When};
-use horadric_core::runeword::{self, Armed, Stone};
+use horadric_core::cloud::{self, Facts, Listed, Spec, Trigger, When};
+use horadric_core::runeword::{self, Armed, Source, Stone};
 use horadric_hooks::cloud::{self as helper, Cli};
 use horadric_pty::headless;
 use serde::{Deserialize, Serialize};
@@ -48,7 +58,16 @@ const LIST: &str = "list";
 /// How old the cloud's list may be before a tome that opens asks again.
 const FRESH: u64 = 10 * 60;
 
-/// Why nothing is asked of the cloud now.
+/// How long, in seconds, a stone must have read as gone or as changed
+/// before its schedule is switched off.
+const SETTLE: u64 = 60;
+
+/// How long, in seconds, after a create was asked for its trigger may
+/// still appear: the list and the create it takes at most, each stopped
+/// at the helper's limit, and a minute for the cloud.
+const ANSWERED: u64 = 2 * helper::LONGEST.as_secs() + 60;
+
+/// Why nothing that spends is asked of the cloud now.
 const HOLD: &str = "A usage limit of the account is at 90 % or more, and every call to the \
                     cloud is a model turn.";
 
@@ -146,7 +165,8 @@ pub(super) fn arm_text(stone: &Stone, on: &str, cron: &str, offset: i64) -> Stri
          not. It works on GitHub's copy of the repository, so it sees only what is pushed, \
          and it gets none of your account's connectors.\n\n{clock}\n\n{}\n\nArming makes the \
          schedule now, which takes a moment. If its steps or its schedule change, or the \
-         stone is removed, it is disarmed and its cloud schedule switched off.",
+         stone is removed, and that stays so for a minute, it is disarmed and its cloud \
+         schedule switched off.",
         runeword::ask_text(stone, on, false)
     )
 }
@@ -192,9 +212,10 @@ pub(super) fn lost(
         .collect()
 }
 
-/// Whether a trigger still to be switched off is asked for again, now
-/// that the cloud was listed: not when the cloud says it is off already,
-/// or it is gone from a list that is `whole`.
+/// Whether a trigger is still owed its switch off, now that the cloud was
+/// listed: not when the cloud says it is off already, or it is gone from a
+/// list that is `whole`. One missing from a list that is not whole stays
+/// owed, and only the answer to its own switch off settles it.
 pub(super) fn still_owed(id: &str, triggers: &[Trigger], whole: bool) -> bool {
     match triggers.iter().find(|t| t.id == id) {
         Some(t) => t.enabled && t.ended.is_none(),
@@ -202,45 +223,246 @@ pub(super) fn still_owed(id: &str, triggers: &[Trigger], whole: bool) -> bool {
     }
 }
 
-/// Horadric's schedules that fire with no armed stone to show them, as
-/// id and name. Not those already being switched off (`leaving`), and not
-/// one named as a stone being armed now (`arming`), whose trigger the
-/// cloud may list before its create has answered.
+/// The schedules of the project whose repository is `repo` that fire with
+/// no armed stone to show them, as id and name. Not those already being
+/// switched off (`leaving`), and not one named as a stone that is being
+/// armed or may be (`claimed`), which shows on its stone. A schedule of
+/// another repository is never one, whatever it is named.
 pub(super) fn strays(
     armed: &BTreeMap<String, Armed>,
     triggers: &[Trigger],
+    repo: &str,
     leaving: &[String],
-    arming: &[String],
+    claimed: &[String],
 ) -> Vec<(String, String)> {
-    Armed::reconcile(armed, triggers)
-        .unclaimed
+    Armed::unclaimed(armed, triggers, repo)
         .into_iter()
         .filter(|id| !leaving.contains(id))
         .filter_map(|id| {
             let name = triggers.iter().find(|t| t.id == id)?.name.clone();
-            (!arming.contains(&name)).then_some((id, name))
+            (!claimed.contains(&name)).then_some((id, name))
         })
         .collect()
 }
 
-/// The armed cloud stones of the project `key` whose stone is no longer
-/// among `labels`, by the key they are armed under. The caller has made
-/// sure the files the labels were read from read whole.
-pub(super) fn gone(armed: &BTreeMap<String, Armed>, key: &str, labels: &[String]) -> Vec<String> {
-    armed
+/// The schedules named `name` that fire for the project whose repository
+/// is `repo`, but for those being switched off.
+pub(super) fn named<'a>(
+    name: &str,
+    triggers: &'a [Trigger],
+    repo: &str,
+    leaving: &[String],
+) -> Vec<&'a Trigger> {
+    triggers
         .iter()
-        .filter(|(_, a)| a.trigger.is_some())
-        .filter_map(|(ck, _)| Some((ck, ck.split_once('\n')?)))
-        .filter(|(_, (project, label))| *project == key && !labels.iter().any(|l| l == label))
-        .map(|(ck, _)| ck.clone())
+        .filter(|t| Armed::schedule(t, repo) && t.name == name && !leaving.contains(&t.id))
         .collect()
 }
 
-/// Whether a file of stones can be believed when a stone is missing from
-/// it: it is not there at all, or it reads as JSON. One caught half
-/// written reads as neither, and must not switch a schedule off.
-pub(super) fn trusted(exists: bool, text: &str) -> bool {
-    !exists || serde_json::from_str::<serde_json::Value>(text).is_ok()
+/// Whether a schedule found in the cloud can be taken as a stone's own
+/// rather than made again: it holds the clock the stone has now, and its
+/// steps where the cloud said them. One whose steps are not known, read
+/// back from the file after a restart, is offered with that said.
+pub(super) fn adoptable(t: &Trigger, cron: &str, prompt: &str) -> bool {
+    t.when == Some(When::Cron(cron.to_string())) && t.prompt.as_deref().is_none_or(|p| p == prompt)
+}
+
+/// How a file of stones read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::app) enum File {
+    /// Not there: stashed, on another branch, or between an editor's
+    /// delete and its rename.
+    #[default]
+    Missing,
+    /// There, and not JSON: caught half written, or mistyped.
+    Broken,
+    Whole,
+}
+
+impl File {
+    /// From the one read that gave `text`.
+    pub(in crate::app) fn of(exists: bool, text: &str) -> File {
+        match exists {
+            false => File::Missing,
+            true if serde_json::from_str::<serde_json::Value>(text).is_ok() => File::Whole,
+            true => File::Broken,
+        }
+    }
+}
+
+/// How the two files of stones read, in the one read the stones came
+/// from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::app) struct Files {
+    /// The project's `.horadric/config.json`.
+    pub project: File,
+    /// The file every project shares.
+    pub global: File,
+}
+
+/// What one read of the files says of an armed cloud stone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sight {
+    /// It is there, with the steps and the clock it was armed with.
+    Fine,
+    /// It is not among the stones, and the files cannot be believed on
+    /// that.
+    Hidden,
+    /// Its file read whole and does not hold it.
+    Gone,
+    /// It is there with other steps or another clock.
+    Changed,
+}
+
+/// What a read says of an armed cloud stone. `fits` is None when no stone
+/// of its label was read, else whether the stone fits what was armed.
+/// `source` is the file it was last seen in, None when it was not seen in
+/// this run. A stone counts as gone only when the file it lived in is
+/// there and reads whole, and the other is not half written, since a
+/// stone can move between them. A file that is missing or does not read
+/// says nothing: a stash, a checkout or a save in the middle is not the
+/// human taking the stone away.
+pub(super) fn sight(fits: Option<bool>, source: Option<Source>, files: Files) -> Sight {
+    let (own, other) = match source {
+        Some(Source::Global) => (files.global, files.project),
+        _ => (files.project, files.global),
+    };
+    match fits {
+        Some(true) => Sight::Fine,
+        Some(false) => Sight::Changed,
+        None if own == File::Whole && other != File::Broken => Sight::Gone,
+        None => Sight::Hidden,
+    }
+}
+
+/// An armed cloud stone that reads as gone or changed, and since when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Doubt {
+    /// [`Sight::Gone`] or [`Sight::Changed`].
+    why: Sight,
+    since: u64,
+    /// How many reads in a row said so.
+    reads: u32,
+}
+
+/// Weighs one more read of an armed cloud stone: the doubt to keep, and
+/// whether the stone is disarmed now. It is only once it has read as gone,
+/// or as changed, for [`SETTLE`] seconds without a break and on two reads
+/// at least. Any read between that says it is fine, or that cannot be
+/// believed, starts the count again, and so does gone turning to changed.
+pub(super) fn weigh(doubt: Option<Doubt>, sight: Sight, now: u64) -> (Option<Doubt>, bool) {
+    if !matches!(sight, Sight::Gone | Sight::Changed) {
+        return (None, false);
+    }
+    let doubt = match doubt.filter(|d| d.why == sight && d.since <= now) {
+        Some(d) => Doubt {
+            reads: d.reads.saturating_add(1),
+            ..d
+        },
+        None => Doubt {
+            why: sight,
+            since: now,
+            reads: 1,
+        },
+    };
+    let settled = doubt.reads >= 2 && now - doubt.since >= SETTLE;
+    (Some(doubt), settled)
+}
+
+/// A stone the cloud was asked to make a schedule for, written down
+/// before the asking and struck only once it is known what came of it. A
+/// create starts unattended runs, cannot be deleted from here, and its
+/// answer can be lost, so while this stands the stone is never armed
+/// again: one stone never makes more than one schedule, whatever fails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Record {
+    /// The stone, by project key and label.
+    ck: String,
+    /// What its schedule is named.
+    name: String,
+    /// The project folder the calls are made from.
+    #[serde(default)]
+    dir: String,
+    /// When the cloud was asked.
+    at: u64,
+    /// The steps and the clock it was being armed with, as `Armed` keeps
+    /// them.
+    steps: u64,
+    /// The human chose to switch off whatever it made.
+    #[serde(default)]
+    off: bool,
+}
+
+impl Record {
+    fn key(&self) -> &str {
+        self.ck.split_once('\n').map_or("", |(key, _)| key)
+    }
+
+    fn label(&self) -> &str {
+        self.ck.split_once('\n').map_or(self.ck.as_str(), |(_, l)| l)
+    }
+}
+
+/// What a list of the cloud's decides of a [`Record`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Settle {
+    /// Nothing can be decided: the record stays.
+    Stay,
+    /// Its schedule is this trigger: the stone is armed with it.
+    Adopt(String),
+    /// The cloud made none: the stone can be armed again.
+    Clear,
+    /// Several schedules have its name, and which is its own is the
+    /// human's to say.
+    Several,
+    /// These are switched off, as the human chose, and the record is
+    /// struck when the flag says so.
+    Off(Vec<String>, bool),
+}
+
+/// What the list asked for at `began` decides of a record. `flying` says
+/// its create is still on its way, whose own answer is then waited for.
+/// `repo` is the project's repository, None when it is not known, and
+/// then nothing is decided: by the name alone another project's schedule
+/// would be taken. `taken` are the triggers a stone holds or that are
+/// being switched off. A list that is not `whole` can find the schedule
+/// and never prove there is none, and neither can one asked for before
+/// the create could have ended.
+pub(super) fn settle(
+    record: &Record,
+    flying: bool,
+    listed: (&[Trigger], bool, u64),
+    repo: Option<&str>,
+    taken: &[String],
+) -> Settle {
+    let (triggers, whole, began) = listed;
+    let Some(repo) = repo.filter(|_| !flying) else {
+        return Settle::Stay;
+    };
+    let found: Vec<String> = named(&record.name, triggers, repo, taken)
+        .into_iter()
+        .map(|t| t.id.clone())
+        .collect();
+    let none = whole && began >= record.at.saturating_add(ANSWERED);
+    if record.off {
+        // One create makes one schedule at most, so one found is all.
+        let done = !found.is_empty() || none;
+        return Settle::Off(found, done);
+    }
+    match found.as_slice() {
+        [one] => Settle::Adopt(one.clone()),
+        [] if none => Settle::Clear,
+        [] => Settle::Stay,
+        _ => Settle::Several,
+    }
+}
+
+/// Whether a record still waits for a list that could decide it: none was
+/// made since its create could have ended. One a late enough list left
+/// standing asks for no list by itself again, or every tome that opens
+/// would cost a model turn for as long as the account's list is not whole.
+pub(super) fn unweighed(at: u64, as_of: Option<u64>) -> bool {
+    as_of.is_none_or(|listed| listed < at.saturating_add(ANSWERED))
 }
 
 /// What a tome that opens, or the human, has to go on when the cloud's
@@ -254,23 +476,23 @@ pub(super) struct Look {
     pub listing: bool,
     /// How old the last list is, None when there is none.
     pub age: Option<u64>,
-    /// A create may have made a trigger nothing here knows of.
+    /// A create may have made a trigger nothing here knows of, and no
+    /// list has weighed it yet.
     pub unsure: bool,
-    /// A trigger is still to be switched off.
-    pub owed: bool,
     /// The human asked for it.
     pub by_hand: bool,
 }
 
 /// Whether the cloud is asked for its list now. One at a time. The human
 /// is always answered; a tome that opens asks only when it has an armed
-/// cloud stone and the last list is older than [`FRESH`], or something is
-/// left unsettled that only a list can settle.
+/// cloud stone and the last list is older than [`FRESH`], or a create is
+/// left unsettled that only a list can settle. A trigger owed its switch
+/// off is no cause: its id is known, and it is asked for by that.
 pub(super) fn look_due(l: &Look) -> bool {
     if l.listing {
         return false;
     }
-    l.by_hand || l.owed || l.unsure || (l.relevant && l.age.is_none_or(|age| age >= FRESH))
+    l.by_hand || l.unsure || (l.relevant && l.age.is_none_or(|age| age >= FRESH))
 }
 
 /// What a left click on a stone does.
@@ -300,12 +522,47 @@ pub(super) fn click(casting: bool, cloud: bool, unarmed: bool) -> Click {
     }
 }
 
+/// Why a cloud stone is neither plainly armed nor plainly not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Odd {
+    /// Its schedule is being made.
+    Arming,
+    /// The answer to making its schedule was lost: it may be armed.
+    Unsure,
+    /// It was armed, and its steps or its clock are no longer those: it
+    /// is disarmed once that has settled.
+    Changed,
+    /// It was disarmed, and its schedule is not switched off yet.
+    Leaving,
+}
+
+impl Odd {
+    /// Why it cannot be armed now.
+    pub(super) fn why(self) -> &'static str {
+        match self {
+            Odd::Arming => "It is being armed already, which takes a moment.",
+            Odd::Unsure => {
+                "It may be armed in the cloud already: the answer to arming it was lost. Its \
+                 menu asks the cloud, or switches off what was made."
+            }
+            Odd::Changed => {
+                "Its steps or its schedule changed. The schedule it was armed with is switched \
+                 off within a minute, and then it can be armed again."
+            }
+            Odd::Leaving => {
+                "The schedule it was armed with is still on in the cloud. Its menu tries again \
+                 to switch it off, and then it can be armed again."
+            }
+        }
+    }
+}
+
 /// How a cloud stone shows in the tome.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Face {
     /// Not armed: a click arms it.
     pub marked: bool,
-    /// What stands under it while it is being armed.
+    /// What stands under it while it is not plainly armed or not.
     pub progress: Option<String>,
     /// Its ring: from its last run, or when it was armed, to its next.
     pub span: Option<(u64, u64)>,
@@ -313,24 +570,53 @@ pub(super) struct Face {
     pub lines: Vec<String>,
 }
 
-/// How a cloud stone shows: being armed, not armed, or armed with what
-/// the cloud last said of its trigger, in the local time `offset` seconds
-/// ahead of UTC. `look` is the cloud's list and when it was made, None
-/// when the cloud was never asked. Nothing is guessed from the clock
-/// here: a time the cloud did not say is not shown.
+/// How a cloud stone shows: being armed, maybe armed, still on, not
+/// armed, or armed with what the cloud last said of its trigger, in the
+/// local time `offset` seconds ahead of UTC. `look` is the cloud's list
+/// and when it was made, None when the cloud was never asked. Nothing is
+/// guessed from the clock here: a time the cloud did not say is not shown.
 pub(super) fn face(
-    arming: bool,
+    odd: Option<Odd>,
     armed: Option<&Armed>,
     look: Option<(&[Trigger], u64)>,
     now: u64,
     offset: i64,
 ) -> Face {
-    if arming {
-        return Face {
-            progress: Some("Arming".into()),
-            lines: vec!["Being armed in Claude's cloud".into()],
-            ..Face::default()
-        };
+    let said = |progress: &str, lines: &[&str]| Face {
+        progress: Some(progress.into()),
+        lines: lines.iter().map(|l| l.to_string()).collect(),
+        ..Face::default()
+    };
+    match odd {
+        Some(Odd::Arming) => return said("Arming", &["Being armed in Claude's cloud"]),
+        Some(Odd::Unsure) => {
+            return said(
+                "Unsure",
+                &[
+                    "May be armed in the cloud: the answer to arming it was lost",
+                    "A click asks the cloud, or switches off what was made",
+                ],
+            )
+        }
+        Some(Odd::Leaving) => {
+            return said(
+                "Still on",
+                &[
+                    "Still on in the cloud: its schedule is not switched off yet",
+                    "Tried again when the Runetome next opens, or from its menu",
+                ],
+            )
+        }
+        Some(Odd::Changed) => {
+            return said(
+                "Changed",
+                &[
+                    "Its steps or its schedule changed",
+                    "Disarmed, and switched off in the cloud, within a minute",
+                ],
+            )
+        }
+        None => {}
     }
     let Some((armed, id)) = armed.and_then(|a| Some((a, a.trigger.as_deref()?))) else {
         return Face {
@@ -385,6 +671,21 @@ pub(super) struct Off {
     dir: String,
     /// What the human knows it by: its stone's label, or its own name.
     name: String,
+    /// The project it was a stone of, whose tome shows it on that stone.
+    #[serde(default)]
+    key: String,
+    /// The human was told that it could not be switched off, so the tries
+    /// that follow by themselves fail in silence: the tome shows it.
+    #[serde(default)]
+    told: bool,
+}
+
+impl Off {
+    /// Whether it is what the stone of this label left behind.
+    fn of(&self, key: &str, label: &str) -> bool {
+        self.key == key
+            && (self.name == label || self.name.strip_prefix(Armed::NAMED) == Some(label))
+    }
 }
 
 /// A trigger as the file keeps it: what the tome shows and what a new
@@ -446,6 +747,11 @@ impl Seen {
 struct Kept {
     #[serde(default)]
     off: Vec<Off>,
+    /// The stones a create was asked for and not yet settled.
+    #[serde(default)]
+    arming: Vec<Record>,
+    /// As files before the records had it: how many creates may have made
+    /// a trigger nothing knows of. Above none, the cloud is listed once.
     #[serde(default)]
     unsure: u32,
     #[serde(default)]
@@ -454,6 +760,9 @@ struct Kept {
     whole: bool,
     #[serde(default)]
     triggers: Vec<Seen>,
+    /// The repository of each project, by its key, as last read.
+    #[serde(default)]
+    repos: BTreeMap<String, String>,
 }
 
 /// What threads are at work on. Each mark is held by its thread, not by
@@ -522,12 +831,22 @@ pub(in crate::app) struct State {
     as_of: Option<u64>,
     /// Whether that list was all of them.
     whole: bool,
-    /// How many creates may have made a trigger nothing here knows of:
-    /// counted before each is asked for, so a create the app did not
-    /// live to hear of still has the cloud listed when a tome next opens.
-    unsure: u32,
+    /// The stones a create was asked for and not yet settled.
+    records: Vec<Record>,
+    /// A file from before the records says a create may have made a
+    /// trigger nothing knows of: the cloud is listed once.
+    relook: bool,
     /// The triggers still to be switched off.
     off: Vec<Off>,
+    /// The repository of each project, by its key, read when the cloud is
+    /// listed: git is not asked on the thread that draws.
+    repos: HashMap<String, String>,
+    /// The armed cloud stones that read as gone or changed, by project key
+    /// and label.
+    doubts: HashMap<String, Doubt>,
+    /// The file each armed cloud stone was last seen in, by project key
+    /// and label.
+    sources: HashMap<String, Source>,
     /// Which tomes were last seen open, by project key.
     open: HashMap<String, bool>,
     /// The strays the human was last told of, so they are told once.
@@ -542,8 +861,10 @@ impl State {
             triggers: kept.triggers.into_iter().map(Seen::trigger).collect(),
             as_of: kept.at,
             whole: kept.whole,
-            unsure: kept.unsure,
+            records: kept.arming,
+            relook: kept.unsure > 0,
             off: kept.off,
+            repos: kept.repos.into_iter().collect(),
             bad,
             ..State::default()
         }
@@ -553,10 +874,12 @@ impl State {
     fn keep(&self) -> Result<(), String> {
         let kept = Kept {
             off: self.off.clone(),
-            unsure: self.unsure,
+            arming: self.records.clone(),
+            unsure: u32::from(self.relook),
             at: self.as_of,
             whole: self.whole,
             triggers: self.triggers.iter().map(Seen::of).collect(),
+            repos: self.repos.clone().into_iter().collect(),
         };
         let dir = store::dir().ok_or("Horadric has no folder for its state.")?;
         write(&dir, &kept).map_err(|e| {
@@ -569,6 +892,12 @@ impl State {
     /// asked.
     fn look(&self) -> Option<(&[Trigger], u64)> {
         self.as_of.map(|at| (self.triggers.as_slice(), at))
+    }
+
+    /// The triggers owed a switch off or being switched off, by id.
+    fn leaving(&self) -> Vec<String> {
+        let owed = self.off.iter().map(|o| o.id.clone());
+        owed.chain(self.disabling.all()).collect()
     }
 }
 
@@ -624,8 +953,9 @@ enum Back {
     Listed {
         began: u64,
         by_hand: bool,
-        /// The triggers, and whether they are all of them.
-        result: Result<(Vec<Trigger>, bool), String>,
+        /// The repository of each project, by its key, where it has one.
+        repos: Vec<(String, String)>,
+        result: Result<Listed, String>,
     },
 }
 
@@ -655,43 +985,56 @@ fn cli(exe: &Path) -> Cli<'_> {
     }
 }
 
-/// Whether a list's answer says it holds every trigger. Only its own
-/// word counts: an answer that does not say is not taken for all.
-fn whole(stream: &str) -> bool {
-    cloud::tool_result(stream).is_ok_and(|v| v["has_more"].as_bool() == Some(false))
+/// Asks the cloud for the triggers of the account, in one call, and
+/// whether they are all of them. A model turn.
+fn list(dir: &Path) -> Result<Listed, String> {
+    let exe = installed()?;
+    let (listed, _) = helper::list_all(cli(&exe), dir).map_err(|f| f.why)?;
+    Ok(listed)
 }
 
-/// Asks the cloud for every trigger of the account. A model turn.
-fn list(dir: &Path) -> Result<(Vec<Trigger>, bool), String> {
-    let exe = installed()?;
-    let (triggers, reply) = helper::list(cli(&exe), dir).map_err(|f| f.why)?;
-    Ok((triggers, whole(&reply.stream)))
+/// The repository on GitHub of the project in `dir`, as its git config
+/// names it. Asks git, so not on the thread that draws.
+fn repo_of(dir: &Path) -> Option<String> {
+    cloud::repo_url(&horadric_core::handoff::remote_urls(dir))
 }
 
 /// Makes the schedule `name` for the project in `dir`. `known` is the
 /// cloud's list as last seen, which its environment is learnt from; with
-/// none there the cloud is listed first. Two model turns at most.
+/// none there the cloud is listed first. Two model turns at most. Nothing
+/// is made when a schedule of this name already fires for the repository:
+/// a second would run beside it.
 fn make(
     dir: &Path,
     name: &str,
     cron: &str,
     prompt: &str,
     known: &[Trigger],
+    leaving: &[String],
 ) -> Result<Trigger, NotMade> {
     let before = |why: String| NotMade { why, unmade: true };
     let exe = headless::claude_exe();
     let repo = ready(&helper::facts(exe.as_deref(), dir)).map_err(before)?;
     let exe = exe.ok_or_else(|| before("Claude Code is not installed.".into()))?;
+    let there = |triggers: &[Trigger]| match named(name, triggers, &repo, leaving).is_empty() {
+        true => Ok(()),
+        false => Err(before(format!(
+            "A schedule named \"{name}\" already runs in the cloud for this repository. Ask \
+             the cloud again from the Runetome's header menu, then adopt it with a click on \
+             the stone or switch it off there."
+        ))),
+    };
+    there(known)?;
     let environment = match helper::environment(known, &repo) {
         Some(found) => found,
         None => {
-            let (triggers, _) = helper::list(cli(&exe), dir).map_err(|f| before(f.why))?;
-            helper::environment(&triggers, &repo).ok_or_else(|| {
-                before(
+            let (listed, _) = helper::list_all(cli(&exe), dir).map_err(|f| before(f.why))?;
+            there(&listed.triggers)?;
+            helper::environment(&listed.triggers, &repo).ok_or_else(|| {
+                before(format!(
                     "No cloud environment is known: the account has no cloud task to learn \
-                     one from. Make one at https://claude.ai/code/routines."
-                        .into(),
-                )
+                     one from. Make one at {WEB}."
+                ))
             })?
         }
     };
@@ -730,9 +1073,23 @@ fn run(dir: &Path, id: &str) -> Result<(), String> {
 
 // The app's part.
 
+/// What is asked before a cloud stone is armed.
+pub(super) enum Ask {
+    /// Whether to make its schedule.
+    Arm { title: String, text: String },
+    /// Whether to take the schedule that already runs under its name as
+    /// its own, the trigger with this id.
+    Adopt {
+        title: String,
+        text: String,
+        id: String,
+    },
+}
+
 impl App {
-    /// Whether a usage limit holds every call to the cloud now, as it
-    /// holds the runner.
+    /// Whether a usage limit holds the calls to the cloud that spend, as
+    /// it holds the runner. Switching a schedule off is never held: it is
+    /// what stops the spending.
     fn cloud_hold(&self) -> bool {
         self.too_full(unix_now()).is_some()
     }
@@ -746,54 +1103,137 @@ impl App {
             .unwrap_or_else(std::env::temp_dir)
     }
 
-    /// What is asked before a cloud stone is armed, as title and text, or
-    /// why it cannot be armed at all.
-    pub(super) fn cloud_question(
-        &self,
-        key: &str,
-        stone: &Stone,
-    ) -> Result<(String, String), String> {
-        if self.cloud_arming(key, &stone.label) {
-            return Err("It is being armed already, which takes a moment.".into());
-        }
-        let offset = crate::questlog::utc_offset(unix_now());
-        let (cron, _) = cloud::schedulable(stone, offset)?;
-        let on = format!("GitHub's copy of {}", project_name(key));
-        Ok((
-            format!("Run {} in Claude's cloud?", stone.label),
-            arm_text(stone, &on, &cron, offset),
-        ))
+    /// The project's folder as the file keeps it, empty when it has none.
+    fn cloud_folder(&self, key: &str) -> String {
+        self.project_dir(key)
+            .map_or_else(String::new, |d| d.to_string_lossy().into_owned())
     }
 
-    /// Whether the stone of this label is being armed now.
-    pub(super) fn cloud_arming(&self, key: &str, label: &str) -> bool {
-        self.tome.cloud.arming.has(&cast_key(key, label))
+    /// Why the cloud stone is neither plainly armed nor plainly not, None
+    /// when it is one of the two.
+    pub(super) fn cloud_odd(&self, key: &str, stone: &Stone) -> Option<Odd> {
+        let ck = cast_key(key, &stone.label);
+        let state = &self.tome.cloud;
+        if state.arming.has(&ck) {
+            return Some(Odd::Arming);
+        }
+        if state.records.iter().any(|r| r.ck == ck) {
+            return Some(Odd::Unsure);
+        }
+        if self.armed(key, stone).is_some() {
+            return None;
+        }
+        // Still held under a trigger, and not for the steps it has now.
+        if (self.tome.errands.get(&ck)).is_some_and(|a| a.trigger.is_some()) {
+            return Some(Odd::Changed);
+        }
+        (state.off.iter())
+            .any(|o| o.of(key, &stone.label))
+            .then_some(Odd::Leaving)
+    }
+
+    /// The schedules that already fire under this stone's name for the
+    /// project's repository, by the cloud's last list. None where the
+    /// repository is not known yet.
+    fn cloud_named(&self, key: &str, label: &str) -> Vec<Trigger> {
+        let state = &self.tome.cloud;
+        let Some(repo) = state.repos.get(key) else {
+            return Vec::new();
+        };
+        let name = format!("{}{label}", Armed::NAMED);
+        named(&name, &state.triggers, repo, &state.leaving())
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// What is asked before a cloud stone is armed, or why it cannot be
+    /// armed at all. Where a schedule of its name already runs for this
+    /// repository, none is made beside it: it is offered to be taken as
+    /// the stone's own.
+    pub(super) fn cloud_question(&self, key: &str, stone: &Stone) -> Result<Ask, String> {
+        if let Some(odd) = self.cloud_odd(key, stone) {
+            return Err(odd.why().into());
+        }
+        let offset = crate::questlog::utc_offset(unix_now());
+        let (cron, prompt) = cloud::schedulable(stone, offset)?;
+        let label = &stone.label;
+        match self.cloud_named(key, label).as_slice() {
+            [] => {}
+            [t] if adoptable(t, &cron, &prompt) => {
+                let steps = match t.prompt {
+                    Some(_) => "It has this stone's schedule and steps.",
+                    None => {
+                        "It has this stone's schedule. Its steps are not known here: if they \
+                         may be older ones, switch it off from the Runetome's header menu and \
+                         arm the stone afresh."
+                    }
+                };
+                return Ok(Ask::Adopt {
+                    title: format!("Take the cloud schedule of {label} as this stone's?"),
+                    text: format!(
+                        "A schedule named \"{}\" already runs in Claude's cloud for this \
+                         repository, so no second one is made. {steps}\n\nAnother Horadric on \
+                         this account, such as a dev build, may have made it and may still \
+                         hold it. Taken here, this stone runs, disarms and switches it off.",
+                        t.name
+                    ),
+                    id: t.id.clone(),
+                });
+            }
+            _ => {
+                return Err(format!(
+                    "A schedule named \"{}{label}\" already runs in the cloud for this \
+                     repository, with another schedule or other steps. Switch it off from \
+                     the Runetome's header menu first.",
+                    Armed::NAMED
+                ))
+            }
+        }
+        let on = format!("GitHub's copy of {}", project_name(key));
+        Ok(Ask::Arm {
+            title: format!("Run {label} in Claude's cloud?"),
+            text: arm_text(stone, &on, &cron, offset),
+        })
+    }
+
+    /// The cloud stone of this label the project has, when it can be
+    /// armed: it parses and nothing of it is unsettled.
+    fn cloud_armable(&self, key: &str, label: &str) -> Result<Stone, Option<String>> {
+        let stone = (self.stones_of(key).into_iter())
+            .find(|s| s.label == label && s.cloud())
+            .ok_or(None)?;
+        if self.armed(key, &stone).is_some() {
+            return Err(None);
+        }
+        match self.cloud_odd(key, &stone) {
+            Some(odd) => Err(Some(odd.why().to_string())),
+            None => Ok(stone),
+        }
     }
 
     /// Arms a cloud stone after the human's yes: makes its schedule on a
-    /// thread, and arms it once the cloud answered with a trigger. Until
-    /// then it shows as being armed and cannot be armed again.
+    /// thread, and arms it once the cloud answered with a trigger. That
+    /// the cloud is asked is written to the file first, and while that
+    /// stands the stone cannot be armed again, in this run or the next.
     pub(super) fn arm_cloud(&mut self, key: &str, label: &str) {
         let ck = cast_key(key, label);
-        if self.tome.cloud.arming.has(&ck) {
-            return;
-        }
-        let Some(stone) = self
-            .stones_of(key)
-            .into_iter()
-            .find(|s| s.label == label && s.cloud())
-        else {
-            return;
-        };
-        if self.armed(key, &stone).is_some() {
-            return;
-        }
         let title = format!("{label} is not armed");
+        let stone = match self.cloud_armable(key, label) {
+            Ok(stone) => stone,
+            Err(None) => return,
+            Err(Some(why)) => return self.toasts.show(Kind::Failed, &title, &why),
+        };
         let offset = crate::questlog::utc_offset(unix_now());
         let (cron, prompt) = match cloud::schedulable(&stone, offset) {
             Ok(found) => found,
             Err(why) => return self.toasts.show(Kind::Failed, &title, &why),
         };
+        if !self.cloud_named(key, label).is_empty() {
+            let why = "A schedule of its name already runs in the cloud for this repository. \
+                       A click on the stone offers to take it as the stone's own.";
+            return self.toasts.show(Kind::Failed, &title, why);
+        }
         if self.cloud_hold() {
             return self.toasts.show(Kind::Failed, &title, HOLD);
         }
@@ -807,14 +1247,26 @@ impl App {
         let Some(raised) = state.arming.raise(&ck) else {
             return;
         };
+        state.records.push(Record {
+            ck: ck.clone(),
+            name: name.clone(),
+            dir: dir.to_string_lossy().into_owned(),
+            at: unix_now(),
+            steps: Armed::cloud(&stone, 0, "").steps,
+            off: false,
+        });
+        // Not written down, not asked: a create whose answer the app does
+        // not live to hear would else be made a second time.
+        if let Err(why) = state.keep() {
+            state.records.retain(|r| r.ck != ck);
+            let why = format!("{why} The cloud was not asked.");
+            return self.toasts.show(Kind::Failed, &title, &why);
+        }
         let known = state.triggers.clone();
+        let leaving = state.leaving();
         let back = Arc::clone(&state.back);
-        // Written down before the cloud is asked: a create whose answer
-        // the app does not live to hear may still have made a schedule.
-        state.unsure += 1;
-        let _ = state.keep();
         std::thread::spawn(move || {
-            let result = make(&dir, &name, &cron, &prompt, &known);
+            let result = make(&dir, &name, &cron, &prompt, &known, &leaving);
             // Let go of before the report, so the tick that hears it
             // paints the stone as it then is.
             drop(raised);
@@ -826,6 +1278,34 @@ impl App {
             &format!("Arming {label} in the cloud"),
             "This takes a moment.",
         );
+        self.redraw_tiles();
+    }
+
+    /// Takes the schedule that already runs under the stone's name as the
+    /// stone's own, after the human's yes. No call to the cloud.
+    pub(super) fn cloud_adopt(&mut self, key: &str, label: &str, id: &str) {
+        let Ok(stone) = self.cloud_armable(key, label) else {
+            return;
+        };
+        // As it was asked: still there, and still this stone's clock.
+        let offset = crate::questlog::utc_offset(unix_now());
+        let fits = cloud::schedulable(&stone, offset).is_ok_and(|(cron, prompt)| {
+            (self.cloud_named(key, label).iter()).any(|t| t.id == id && adoptable(t, &cron, &prompt))
+        });
+        if !fits {
+            return;
+        }
+        let ck = cast_key(key, label);
+        (self.tome.errands).insert(ck, Armed::cloud(&stone, unix_now(), id));
+        self.toasts.show(
+            Kind::Done,
+            &format!("{label} is armed in the cloud"),
+            &format!(
+                "{}: it holds the schedule that already ran under its name.",
+                project_name(key)
+            ),
+        );
+        self.save();
         self.redraw_tiles();
     }
 
@@ -854,43 +1334,56 @@ impl App {
                     .iter()
                     .find(|(_, a)| a.trigger.as_ref() == Some(&id))?;
                 let (key, label) = ck.split_once('\n')?;
-                let dir = self.project_dir(key);
                 Some(Off {
                     id,
-                    dir: dir.map_or_else(String::new, |d| d.to_string_lossy().into_owned()),
+                    dir: self.cloud_folder(key),
                     name: label.to_string(),
+                    key: key.to_string(),
+                    told: false,
                 })
             })
             .collect();
         self.cloud_off(offs);
     }
 
-    /// Switches these triggers off, each on a thread. Each is written
-    /// down first and struck only once the cloud says it is off, so one
-    /// that fails, or that a usage limit holds, is tried again when a
-    /// tome next opens.
+    /// Switches these triggers off. Each is written to the file first and
+    /// struck only once the cloud says it is off, so one that fails, or
+    /// that the app does not live to hear of, is still known, shows in
+    /// the tome as still on, and is tried again. No usage limit holds a
+    /// switch off back: a schedule left on spends at every run, the call
+    /// that stops it once.
     fn cloud_off(&mut self, offs: Vec<Off>) {
         if offs.is_empty() {
             return;
         }
-        let hold = self.cloud_hold();
+        let state = &mut self.tome.cloud;
+        let ids: Vec<String> = offs.iter().map(|o| o.id.clone()).collect();
         for off in offs {
-            let state = &mut self.tome.cloud;
             if !state.off.iter().any(|o| o.id == off.id) {
-                state.off.push(off.clone());
+                state.off.push(off);
             }
-            if hold {
-                self.toasts.show(
-                    Kind::Failed,
-                    &format!("{} may still run in the cloud", off.name),
-                    &format!(
-                        "{HOLD} Its schedule is not switched off yet. Switch it off at {}, or \
-                         open the Runetome again once the limit has reset.",
-                        cloud::link(&off.id)
-                    ),
-                );
-                continue;
-            }
+        }
+        if let Err(why) = state.keep() {
+            self.toasts.show(
+                Kind::Failed,
+                "A cloud schedule being switched off is not written down",
+                &format!(
+                    "{why} If Horadric closes before the cloud has answered, look at {WEB} \
+                     that it is off."
+                ),
+            );
+        }
+        self.cloud_try_off(&ids);
+    }
+
+    /// Asks the cloud once to switch each of these owed triggers off, on
+    /// a thread each, but for one already being asked for.
+    fn cloud_try_off(&mut self, ids: &[String]) {
+        let owed: Vec<Off> = (self.tome.cloud.off.iter())
+            .filter(|o| ids.contains(&o.id))
+            .cloned()
+            .collect();
+        for off in owed {
             let Some(raised) = self.tome.cloud.disabling.raise(&off.id) else {
                 continue;
             };
@@ -902,7 +1395,40 @@ impl App {
                 push(&back, Back::Off { off, result });
             });
         }
-        let _ = self.tome.cloud.keep();
+        self.redraw_tiles();
+    }
+
+    /// Tries every owed switch off once more: when a tome opens and when
+    /// the app starts, never from a timer. The id is known, so no list is
+    /// needed first.
+    fn cloud_retry(&mut self) {
+        let ids: Vec<String> = self.tome.cloud.off.iter().map(|o| o.id.clone()).collect();
+        if !ids.is_empty() {
+            self.cloud_try_off(&ids);
+        }
+    }
+
+    /// Tries one owed switch off again, the human's pick from a menu, who
+    /// is told how it went.
+    pub(super) fn cloud_retry_one(&mut self, id: &str) {
+        for o in self.tome.cloud.off.iter_mut().filter(|o| o.id == id) {
+            o.told = false;
+        }
+        self.cloud_try_off(&[id.to_string()]);
+    }
+
+    /// The owed switch off the stone of this label left behind, by its
+    /// trigger's id.
+    pub(super) fn cloud_owed_of(&self, key: &str, label: &str) -> Option<String> {
+        let mut owed = self.tome.cloud.off.iter();
+        owed.find(|o| o.of(key, label)).map(|o| o.id.clone())
+    }
+
+    /// The triggers still on in the cloud that are owed a switch off, as
+    /// id and name, for the tome's menu.
+    pub(super) fn cloud_owed(&self) -> Vec<(String, String)> {
+        let owed = self.tome.cloud.off.iter();
+        owed.map(|o| (o.id.clone(), o.name.clone())).collect()
     }
 
     /// Runs an armed cloud stone now, beside its clock: the human's pick
@@ -942,23 +1468,44 @@ impl App {
     /// Asks the cloud for its list when a tome opens, or with `by_hand`
     /// because the human asked. Never from a timer.
     pub(super) fn cloud_look(&mut self, key: &str, by_hand: bool) {
+        self.cloud_ask(key, by_hand, false);
+    }
+
+    /// The human chose to switch off whatever a create with a lost answer
+    /// made: written down, and the cloud is listed to find it.
+    pub(super) fn cloud_unsure_off(&mut self, key: &str, label: &str) {
+        let ck = cast_key(key, label);
+        let state = &mut self.tome.cloud;
+        let Some(record) = state.records.iter_mut().find(|r| r.ck == ck) else {
+            return;
+        };
+        record.off = true;
+        let _ = state.keep();
+        self.cloud_ask(key, true, true);
+    }
+
+    /// Asks the cloud for its list. `off` says the list is to find a
+    /// schedule the human wants switched off, which no usage limit holds
+    /// back.
+    fn cloud_ask(&mut self, key: &str, by_hand: bool, off: bool) {
         let state = &self.tome.cloud;
         let now = unix_now();
-        let here = format!("{key}
-");
+        let here = format!("{key}\n");
+        let flying = state.arming.all();
         let look = Look {
             relevant: (self.tome.errands.iter())
                 .any(|(ck, a)| a.trigger.is_some() && ck.starts_with(&here)),
             listing: state.listing.has(LIST),
             age: state.as_of.map(|at| now.saturating_sub(at)),
-            unsure: state.unsure > 0,
-            owed: !state.off.is_empty(),
+            unsure: state.relook
+                || (state.records.iter())
+                    .any(|r| !flying.contains(&r.ck) && unweighed(r.at, state.as_of)),
             by_hand,
         };
         if !look_due(&look) {
             return;
         }
-        if self.cloud_hold() {
+        if !off && self.cloud_hold() {
             if by_hand {
                 self.toasts
                     .show(Kind::Failed, "The cloud was not asked", HOLD);
@@ -968,16 +1515,33 @@ impl App {
         let Some(dir) = self.project_dir(key) else {
             return;
         };
+        // Every project whose schedules the list is weighed for.
+        let mut keys: Vec<String> = self.clusters.iter().map(|c| c.key.clone()).collect();
+        keys.extend(state.records.iter().map(|r| r.key().to_string()));
+        keys.sort();
+        keys.dedup();
+        let projects: Vec<(String, PathBuf)> = keys
+            .into_iter()
+            .filter_map(|k| {
+                let dir = self.project_dir(&k)?;
+                Some((k, dir))
+            })
+            .collect();
         let Some(raised) = state.listing.raise(LIST) else {
             return;
         };
         let back = Arc::clone(&state.back);
         std::thread::spawn(move || {
+            let repos = projects
+                .into_iter()
+                .filter_map(|(k, d)| Some((k, repo_of(&d)?)))
+                .collect();
             let result = list(&dir);
             drop(raised);
             let found = Back::Listed {
                 began: now,
                 by_hand,
+                repos,
                 result,
             };
             push(&back, found);
@@ -993,9 +1557,18 @@ impl App {
 
     /// Once a second, from the errands' tick: hears what the threads
     /// found, and sees which tomes opened since the last look. Seeing is
-    /// all the tick does: a call follows only a tome that opened.
+    /// all the tick does: a call follows only a tome that opened, and the
+    /// app's start.
     pub(super) fn cloud_tick(&mut self) {
-        if !std::mem::replace(&mut self.tome.cloud.started, true) && self.tome.cloud.bad {
+        let first = !std::mem::replace(&mut self.tome.cloud.started, true);
+        if first {
+            // Closed between saving a stone as armed and striking its
+            // record: it is armed, and the record says nothing more.
+            let errands = &self.tome.errands;
+            let armed = |ck: &str| errands.get(ck).is_some_and(|a| a.trigger.is_some());
+            self.tome.cloud.records.retain(|r| !armed(&r.ck));
+        }
+        if first && self.tome.cloud.bad {
             self.toasts.show(
                 Kind::Failed,
                 "What Horadric kept of the cloud did not read",
@@ -1012,43 +1585,73 @@ impl App {
             .iter()
             .map(|c| (c.key.clone(), !c.tome_collapsed()))
             .collect();
+        let mut opened = Vec::new();
         for (key, is_open) in open {
             let was = self.tome.cloud.open.insert(key.clone(), is_open);
             if is_open && was != Some(true) {
-                self.cloud_look(&key, false);
+                opened.push(key);
             }
+        }
+        // One try an owed trigger for the start and for each tome that
+        // opens: one already asked for in this tick is not asked twice.
+        if first || !opened.is_empty() {
+            self.cloud_retry();
+        }
+        for key in opened {
+            self.cloud_look(&key, false);
         }
     }
 
-    /// Drops the armed cloud stones of the project `key` whose stone is
-    /// no longer among `stones`, so their triggers are switched off. Not
-    /// while the project's folder is away or a file of stones reads half
-    /// written: a stone that is only out of sight keeps its schedule.
-    /// True when one was dropped.
-    pub(super) fn cloud_gone(&mut self, key: &str, stones: &[Stone]) -> bool {
-        let labels: Vec<String> = stones.iter().map(|s| s.label.clone()).collect();
-        let dropped = gone(&self.tome.errands, key, &labels);
-        if dropped.is_empty() {
-            return false;
+    /// Weighs one read of the project's stones against its armed cloud
+    /// stones, and disarms those that have read as gone or as changed for
+    /// [`SETTLE`] seconds, so their triggers are switched off. `files`
+    /// says how the files read in the read `stones` came from. True when
+    /// a stone was disarmed or what one shows changed.
+    pub(super) fn cloud_watch(&mut self, key: &str, stones: &[Stone], files: Files, now: u64) -> bool {
+        let here = format!("{key}\n");
+        let held: Vec<String> = (self.tome.errands.iter())
+            .filter(|(ck, a)| a.trigger.is_some() && ck.starts_with(&here))
+            .map(|(ck, _)| ck.clone())
+            .collect();
+        let state = &mut self.tome.cloud;
+        let ours = |ck: &String| !ck.starts_with(&here) || held.contains(ck);
+        state.doubts.retain(|ck, _| ours(ck));
+        state.sources.retain(|ck, _| ours(ck));
+        let mut changed = false;
+        for ck in held {
+            let label = &ck[here.len()..];
+            let stone = stones.iter().find(|s| s.label == label);
+            let fits = stone.map(|s| self.tome.errands.get(&ck).is_some_and(|a| a.fits(s)));
+            let state = &mut self.tome.cloud;
+            if let Some(s) = stone {
+                state.sources.insert(ck.clone(), s.source);
+            }
+            let seen = sight(fits, state.sources.get(&ck).copied(), files);
+            let was = state.doubts.remove(&ck);
+            let (doubt, disarm) = weigh(was, seen, now);
+            changed |= was.map(|d| d.why) != doubt.map(|d| d.why);
+            if !disarm {
+                state.doubts.extend(doubt.map(|d| (ck.clone(), d)));
+                continue;
+            }
+            state.sources.remove(&ck);
+            self.tome.errands.remove(&ck);
+            let why = match seen {
+                Sight::Changed => "its steps or its schedule changed",
+                _ => "its stone is no longer in the file it was written in",
+            };
+            self.toasts.show(
+                Kind::Waiting,
+                &format!("{label} is disarmed"),
+                &format!(
+                    "{}: {why}, and stayed so for a minute. Its cloud schedule is being \
+                     switched off.",
+                    project_name(key)
+                ),
+            );
+            changed = true;
         }
-        let Some(dir) = self.project_dir(key).filter(|d| d.is_dir()) else {
-            return false;
-        };
-        let files = [
-            Some(horadric_hooks::tasks::config_file(&dir)),
-            horadric_hooks::tasks::runewords_file(),
-        ];
-        let whole = files
-            .iter()
-            .flatten()
-            .all(|f| trusted(f.exists(), &self.tome.text(f)));
-        if !whole {
-            return false;
-        }
-        for ck in &dropped {
-            self.tome.errands.remove(ck);
-        }
-        true
+        changed
     }
 
     /// Hears what the threads found since the last tick.
@@ -1060,36 +1663,7 @@ impl App {
         for b in back {
             match b {
                 Back::Armed { ck, stone, result } => self.cloud_armed(&ck, *stone, result),
-                Back::Off { off, result } => {
-                    let state = &mut self.tome.cloud;
-                    match result {
-                        Ok(()) => {
-                            state.off.retain(|o| o.id != off.id);
-                            if let Some(t) = state.triggers.iter_mut().find(|t| t.id == off.id) {
-                                t.enabled = false;
-                            }
-                            self.toasts.show(
-                                Kind::Done,
-                                &format!("{}: its cloud schedule is off", off.name),
-                                &format!(
-                                    "It fires no more. It stays listed at {WEB}, the one place \
-                                     it can be deleted."
-                                ),
-                            );
-                        }
-                        Err(why) => self.toasts.show(
-                            Kind::Failed,
-                            &format!("{} may still run in the cloud", off.name),
-                            &format!(
-                                "Its schedule could not be switched off: {why} Switch it off \
-                                 at {}. Horadric tries again when the Runetome next opens.",
-                                cloud::link(&off.id)
-                            ),
-                        ),
-                    }
-                    let _ = self.tome.cloud.keep();
-                    self.redraw_tiles();
-                }
+                Back::Off { off, result } => self.cloud_switched(off, result),
                 Back::Ran { ck, result } => {
                     let label = ck.split_once('\n').map_or(ck.as_str(), |(_, l)| l);
                     match result {
@@ -1108,10 +1682,12 @@ impl App {
                 Back::Listed {
                     began,
                     by_hand,
+                    repos,
                     result,
                 } => {
+                    self.tome.cloud.repos.extend(repos);
                     match result {
-                        Ok((triggers, whole)) => self.cloud_listed(began, triggers, whole),
+                        Ok(listed) => self.cloud_listed(began, by_hand, listed),
                         // A tome that opened asked, not the human, so it
                         // fails in silence and asks again when one opens.
                         Err(why) if !by_hand => {
@@ -1128,10 +1704,54 @@ impl App {
         }
     }
 
+    /// The cloud answered a switch off. Only its yes strikes the trigger
+    /// from those owed: after a no it stays, shows as still on, and is
+    /// tried again when a tome opens.
+    fn cloud_switched(&mut self, off: Off, result: Result<(), String>) {
+        let state = &mut self.tome.cloud;
+        match result {
+            Ok(()) => {
+                state.off.retain(|o| o.id != off.id);
+                if let Some(t) = state.triggers.iter_mut().find(|t| t.id == off.id) {
+                    t.enabled = false;
+                }
+                self.toasts.show(
+                    Kind::Done,
+                    &format!("{}: its cloud schedule is off", off.name),
+                    &format!(
+                        "It fires no more. It stays listed at {WEB}, the one place it can be \
+                         deleted."
+                    ),
+                );
+            }
+            Err(why) => {
+                let owed = state.off.iter_mut().find(|o| o.id == off.id);
+                let told = owed.is_some_and(|o| std::mem::replace(&mut o.told, true));
+                if !told {
+                    self.toasts.show(
+                        Kind::Failed,
+                        &format!("{} is still on in the cloud", off.name),
+                        &format!(
+                            "Its schedule could not be switched off: {why} Switch it off at \
+                             {}. Horadric tries again when the Runetome next opens, and the \
+                             tome shows it until it is off.",
+                            cloud::link(&off.id)
+                        ),
+                    );
+                }
+            }
+        }
+        let _ = self.tome.cloud.keep();
+        self.redraw_tiles();
+    }
+
     /// The cloud answered a create: the stone is armed with the trigger
-    /// it made, or nothing is armed and the human reads why.
+    /// it made, or nothing is armed and the human reads why. The record
+    /// of the asking is struck only when the answer is certain: a yes, or
+    /// a no that says nothing was made.
     fn cloud_armed(&mut self, ck: &str, stone: Stone, result: Result<Trigger, NotMade>) {
         let (key, label) = ck.split_once('\n').unwrap_or(("", ck));
+        let strike = |state: &mut State| state.records.retain(|r| r.ck != ck);
         match result {
             Ok(trigger) => {
                 let now = unix_now();
@@ -1146,8 +1766,12 @@ impl App {
                     Some(at) => format!("Its first run is {}.", moment(at, now, offset)),
                     None => "Its times show when the Runetome next opens.".into(),
                 };
+                // The stone is saved as armed before its record is
+                // struck: closed between the two, the next run finds both
+                // and the stone armed wins.
+                self.save();
                 let state = &mut self.tome.cloud;
-                state.unsure = state.unsure.saturating_sub(1);
+                strike(state);
                 state.triggers.retain(|t| t.id != trigger.id);
                 state.triggers.push(trigger);
                 let _ = state.keep();
@@ -1159,18 +1783,17 @@ impl App {
                         project_name(key)
                     ),
                 );
-                self.save();
             }
             Err(e) => {
                 let more = if e.unmade {
                     let state = &mut self.tome.cloud;
-                    state.unsure = state.unsure.saturating_sub(1);
+                    strike(state);
                     let _ = state.keep();
                     " No schedule was made."
                 } else {
-                    " If the cloud made the schedule all the same, it is listed in the \
-                     Runetome's header menu once the tome was opened again, to be switched \
-                     off there."
+                    " The cloud may have made the schedule all the same, so the stone reads \
+                     as maybe armed and is not armed again. Its menu asks the cloud, or \
+                     switches off what was made."
                 };
                 self.toasts.show(
                     Kind::Failed,
@@ -1183,9 +1806,11 @@ impl App {
     }
 
     /// The cloud's list came: stones whose trigger is lost are no longer
-    /// armed, triggers still owed a switch off are asked for again, and
+    /// armed, triggers the list shows as off are owed nothing more, each
+    /// create left unsettled is decided where the list can decide it, and
     /// the human is told once of schedules that fire with no stone.
-    fn cloud_listed(&mut self, began: u64, triggers: Vec<Trigger>, whole: bool) {
+    fn cloud_listed(&mut self, began: u64, by_hand: bool, listed: Listed) {
+        let Listed { triggers, whole } = listed;
         let dropped = lost(&self.tome.errands, &triggers, whole, began);
         for ck in &dropped {
             self.tome.errands.remove(ck);
@@ -1201,69 +1826,163 @@ impl App {
             );
         }
         let state = &mut self.tome.cloud;
-        let owed: Vec<Off> = std::mem::take(&mut state.off)
-            .into_iter()
-            .filter(|o| still_owed(&o.id, &triggers, whole))
-            .collect();
-        state.off = owed.clone();
+        state.off.retain(|o| still_owed(&o.id, &triggers, whole));
+        state.relook = false;
+        let flying = state.arming.all();
+        let mut taken = state.leaving();
+        taken.extend(self.tome.errands.values().filter_map(|a| a.trigger.clone()));
+        let mut offs = Vec::new();
+        let mut adopted = false;
+        for record in std::mem::take(&mut state.records) {
+            // A stone armed all the same, by a run that closed between
+            // saving it and striking its record, needs no record.
+            if (self.tome.errands.get(&record.ck)).is_some_and(|a| a.trigger.is_some()) {
+                continue;
+            }
+            let repo = state.repos.get(record.key()).map(String::as_str);
+            let flies = flying.contains(&record.ck);
+            let found = settle(&record, flies, (&triggers, whole, began), repo, &taken);
+            let (label, project) = (record.label().to_string(), project_name(record.key()));
+            match found {
+                Settle::Stay => state.records.push(record),
+                Settle::Several => {
+                    if by_hand {
+                        self.toasts.show(
+                            Kind::Waiting,
+                            &format!("{label} has several cloud schedules"),
+                            &format!(
+                                "{project}: more than one schedule of its name runs for this \
+                                 repository. \"Switch off in the cloud\" in the stone's menu \
+                                 switches them all off, and then it can be armed afresh."
+                            ),
+                        );
+                    }
+                    state.records.push(record);
+                }
+                Settle::Clear => self.toasts.show(
+                    Kind::Info,
+                    &format!("{label} was not armed"),
+                    &format!(
+                        "{project}: the cloud has no schedule of it. A click on the stone \
+                         arms it."
+                    ),
+                ),
+                Settle::Adopt(id) => {
+                    let armed = Armed::adopted(record.steps, unix_now(), &id);
+                    taken.push(id);
+                    self.tome.errands.insert(record.ck.clone(), armed);
+                    adopted = true;
+                    self.toasts.show(
+                        Kind::Done,
+                        &format!("{label} is armed in the cloud"),
+                        &format!(
+                            "{project}: the cloud made its schedule after all, and the \
+                             stone holds it now."
+                        ),
+                    );
+                }
+                Settle::Off(ids, done) => {
+                    if ids.is_empty() {
+                        let why = match done {
+                            true => "The cloud has no schedule of it, so there is nothing to \
+                                     switch off. A click on the stone arms it."
+                                .to_string(),
+                            false => format!(
+                                "No schedule of it was in the cloud's answer, which was not \
+                                 all of the cloud's list or came too soon. Look at {WEB}, or \
+                                 ask again in a few minutes."
+                            ),
+                        };
+                        let title = format!("{label}: nothing was switched off");
+                        self.toasts.show(Kind::Waiting, &title, &why);
+                    }
+                    taken.extend(ids.iter().cloned());
+                    offs.extend(ids.into_iter().map(|id| Off {
+                        id,
+                        dir: record.dir.clone(),
+                        name: label.clone(),
+                        key: record.key().to_string(),
+                        told: false,
+                    }));
+                    if !done {
+                        state.records.push(record);
+                    }
+                }
+            }
+        }
         state.triggers = triggers;
         state.as_of = Some(began);
         state.whole = whole;
-        // A create still on its way may yet be lost.
-        state.unsure = state.arming.all().len() as u32;
-        self.cloud_off(owed);
-        let strays = self.cloud_strays();
+        if adopted || !dropped.is_empty() {
+            // Before the file loses the records of the stones adopted.
+            self.save();
+        }
+        let _ = self.tome.cloud.keep();
+        self.cloud_off(offs);
+        let keys: Vec<String> = self.clusters.iter().map(|c| c.key.clone()).collect();
+        let mut strays: Vec<(String, String)> = Vec::new();
+        for key in keys {
+            for stray in self.cloud_strays(&key) {
+                if !strays.contains(&stray) {
+                    strays.push(stray);
+                }
+            }
+        }
         let ids: Vec<String> = strays.iter().map(|(id, _)| id.clone()).collect();
         if !ids.is_empty() && ids != self.tome.cloud.told {
             let names: Vec<&str> = strays.iter().map(|(_, name)| name.as_str()).collect();
             self.toasts.show(
                 Kind::Waiting,
-                "Cloud schedules run with no stone",
+                "Cloud schedules run with no stone here",
                 &format!(
-                    "{}. Right click the Runetome's header to switch them off.",
+                    "{}. Another Horadric on this account may own them. If none does, right \
+                     click the Runetome's header to switch them off.",
                     names.join(", ")
                 ),
             );
         }
         self.tome.cloud.told = ids;
-        let _ = self.tome.cloud.keep();
-        if !dropped.is_empty() {
-            self.save();
-        }
         self.redraw_tiles();
     }
 
-    /// Horadric's schedules that fire with no armed stone, as id and
-    /// name, from the cloud's last list.
-    pub(super) fn cloud_strays(&self) -> Vec<(String, String)> {
+    /// The schedules of this project's repository that fire with no armed
+    /// stone here, as id and name, from the cloud's last list. None while
+    /// the repository is not known: by the name alone another project's
+    /// schedule would be shown, and switched off from here.
+    pub(super) fn cloud_strays(&self, key: &str) -> Vec<(String, String)> {
         let state = &self.tome.cloud;
-        let leaving: Vec<String> = state
-            .off
-            .iter()
-            .map(|o| o.id.clone())
-            .chain(state.disabling.all())
+        let Some(repo) = state.repos.get(key) else {
+            return Vec::new();
+        };
+        // A stone being armed, or maybe armed, shows its own schedule,
+        // while it is there to show it.
+        let stones = self.stones_of(key);
+        let records = state.records.iter().filter(|r| r.key() == key);
+        let claimed: Vec<String> = records
+            .filter(|r| stones.iter().any(|s| s.label == r.label()))
+            .map(|r| r.name.clone())
             .collect();
-        let arming: Vec<String> = state
-            .arming
-            .all()
-            .iter()
-            .filter_map(|ck| ck.split_once('\n'))
-            .map(|(_, label)| format!("{}{label}", Armed::NAMED))
-            .collect();
-        strays(&self.tome.errands, &state.triggers, &leaving, &arming)
+        strays(
+            &self.tome.errands,
+            &state.triggers,
+            repo,
+            &state.leaving(),
+            &claimed,
+        )
     }
 
     /// Switches a stray schedule off, the human's pick from the tome's
-    /// menu in the project with this key.
+    /// menu in the project with this key, confirmed there.
     pub(super) fn cloud_stray_off(&mut self, key: &str, id: &str) {
-        let Some((id, name)) = self.cloud_strays().into_iter().find(|(i, _)| i == id) else {
+        let Some((id, name)) = self.cloud_strays(key).into_iter().find(|(i, _)| i == id) else {
             return;
         };
-        let dir = self.project_dir(key);
         self.cloud_off(vec![Off {
             id,
-            dir: dir.map_or_else(String::new, |d| d.to_string_lossy().into_owned()),
+            dir: self.cloud_folder(key),
             name,
+            key: key.to_string(),
+            told: false,
         }]);
     }
 
@@ -1287,7 +2006,7 @@ impl App {
             return None;
         }
         Some(face(
-            self.cloud_arming(key, &stone.label),
+            self.cloud_odd(key, stone),
             self.armed(key, stone),
             self.tome.cloud.look(),
             now,
@@ -1316,6 +2035,9 @@ mod tests {
             .collect()
     }
 
+    const WIDGETS: &str = "https://github.com/acme/widgets";
+    const GADGETS: &str = "https://github.com/acme/gadgets";
+
     fn trigger(id: &str, name: &str, live: bool) -> Trigger {
         Trigger {
             id: id.into(),
@@ -1326,7 +2048,7 @@ mod tests {
             last_fired: None,
             next_run: None,
             created: None,
-            repo: None,
+            repo: Some(WIDGETS.into()),
             model: None,
             prompt: None,
             environment: None,
@@ -1421,7 +2143,7 @@ mod tests {
         assert!(text.contains("none of your account's connectors"));
         assert!(text.contains("\"0 8 * * *\". By this PC's clock today that is 09:00"));
         assert!(text.contains("On GitHub's copy of widgets:\n1. say"));
-        assert!(text.contains("its cloud schedule switched off"));
+        assert!(text.contains("stays so for a minute, it is disarmed"));
         let odd = arm_text(&stone(), "x", "0 1,2 * * *", 3600);
         assert!(odd.contains("as the cron line \"0 1,2 * * *\".\n"));
     }
@@ -1495,59 +2217,6 @@ mod tests {
     }
 
     #[test]
-    fn strays_are_our_live_schedules_that_no_stone_holds() {
-        let held = armed(&[("p\nDaily", Some("trig_1"), 100)]);
-        let mut quest = trigger("trig_5", "horadric: Fix the login redirect", true);
-        quest.when = Some(When::Once(MONDAY));
-        let listed = [
-            trigger("trig_1", "horadric: Daily", true),
-            trigger("trig_2", "horadric: Stray", true),
-            trigger("trig_3", "horadric: Old", false),
-            trigger("trig_4", "Widgets build check", true),
-            quest,
-            trigger("trig_6", "horadric: Leaving", true),
-            trigger("trig_7", "horadric: Weekly", true),
-        ];
-        let all = strays(&held, &listed, &[], &[]);
-        let ids: Vec<&str> = all.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(ids, ["trig_2", "trig_6", "trig_7"]);
-        assert_eq!(all[0].1, "horadric: Stray");
-        // One being switched off, and one whose stone is being armed now.
-        let fewer = strays(
-            &held,
-            &listed,
-            &["trig_6".to_string()],
-            &["horadric: Weekly".to_string()],
-        );
-        assert_eq!(fewer, [("trig_2".to_string(), "horadric: Stray".to_string())]);
-    }
-
-    #[test]
-    fn a_stone_gone_from_its_project_gives_its_arming_up() {
-        let held = armed(&[
-            ("p\nDaily", Some("trig_1"), 100),
-            ("p\nWeekly", Some("trig_2"), 100),
-            ("p\nHere", None, 100),
-            ("q\nDaily", Some("trig_3"), 100),
-        ]);
-        let labels = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(gone(&held, "p", &labels(&["Daily", "Weekly"])).is_empty());
-        assert_eq!(gone(&held, "p", &labels(&["Daily"])), ["p\nWeekly"]);
-        // One cast here has nothing in the cloud, and stays as it was.
-        assert_eq!(gone(&held, "p", &[]), ["p\nDaily", "p\nWeekly"]);
-        assert_eq!(gone(&held, "q", &labels(&["Other"])), ["q\nDaily"]);
-        assert!(gone(&held, "r", &[]).is_empty());
-    }
-
-    #[test]
-    fn a_half_written_file_is_not_believed() {
-        assert!(trusted(false, ""));
-        assert!(trusted(true, "{\"runewords\": []}"));
-        assert!(!trusted(true, ""));
-        assert!(!trusted(true, "{\"runewords\": ["));
-    }
-
-    #[test]
     fn the_cloud_is_listed_when_a_tome_opens_and_has_cause() {
         let tome = Look {
             relevant: true,
@@ -1579,7 +2248,6 @@ mod tests {
         };
         assert!(!fresh(|_| {}));
         assert!(fresh(|l| l.by_hand = true));
-        assert!(fresh(|l| l.owed = true));
         assert!(fresh(|l| l.unsure = true));
     }
 
@@ -1589,16 +2257,16 @@ mod tests {
         let held = armed(&[("p\nDaily", Some("trig_1"), now - 2 * HOUR)]);
         let a = held.get("p\nDaily");
         // Being armed, whatever else is known.
-        let arming = face(true, None, None, now, 0);
+        let arming = face(Some(Odd::Arming), None, None, now, 0);
         assert_eq!(arming.progress.as_deref(), Some("Arming"));
         assert!(!arming.marked);
         assert_eq!(arming.span, None);
         // Not armed, and armed for here with no trigger: a click arms it.
-        assert!(face(false, None, None, now, 0).marked);
+        assert!(face(None, None, None, now, 0).marked);
         let here = armed(&[("p\nDaily", None, now)]);
-        assert!(face(false, here.get("p\nDaily"), None, now, 0).marked);
+        assert!(face(None, here.get("p\nDaily"), None, now, 0).marked);
         // Armed, the cloud never asked: no times, and no ring to fill.
-        let unasked = face(false, a, None, now, 0);
+        let unasked = face(None, a, None, now, 0);
         assert!(!unasked.marked);
         assert_eq!(unasked.span, None);
         assert_eq!(unasked.lines[0], "Armed in Claude's cloud");
@@ -1607,7 +2275,7 @@ mod tests {
         t.next_run = Some(MONDAY + 32 * HOUR);
         let listed = [t.clone()];
         let look = Some((&listed[..], now - HOUR));
-        let fresh = face(false, a, look, now, 3600);
+        let fresh = face(None, a, look, now, 3600);
         assert_eq!(
             fresh.lines,
             [
@@ -1620,15 +2288,30 @@ mod tests {
         assert_eq!(fresh.span, Some((now - 2 * HOUR, MONDAY + 32 * HOUR)));
         t.last_fired = Some(MONDAY + 8 * HOUR);
         let listed = [t];
-        let ran = face(false, a, Some((&listed[..], now - HOUR)), now, 3600);
+        let ran = face(None, a, Some((&listed[..], now - HOUR)), now, 3600);
         assert_eq!(ran.lines[0], "Last ran in the cloud at 09:00");
         assert_eq!(ran.span, Some((MONDAY + 8 * HOUR, MONDAY + 32 * HOUR)));
         // Armed, and its trigger was not in the answer.
         let other = [trigger("trig_9", "horadric: Other", true)];
-        let missing = face(false, a, Some((&other[..], now)), now, 0);
+        let missing = face(None, a, Some((&other[..], now)), now, 0);
         assert!(!missing.marked);
         assert_eq!(missing.span, None);
         assert_eq!(missing.lines[1], "Its times were not in the cloud's answer");
+        // Neither armed nor not: each says which, whatever else is known,
+        // and none is marked as one a click arms.
+        for (odd, under, line) in [
+            (Odd::Unsure, "Unsure", "May be armed in the cloud"),
+            (Odd::Leaving, "Still on", "Still on in the cloud"),
+            (Odd::Changed, "Changed", "Its steps or its schedule changed"),
+        ] {
+            for held in [None, a] {
+                let f = face(Some(odd), held, look, now, 0);
+                assert_eq!(f.progress.as_deref(), Some(under));
+                assert!(f.lines[0].starts_with(line), "{:?}", f.lines);
+                assert!(!f.marked && f.span.is_none());
+            }
+            assert!(!odd.why().is_empty());
+        }
     }
 
     #[test]
@@ -1712,6 +2395,8 @@ mod tests {
                 id: "trig_01EXAMPLE".into(),
                 dir: String::new(),
                 name: "Daily".into(),
+                key: "p".into(),
+                told: false,
             }],
             ..Kept::default()
         };
@@ -1757,5 +2442,315 @@ mod tests {
         assert!(!Seen::of(&t).trigger().enabled);
         let kept: Kept = serde_json::from_str("{}").unwrap();
         assert!(kept.off.is_empty() && kept.at.is_none() && !kept.whole);
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn strays_are_this_repositorys_live_schedules_that_no_stone_holds() {
+        let held = armed(&[("p\nDaily", Some("trig_1"), 100)]);
+        let mut quest = trigger("trig_5", "horadric: Fix the login redirect", true);
+        quest.when = Some(When::Once(MONDAY));
+        let listed = [
+            trigger("trig_1", "horadric: Daily", true),
+            trigger("trig_2", "horadric: Stray", true),
+            trigger("trig_3", "horadric: Old", false),
+            trigger("trig_4", "Widgets build check", true),
+            quest,
+            trigger("trig_6", "horadric: Leaving", true),
+            trigger("trig_7", "horadric: Weekly", true),
+        ];
+        let all = strays(&held, &listed, WIDGETS, &[], &[]);
+        let ids: Vec<&str> = all.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["trig_2", "trig_6", "trig_7"]);
+        assert_eq!(all[0].1, "horadric: Stray");
+        // One being switched off, and one whose stone is being armed or
+        // may be armed, which shows it.
+        let fewer = strays(
+            &held,
+            &listed,
+            WIDGETS,
+            &names(&["trig_6"]),
+            &names(&["horadric: Weekly"]),
+        );
+        assert_eq!(
+            fewer,
+            [("trig_2".to_string(), "horadric: Stray".to_string())]
+        );
+    }
+
+    #[test]
+    fn two_projects_with_a_stone_of_one_name_never_take_each_others_schedule() {
+        // Widgets and gadgets each have a stone named Daily, and the
+        // account's one list holds both schedules under the one name.
+        let mut theirs = trigger("trig_2", "horadric: Daily", true);
+        theirs.repo = Some(GADGETS.into());
+        let mut nowhere = trigger("trig_3", "horadric: Daily", true);
+        nowhere.repo = None;
+        let listed = [trigger("trig_1", "horadric: Daily", true), theirs, nowhere];
+        let none = BTreeMap::new();
+        let ids = |repo: &str| -> Vec<String> {
+            let found = strays(&none, &listed, repo, &[], &[]);
+            found.into_iter().map(|(id, _)| id).collect()
+        };
+        // Neither tome lists the other's as a stray to switch off, and
+        // one that names no repository is shown in neither.
+        assert_eq!(ids(WIDGETS), ["trig_1"]);
+        assert_eq!(ids("git@github.com:Acme/Gadgets.git"), ["trig_2"]);
+        assert!(ids("https://github.com/acme/other").is_empty());
+        // Arming refuses for the one that is this repository's only.
+        let found = |repo: &str| -> Vec<&str> {
+            let all = named("horadric: Daily", &listed, repo, &[]);
+            all.into_iter().map(|t| t.id.as_str()).collect()
+        };
+        assert_eq!(found(WIDGETS), ["trig_1"]);
+        assert_eq!(found(GADGETS), ["trig_2"]);
+        assert!(named("horadric: Daily", &listed, WIDGETS, &names(&["trig_1"])).is_empty());
+        assert!(named("horadric: Weekly", &listed, WIDGETS, &[]).is_empty());
+        // A lost create of widgets' stone adopts widgets' own, and with
+        // only gadgets' in the list it adopts nothing.
+        let rec = record("p\nDaily", 1000);
+        let late = 1000 + ANSWERED;
+        assert_eq!(
+            settle(&rec, false, (&listed, true, late), Some(WIDGETS), &[]),
+            Settle::Adopt("trig_1".into())
+        );
+        assert_eq!(
+            settle(&rec, false, (&listed[1..], true, late), Some(WIDGETS), &[]),
+            Settle::Clear
+        );
+        // And "Switch off" there never reaches gadgets' schedule.
+        let off = Record { off: true, ..rec };
+        assert_eq!(
+            settle(&off, false, (&listed, true, late), Some(WIDGETS), &[]),
+            Settle::Off(names(&["trig_1"]), true)
+        );
+        assert_eq!(
+            settle(&off, false, (&listed[1..], true, late), Some(WIDGETS), &[]),
+            Settle::Off(Vec::new(), true)
+        );
+    }
+
+    #[test]
+    fn a_schedule_found_is_adopted_only_with_the_stones_clock_and_steps() {
+        let mut t = trigger("trig_1", "horadric: Daily", true);
+        // Its steps not known, as after a restart: offered, with that said.
+        assert!(adoptable(&t, "0 8 * * *", "Check the dependencies"));
+        assert!(!adoptable(&t, "0 9 * * *", "Check the dependencies"));
+        t.prompt = Some("Check the dependencies".into());
+        assert!(adoptable(&t, "0 8 * * *", "Check the dependencies"));
+        assert!(!adoptable(&t, "0 8 * * *", "Check the licences"));
+        t.when = Some(When::Once(MONDAY));
+        assert!(!adoptable(&t, "0 8 * * *", "Check the dependencies"));
+    }
+
+    #[test]
+    fn a_file_reads_as_missing_broken_or_whole() {
+        assert_eq!(File::of(false, ""), File::Missing);
+        assert_eq!(File::of(false, "{}"), File::Missing);
+        assert_eq!(File::of(true, "{\"runewords\": []}"), File::Whole);
+        // Caught between an editor's truncate and its write, or half way.
+        assert_eq!(File::of(true, ""), File::Broken);
+        assert_eq!(File::of(true, "{\"runewords\": ["), File::Broken);
+    }
+
+    #[test]
+    fn a_stone_is_gone_only_when_its_file_reads_whole_without_it() {
+        let files = |project, global| Files { project, global };
+        let (missing, broken, whole) = (File::Missing, File::Broken, File::Whole);
+        // There: fine, or changed, however the files read.
+        for f in [files(missing, missing), files(whole, broken)] {
+            assert_eq!(sight(Some(true), Some(Source::Project), f), Sight::Fine);
+            assert_eq!(sight(Some(false), Some(Source::Project), f), Sight::Changed);
+        }
+        // Not there. A project stone, or one not seen in this run:
+        for source in [Some(Source::Project), None] {
+            let gone = |f| sight(None, source, f);
+            assert_eq!(gone(files(whole, whole)), Sight::Gone);
+            assert_eq!(gone(files(whole, missing)), Sight::Gone);
+            // A stash, a checkout of a branch without the config, an
+            // editor that deletes and then renames.
+            assert_eq!(gone(files(missing, whole)), Sight::Hidden);
+            assert_eq!(gone(files(missing, missing)), Sight::Hidden);
+            // Half written, or moved to a file that is.
+            assert_eq!(gone(files(broken, whole)), Sight::Hidden);
+            assert_eq!(gone(files(whole, broken)), Sight::Hidden);
+        }
+        // One of the file every project shares is judged by that file.
+        let gone = |f| sight(None, Some(Source::Global), f);
+        assert_eq!(gone(files(missing, whole)), Sight::Gone);
+        assert_eq!(gone(files(whole, whole)), Sight::Gone);
+        assert_eq!(gone(files(whole, missing)), Sight::Hidden);
+        assert_eq!(gone(files(whole, broken)), Sight::Hidden);
+        assert_eq!(gone(files(broken, whole)), Sight::Hidden);
+    }
+
+    #[test]
+    fn a_stone_is_disarmed_only_after_a_minute_of_reads_that_agree() {
+        /// The reads in turn, as when and what: whether the last disarms.
+        fn after(reads: &[(u64, Sight)]) -> bool {
+            let mut doubt = None;
+            let mut disarm = false;
+            for (now, sight) in reads {
+                assert!(!disarm, "disarmed before the last read");
+                (doubt, disarm) = weigh(doubt, *sight, *now);
+            }
+            disarm
+        }
+        use Sight::{Changed, Fine, Gone, Hidden};
+        // One read never does, however long ago the last one was.
+        assert!(!after(&[(1000, Gone)]));
+        assert!(!after(&[(1000, Fine), (5000, Gone)]));
+        // Two do, a minute apart, and not a second sooner.
+        assert!(!after(&[(1000, Gone), (1000 + SETTLE - 1, Gone)]));
+        assert!(after(&[(1000, Gone), (1000 + SETTLE, Gone)]));
+        assert!(after(&[(1000, Changed), (1001, Changed), (1000 + SETTLE, Changed)]));
+        // A `git stash` and its pop, a checkout and back: within the
+        // minute the stone is there again and nothing is switched off.
+        assert!(!after(&[(1000, Gone), (1030, Fine), (1000 + SETTLE, Fine)]));
+        // Back for one read, the count starts again from the next.
+        assert!(!after(&[(1000, Gone), (1030, Fine), (1031, Gone), (1061, Gone)]));
+        assert!(after(&[(1000, Gone), (1030, Fine), (1031, Gone), (1091, Gone)]));
+        // A read that cannot be believed breaks the run as well.
+        assert!(!after(&[(1000, Gone), (1030, Hidden), (1061, Gone), (1062, Gone)]));
+        // Missing or half written never disarms, for however long.
+        assert!(!after(&[(1000, Hidden), (2000, Hidden), (9000, Hidden)]));
+        // Gone and changed are not one run.
+        assert!(!after(&[(1000, Gone), (1059, Changed), (1061, Changed)]));
+        assert!(after(&[(1000, Gone), (1059, Changed), (1119, Changed)]));
+        // A clock set back counts from anew rather than from the future.
+        assert!(!after(&[(1000, Gone), (900, Gone)]));
+        assert_eq!(weigh(None, Fine, 1000), (None, false));
+    }
+
+    fn record(ck: &str, at: u64) -> Record {
+        Record {
+            ck: ck.into(),
+            name: format!("horadric: {}", ck.split_once('\n').unwrap().1),
+            dir: String::new(),
+            at,
+            steps: 7,
+            off: false,
+        }
+    }
+
+    #[test]
+    fn a_create_whose_answer_was_lost_is_settled_by_a_list_that_can_tell() {
+        let rec = record("p\nDaily", 1000);
+        assert_eq!((rec.key(), rec.label()), ("p", "Daily"));
+        let late = 1000 + ANSWERED;
+        let mine = [
+            trigger("trig_1", "horadric: Daily", true),
+            trigger("trig_9", "horadric: Weekly", true),
+        ];
+        let others = [trigger("trig_9", "horadric: Weekly", true)];
+        let repo = Some(WIDGETS);
+        let ask = |triggers: &[Trigger], whole, began| {
+            settle(&rec, false, (triggers, whole, began), repo, &[])
+        };
+        // The cloud made it: adopted, from a whole list or a part of one.
+        assert_eq!(ask(&mine, true, late), Settle::Adopt("trig_1".into()));
+        assert_eq!(ask(&mine, false, 1001), Settle::Adopt("trig_1".into()));
+        // A whole list without it, asked once the create must have ended.
+        assert_eq!(ask(&others, true, late), Settle::Clear);
+        // A list that is not whole proves nothing gone, nor does one
+        // asked while the create could still land.
+        assert_eq!(ask(&others, false, late), Settle::Stay);
+        assert_eq!(ask(&others, true, late - 1), Settle::Stay);
+        // Its create still on its way: its own answer is waited for.
+        assert_eq!(
+            settle(&rec, true, (&mine, true, late), repo, &[]),
+            Settle::Stay
+        );
+        // The repository not known: the name alone decides nothing.
+        assert_eq!(
+            settle(&rec, false, (&mine, true, late), None, &[]),
+            Settle::Stay
+        );
+        // One that fires no more, a quest of the name, and one a stone
+        // holds or that is being switched off, are not its schedule.
+        let mut once = trigger("trig_2", "horadric: Daily", true);
+        once.when = Some(When::Once(MONDAY));
+        let dead = [trigger("trig_1", "horadric: Daily", false), once];
+        assert_eq!(ask(&dead, true, late), Settle::Clear);
+        assert_eq!(
+            settle(&rec, false, (&mine, true, late), repo, &names(&["trig_1"])),
+            Settle::Clear
+        );
+        // Two of the name: the human's to say.
+        let two = [
+            trigger("trig_1", "horadric: Daily", true),
+            trigger("trig_2", "horadric: Daily", true),
+        ];
+        assert_eq!(ask(&two, true, late), Settle::Several);
+        // "Switch off": every one found is switched off. The record is
+        // struck once one was found, or a list that can tell has none.
+        let off = Record {
+            off: true,
+            ..rec.clone()
+        };
+        let ask = |triggers: &[Trigger], whole, began| {
+            settle(&off, false, (triggers, whole, began), repo, &[])
+        };
+        assert_eq!(
+            ask(&two, false, 1001),
+            Settle::Off(names(&["trig_1", "trig_2"]), true)
+        );
+        assert_eq!(ask(&others, true, late), Settle::Off(Vec::new(), true));
+        assert_eq!(ask(&others, false, late), Settle::Off(Vec::new(), false));
+        assert_eq!(ask(&others, true, 1001), Settle::Off(Vec::new(), false));
+    }
+
+    #[test]
+    fn a_record_asks_for_a_list_only_until_one_could_have_decided_it() {
+        // Never listed, or listed before the create could have ended.
+        assert!(unweighed(1000, None));
+        assert!(unweighed(1000, Some(999)));
+        assert!(unweighed(1000, Some(1000 + ANSWERED - 1)));
+        // Left standing by a late enough list, as by one that was not
+        // whole: no tome that opens asks again for it.
+        assert!(!unweighed(1000, Some(1000 + ANSWERED)));
+        // The create's own two calls fit in the wait.
+        assert!(ANSWERED > 2 * helper::LONGEST.as_secs());
+    }
+
+    #[test]
+    fn what_is_owed_and_what_is_being_armed_outlive_the_app() {
+        let dir = folder("records");
+        let kept = Kept {
+            off: vec![Off {
+                id: "trig_01EXAMPLE".into(),
+                dir: String::new(),
+                name: "Daily".into(),
+                key: "p".into(),
+                told: true,
+            }],
+            arming: vec![record("p\nWeekly", 1000)],
+            repos: [("p".to_string(), WIDGETS.to_string())].into(),
+            ..Kept::default()
+        };
+        write(&dir, &kept).unwrap();
+        let (back, bad) = read(&dir);
+        assert!(!bad);
+        assert_eq!(back.off, kept.off);
+        assert_eq!(back.arming, kept.arming);
+        assert_eq!(back.repos, kept.repos);
+        // What a stone left behind shows on that stone, in its project.
+        assert!(back.off[0].of("p", "Daily"));
+        assert!(!back.off[0].of("q", "Daily") && !back.off[0].of("p", "Weekly"));
+        let stray = Off {
+            name: "horadric: Daily".into(),
+            ..back.off[0].clone()
+        };
+        assert!(stray.of("p", "Daily"));
+        // A file from before the records reads, and has the cloud listed.
+        let old: Kept =
+            serde_json::from_str(r#"{"off":[{"id":"trig_1","dir":"","name":"Daily"}],"unsure":2}"#)
+                .unwrap();
+        assert!(old.arming.is_empty() && old.unsure > 0);
+        assert_eq!((old.off[0].key.as_str(), old.off[0].told), ("", false));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

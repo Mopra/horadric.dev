@@ -18,6 +18,7 @@ use horadric_core::runeword::{self, Armed, Clocked, Event, Rune, Runeword, Step,
 use horadric_core::{ship, warriv};
 
 use super::cast_key;
+use super::cloud_stones::Ask;
 use crate::app::{self, unix_now, App, SessionSpec};
 use crate::dialog::{Dialog, Tone};
 use crate::quests::{Runner as _, Warriv as _};
@@ -217,8 +218,11 @@ impl App {
         }
         let mut changed = false;
         for key in keys {
-            let stones = self.stones_of(&key);
-            changed |= self.cloud_gone(&key, &stones);
+            // One read for the stones and for how their files read: a
+            // stone missing from a file that is not there, or is half
+            // written, is not a stone taken away.
+            let (stones, files) = self.stones_read(&key);
+            changed |= self.cloud_watch(&key, &stones, files, now);
             let casting = self.project_runewords(&key);
             let mut clock = Vec::new();
             for stone in stones.iter().filter(|s| clocked(s)) {
@@ -227,8 +231,14 @@ impl App {
                     continue;
                 };
                 if !armed.fits(stone) {
-                    self.tome.errands.remove(&ck);
-                    changed = true;
+                    // One the cloud runs is disarmed by `cloud_watch`,
+                    // once the change has settled: switching its schedule
+                    // off cannot be taken back, and the cloud runs the
+                    // steps it was armed with whatever the file says.
+                    if armed.trigger.is_none() {
+                        self.tome.errands.remove(&ck);
+                        changed = true;
+                    }
                     continue;
                 }
                 // Stopped by hand, or lost with the app: it is not running.
@@ -604,7 +614,11 @@ impl App {
             if stone.cloud() {
                 return self.arm_cloud(key, label);
             }
+            // Moved from the cloud to this PC and armed here before its
+            // old schedule was switched off: that one goes now.
+            let before = self.cloud_before();
             self.tome.errands.insert(ck, Armed::new(&stone, unix_now()));
+            self.cloud_disarmed(before);
         }
         self.save();
         self.redraw_tiles();
@@ -661,7 +675,8 @@ pub(in crate::app) fn ask_to_arm(key: &str, label: &str) {
 
 /// Asks before a cloud stone is armed: the yes lets Claude's cloud run it
 /// under the human's account for as long as it stays armed. One that the
-/// cloud could not run says why and asks nothing.
+/// cloud could not run says why and asks nothing, and where a schedule of
+/// its name already runs there, the question is whether to take that one.
 fn ask_to_arm_cloud(key: &str, label: &str) {
     let Some(question) = app::with_app(|a| {
         a.unarmed(key, label)
@@ -670,8 +685,9 @@ fn ask_to_arm_cloud(key: &str, label: &str) {
     .flatten() else {
         return;
     };
-    let (title, text) = match question {
-        Ok(asked) => asked,
+    let (title, text, adopt) = match question {
+        Ok(Ask::Arm { title, text }) => (title, text, None),
+        Ok(Ask::Adopt { title, text, id }) => (title, text, Some(id)),
         Err(why) => {
             app::with_app(|a| {
                 a.toasts
@@ -680,15 +696,23 @@ fn ask_to_arm_cloud(key: &str, label: &str) {
             return;
         }
     };
+    let yes = match adopt {
+        Some(_) => "Take it",
+        None => "Arm in the cloud",
+    };
     let pressed = app::ask(&Dialog {
         tone: Tone::Warning,
         title: &title,
         text: &text,
-        buttons: &["Not now", "Arm in the cloud"],
+        buttons: &["Not now", yes],
         default: 0,
         check: None,
     });
     if pressed == Some(1) {
-        app::with_app(|a| a.arm_cloud(key, label));
+        app::with_app(|a| match &adopt {
+            // No second schedule beside the one that already runs.
+            Some(id) => a.cloud_adopt(key, label, id),
+            None => a.arm_cloud(key, label),
+        });
     }
 }

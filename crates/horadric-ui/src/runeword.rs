@@ -40,7 +40,7 @@ const KEYS_APART: Duration = Duration::from_millis(400);
 mod errand;
 #[path = "cloud_stones.rs"]
 mod cloud_stones;
-use cloud_stones::Click;
+use cloud_stones::{Click, Odd};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
@@ -83,10 +83,12 @@ pub(in crate::app) struct Tome {
     files: RefCell<HashMap<PathBuf, Read>>,
 }
 
-/// A file of stones as last read: when it changed and its stones.
+/// A file of stones as last read: when it changed, its text, and how that
+/// text read.
 struct Read {
     stamp: Option<(SystemTime, u64)>,
     text: Rc<String>,
+    file: cloud_stones::File,
 }
 
 impl Tome {
@@ -104,13 +106,16 @@ impl Tome {
         }
     }
 
-    /// A file's text, read again only once it changed.
-    fn text(&self, path: &Path) -> Rc<String> {
+    /// A file's text, read again only once it changed, and how it read:
+    /// missing, not JSON, or whole. Both are of the one read, so what is
+    /// concluded from a stone missing in the text is concluded from the
+    /// file the text came from, not from a second look at the disk.
+    fn read(&self, path: &Path) -> (Rc<String>, cloud_stones::File) {
         let meta = std::fs::metadata(path).ok();
         let stamp = meta.and_then(|m| Some((m.modified().ok()?, m.len())));
         let mut files = self.files.borrow_mut();
         if let Some(r) = files.get(path).filter(|r| r.stamp == stamp) {
-            return Rc::clone(&r.text);
+            return (Rc::clone(&r.text), r.file);
         }
         let text = Rc::new(
             stamp
@@ -118,28 +123,46 @@ impl Tome {
                 .map(|t| t.trim_start_matches('\u{feff}').to_string())
                 .unwrap_or_default(),
         );
+        // Gone between the look and the read, it reads as there and not
+        // whole, which decides nothing.
+        let file = cloud_stones::File::of(stamp.is_some(), &text);
         files.insert(
             path.to_path_buf(),
             Read {
                 stamp,
                 text: Rc::clone(&text),
+                file,
             },
         );
-        text
+        (text, file)
+    }
+
+    /// Every stone a project in `dir` has, as the Runetome lays them out,
+    /// and how the two files they were read from read.
+    pub(in crate::app) fn stones_read(
+        &self,
+        dir: Option<&Path>,
+    ) -> (Vec<Stone>, cloud_stones::Files) {
+        let (project, in_project) = dir
+            .map(|d| self.read(&horadric_hooks::tasks::config_file(d)))
+            .unwrap_or_default();
+        let (global, in_global) = horadric_hooks::tasks::runewords_file()
+            .map(|f| self.read(&f))
+            .unwrap_or_default();
+        let stones = runeword::stones(&project, &global)
+            .into_iter()
+            .filter(|s| s.source != Source::BuiltIn || !self.hidden.contains(&s.label))
+            .collect();
+        let files = cloud_stones::Files {
+            project: in_project,
+            global: in_global,
+        };
+        (stones, files)
     }
 
     /// Every stone a project in `dir` has, as the Runetome lays them out.
     pub(in crate::app) fn stones(&self, dir: Option<&Path>) -> Vec<Stone> {
-        let project = dir
-            .map(|d| self.text(&horadric_hooks::tasks::config_file(d)))
-            .unwrap_or_default();
-        let global = horadric_hooks::tasks::runewords_file()
-            .map(|f| self.text(&f))
-            .unwrap_or_default();
-        runeword::stones(&project, &global)
-            .into_iter()
-            .filter(|s| s.source != Source::BuiltIn || !self.hidden.contains(&s.label))
-            .collect()
+        self.stones_read(dir).0
     }
 
     fn typing(&self, id: &str) -> bool {
@@ -167,6 +190,12 @@ impl App {
     /// Every stone the project with this key has.
     pub(in crate::app) fn stones_of(&self, key: &str) -> Vec<Stone> {
         self.tome.stones(self.project_dir(key).as_deref())
+    }
+
+    /// Every stone the project with this key has, and how the files they
+    /// were read from read.
+    fn stones_read(&self, key: &str) -> (Vec<Stone>, cloud_stones::Files) {
+        self.tome.stones_read(self.project_dir(key).as_deref())
     }
 
     /// The runewords cast on the project with this key, rather than on one
@@ -1223,8 +1252,11 @@ pub(in crate::app) fn stone_clicked(key: &str, label: &str) {
     const STOP: usize = 1;
     let casting = app::with_app(|a| a.casting(key, label)).unwrap_or_default();
     let (cloud, unarmed) = app::with_app(|a| {
-        let cloud = a.any_stone(key, label).is_some_and(|s| s.cloud());
-        (cloud, a.unarmed(key, label).is_some())
+        let stone = a.any_stone(key, label).filter(|s| s.cloud());
+        // One that is neither armed nor plainly not has nothing to ask
+        // before arming: its menu says what it waits for.
+        let odd = stone.as_ref().is_some_and(|s| a.cloud_odd(key, s).is_some());
+        (stone.is_some(), a.unarmed(key, label).is_some() && !odd)
     })
     .unwrap_or_default();
     let click = cloud_stones::click(!casting.is_empty(), cloud, unarmed);
@@ -1341,9 +1373,13 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
     const DISARM: usize = 9;
     const RUN: usize = 10;
     const LOOK: usize = 11;
+    const UNSURE_OFF: usize = 12;
+    const RETRY: usize = 13;
     const STOP: usize = 100;
     // Plus its place among the strays, so each has an id of its own.
     const STRAY: usize = 1000;
+    // Plus its place among those still to be switched off.
+    const OWED: usize = 2000;
     let Some((stone, casting, armed, cloud)) = app::with_app(|a| {
         let stone = label.and_then(|l| a.any_stone(key, l));
         let casting = label.map(|l| a.casting(key, l)).unwrap_or_default();
@@ -1351,10 +1387,13 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
             .as_ref()
             .filter(|s| errand::clocked(s))
             .map(|s| a.armed(key, s).is_some());
+        let of_cloud = stone.as_ref().filter(|s| s.cloud());
         let cloud = CloudMenu {
-            stone: stone.as_ref().is_some_and(|s| s.cloud()),
-            arming: label.is_some_and(|l| a.cloud_arming(key, l)),
-            strays: a.cloud_strays(),
+            stone: of_cloud.is_some(),
+            odd: of_cloud.and_then(|s| a.cloud_odd(key, s)),
+            left: label.and_then(|l| a.cloud_owed_of(key, l)),
+            strays: a.cloud_strays(key),
+            owed: a.cloud_owed(),
             as_of: a.cloud_as_of(),
             shown: a.cloud_relevant(key),
         };
@@ -1380,17 +1419,34 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
                 let cast = if cloud.stone { "Cast once on this PC" } else { "Cast" };
                 items.push(Item::action(CAST, cast));
             }
-            match armed {
-                _ if cloud.arming => {
+            match (cloud.odd, armed) {
+                (Some(Odd::Arming), _) => {
                     items.push(Item::Disabled("Being armed in the cloud".into()));
                 }
-                Some(true) if cloud.stone => {
+                (Some(Odd::Unsure), _) => {
+                    items.push(Item::Disabled("May be armed in the cloud".into()));
+                    items.push(Item::action(LOOK, "Ask the cloud"));
+                    items.push(Item::action(UNSURE_OFF, "Switch off in the cloud"));
+                }
+                (Some(Odd::Leaving), _) => {
+                    items.push(Item::Disabled("Still on in the cloud".into()));
+                    items.push(Item::action(RETRY, "Try again to switch it off"));
+                    // Switched off or deleted on the web meanwhile, only
+                    // the cloud's list can say so.
+                    items.push(Item::action(LOOK, "Ask the cloud"));
+                }
+                (Some(Odd::Changed), _) => {
+                    items.push(Item::Disabled(
+                        "Changed: switched off in the cloud within a minute".into(),
+                    ));
+                }
+                (None, Some(true)) if cloud.stone => {
                     items.push(Item::action(RUN, "Run now in the cloud"));
                     items.push(Item::action(DISARM, "Disarm and switch off in the cloud"));
                 }
-                Some(true) => items.push(Item::action(DISARM, "Disarm")),
-                Some(false) => items.push(Item::action(ARM, "Arm...")),
-                None => {}
+                (None, Some(true)) => items.push(Item::action(DISARM, "Disarm")),
+                (None, Some(false)) => items.push(Item::action(ARM, "Arm...")),
+                (None, None) => {}
             }
             if s.source == Source::BuiltIn {
                 items.push(Item::action(HIDE, "Put away"));
@@ -1402,21 +1458,31 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
         None => {
             items.push(Item::action(NEW, "Make a new stone"));
             // The cloud's own list, for a tome that has anything there.
-            if cloud.shown || !cloud.strays.is_empty() {
+            if cloud.shown || !cloud.strays.is_empty() || !cloud.owed.is_empty() {
                 items.push(Item::Separator);
                 items.push(Item::Disabled(match &cloud.as_of {
                     Some(when) => format!("Cloud schedules, as the cloud said {when}"),
                     None => "Cloud schedules, the cloud not asked yet".into(),
                 }));
+                // Disarmed here and not yet off there: the account's, so
+                // every tome shows them until the cloud says they are off.
+                if !cloud.owed.is_empty() {
+                    items.push(Item::Disabled("Still on in the cloud:".into()));
+                }
+                items.extend(cloud.owed.iter().enumerate().map(|(i, (_, name))| {
+                    Item::action(OWED + i, format!("Try again to switch off {name}"))
+                }));
                 if !cloud.strays.is_empty() {
-                    items.push(Item::Disabled("Running with no stone:".into()));
+                    items.push(Item::Disabled(
+                        "Running with no stone here, maybe another Horadric's:".into(),
+                    ));
                 }
                 items.extend(
                     cloud
                         .strays
                         .iter()
                         .enumerate()
-                        .map(|(i, (_, name))| Item::action(STRAY + i, format!("Switch off {name}"))),
+                        .map(|(i, (_, name))| Item::action(STRAY + i, format!("Switch off {name}..."))),
                 );
                 items.push(Item::action(LOOK, "Ask the cloud again"));
             }
@@ -1438,12 +1504,25 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
         (RUN, Some(l)) => {
             app::with_app(|a| a.cloud_run(key, l));
         }
-        (LOOK, None) => {
+        (LOOK, _) => {
             app::with_app(|a| a.cloud_look(key, true));
         }
+        (UNSURE_OFF, Some(l)) => {
+            app::with_app(|a| a.cloud_unsure_off(key, l));
+        }
+        (RETRY, Some(_)) => {
+            if let Some(id) = &cloud.left {
+                app::with_app(|a| a.cloud_retry_one(id));
+            }
+        }
+        (p, None) if p >= OWED => {
+            if let Some((id, _)) = cloud.owed.get(p - OWED) {
+                app::with_app(|a| a.cloud_retry_one(id));
+            }
+        }
         (p, None) if p >= STRAY => {
-            if let Some((id, _)) = cloud.strays.get(p - STRAY) {
-                app::with_app(|a| a.cloud_stray_off(key, id));
+            if let Some((id, name)) = cloud.strays.get(p - STRAY) {
+                stray_off(key, id, name);
             }
         }
         (NEW, _) => {
@@ -1472,13 +1551,41 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
     }
 }
 
+/// Asks once, then switches off a schedule that runs with no stone here.
+/// The dev build and the installed Horadric share the account and the
+/// repository, so one's armed stone is the other's stray, and by the
+/// cloud's list alone the two cannot be told apart.
+fn stray_off(key: &str, id: &str, name: &str) {
+    let text = "No stone in this Horadric holds this schedule. Another Horadric on this \
+                account that works on the same repository, such as a dev build beside the \
+                installed one or another PC, may have armed it and would still show it as \
+                armed.\n\nSwitched off, it fires no more. It cannot be switched on again \
+                from here.";
+    let pressed = app::ask(&Dialog {
+        tone: Tone::Warning,
+        title: &format!("Switch off {name}?"),
+        text,
+        buttons: &["Not now", "Switch off"],
+        default: 0,
+        check: None,
+    });
+    if pressed == Some(1) {
+        app::with_app(|a| a.cloud_stray_off(key, id));
+    }
+}
+
 /// What a stone's menu, or the tome's, knows of the cloud.
 struct CloudMenu {
     /// The stone is a cloud stone.
     stone: bool,
-    /// It is being armed now.
-    arming: bool,
-    /// Horadric's schedules that fire with no stone, as id and name.
+    /// Why it is neither plainly armed nor plainly not.
+    odd: Option<Odd>,
+    /// The trigger it left behind that is not switched off yet.
+    left: Option<String>,
+    /// The triggers still to be switched off, as id and name.
+    owed: Vec<(String, String)>,
+    /// This repository's schedules that fire with no stone here, as id
+    /// and name.
     strays: Vec<(String, String)>,
     /// When the cloud was last asked, in words.
     as_of: Option<String>,

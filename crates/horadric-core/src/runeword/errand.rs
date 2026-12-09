@@ -399,9 +399,6 @@ pub struct Reconciled {
     /// The armed stones whose trigger is gone, switched off or ended, by
     /// key: they look armed here and run nowhere.
     pub lost: Vec<String>,
-    /// The ids of Horadric's schedules that still fire and no armed stone
-    /// holds: they run with nothing here that shows them.
-    pub unclaimed: Vec<String>,
 }
 
 impl Armed {
@@ -429,9 +426,30 @@ impl Armed {
         }
     }
 
+    /// A cloud stone taken as armed at `now` by a trigger found in the
+    /// cloud, for the `steps` it was being armed with when the answer to
+    /// its create was lost. A stone that has changed since does not fit
+    /// it, and is disarmed as any other.
+    pub fn adopted(steps: u64, now: u64, trigger: &str) -> Armed {
+        Armed {
+            steps,
+            last: now,
+            fired: None,
+            finished: None,
+            failed: false,
+            running: false,
+            session: None,
+            cast: None,
+            why: String::new(),
+            trigger: Some(trigger.to_string()),
+        }
+    }
+
     /// What Horadric's cloud triggers are named: this, then the stone's
-    /// label. Only a schedule named so is taken for Horadric's own.
-    pub const NAMED: &'static str = "horadric: ";
+    /// label. The name alone makes no schedule a project's own: every
+    /// project of the account names its schedules so, see
+    /// [`crate::cloud::ours`].
+    pub const NAMED: &'static str = crate::cloud::PREFIX;
 
     /// The triggers to switch off after the armed errands went from
     /// `before` to `after`: each one a stone held that none holds now,
@@ -451,11 +469,40 @@ impl Armed {
         out
     }
 
+    /// Whether a trigger is a schedule of the project whose repository is
+    /// `repo` that fires: Horadric's own for that repository, on a cron,
+    /// switched on and not ended. A quest sent to the cloud is named the
+    /// same way and fires once, and a schedule of another project of the
+    /// account is named the same way too: neither is one.
+    pub fn schedule(t: &Trigger, repo: &str) -> bool {
+        t.enabled
+            && t.ended.is_none()
+            && matches!(t.when, Some(When::Cron(_)))
+            && crate::cloud::ours(t, repo)
+    }
+
+    /// The ids of the schedules of the project whose repository is `repo`
+    /// that fire and no armed stone holds: they run with nothing here that
+    /// shows them. A trigger switched off that no stone holds is what a
+    /// disarmed stone leaves behind, the cloud having no delete, and is
+    /// passed over.
+    pub fn unclaimed(
+        armed: &BTreeMap<String, Armed>,
+        triggers: &[Trigger],
+        repo: &str,
+    ) -> Vec<String> {
+        triggers
+            .iter()
+            .filter(|t| Armed::schedule(t, repo))
+            .filter(|t| !armed.values().any(|a| a.trigger.as_ref() == Some(&t.id)))
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
     /// Sets the armed cloud stones against the triggers the cloud lists,
     /// which must be the whole list, since one missing from it is taken
-    /// for lost. Only an errand armed with a trigger is looked at. A
-    /// trigger switched off that no stone holds is what a disarmed stone
-    /// leaves behind, the cloud having no delete, and is passed over.
+    /// for lost. Only an errand armed with a trigger is looked at, and by
+    /// the trigger's id alone, never by its name.
     pub fn reconcile(armed: &BTreeMap<String, Armed>, triggers: &[Trigger]) -> Reconciled {
         let live = |t: &Trigger| t.enabled && t.ended.is_none();
         let mut out = Reconciled::default();
@@ -468,14 +515,6 @@ impl Armed {
                 _ => out.lost.push(key.clone()),
             }
         }
-        out.unclaimed = triggers
-            .iter()
-            .filter(|t| live(t) && t.name.starts_with(Armed::NAMED))
-            // A quest sent to the cloud is named the same way and fires once.
-            .filter(|t| matches!(t.when, Some(When::Cron(_))))
-            .filter(|t| !armed.values().any(|a| a.trigger.as_ref() == Some(&t.id)))
-            .map(|t| t.id.clone())
-            .collect();
         out
     }
 
@@ -1119,6 +1158,8 @@ mod tests {
         );
     }
 
+    const WIDGETS: &str = "https://github.com/acme/widgets";
+
     fn trigger(id: &str, name: &str, cron: bool, enabled: bool) -> Trigger {
         Trigger {
             id: id.into(),
@@ -1132,7 +1173,7 @@ mod tests {
             last_fired: None,
             next_run: None,
             created: None,
-            repo: None,
+            repo: Some(WIDGETS.into()),
             model: None,
             prompt: None,
             environment: None,
@@ -1166,13 +1207,58 @@ mod tests {
             Reconciled {
                 fine: vec!["p\nDaily".into()],
                 lost: vec!["p\nGone".into(), "p\nOff".into(), "p\nOver".into()],
-                unclaimed: vec!["trig_6".into()],
             }
         );
         assert_eq!(
             Armed::reconcile(&BTreeMap::new(), &[]),
             Reconciled::default()
         );
+        // What fires with no stone: not one switched off or ended, not a
+        // quest, not the human's own schedule.
+        assert_eq!(Armed::unclaimed(&armed, &triggers, WIDGETS), ["trig_6"]);
+        assert_eq!(
+            Armed::unclaimed(&BTreeMap::new(), &triggers, "git@github.com:Acme/Widgets.git"),
+            ["trig_1", "trig_6"]
+        );
+    }
+
+    #[test]
+    fn a_schedule_of_another_project_is_never_this_projects() {
+        // Two projects of one account, each with a stone named Daily.
+        let mut theirs = trigger("trig_2", "horadric: Daily", true, true);
+        theirs.repo = Some("https://github.com/acme/gadgets".into());
+        // One that names no repository is nobody's.
+        let mut nowhere = trigger("trig_3", "horadric: Daily", true, true);
+        nowhere.repo = None;
+        let triggers = [
+            trigger("trig_1", "horadric: Daily", true, true),
+            theirs,
+            nowhere,
+        ];
+        let none = BTreeMap::new();
+        assert_eq!(Armed::unclaimed(&none, &triggers, WIDGETS), ["trig_1"]);
+        assert_eq!(
+            Armed::unclaimed(&none, &triggers, "https://github.com/acme/gadgets"),
+            ["trig_2"]
+        );
+        assert!(Armed::unclaimed(&none, &triggers, "https://github.com/acme/other").is_empty());
+        assert!(Armed::unclaimed(&none, &triggers, "").is_empty());
+        assert!(Armed::schedule(&triggers[0], WIDGETS));
+        assert!(!Armed::schedule(&triggers[1], WIDGETS));
+        assert!(!Armed::schedule(&triggers[2], WIDGETS));
+    }
+
+    #[test]
+    fn a_stone_adopted_from_the_cloud_is_armed_for_the_steps_it_was_made_with() {
+        let say = || vec![Rune::Say("Check the dependencies".into())];
+        let stone = cloud_stone(say(), Every::Day(540));
+        let made = Armed::cloud(&stone, 10, "trig_01");
+        let adopted = Armed::adopted(made.steps, 500, "trig_01");
+        assert_eq!(adopted.trigger.as_deref(), Some("trig_01"));
+        assert_eq!(adopted.last, 500);
+        assert!(adopted.fits(&stone));
+        // Changed while the answer was lost: not the stone that was armed.
+        assert!(!adopted.fits(&cloud_stone(say(), Every::Day(600))));
     }
 
     #[test]
