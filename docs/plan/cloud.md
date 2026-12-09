@@ -270,6 +270,60 @@ The local clock skips cloud stones.
   errands live in the running app, and arming is the human's yes.
 - Listed only when the tome opens, with "as of" beside it.
 - Only Horadric's own triggers are shown.
+- **Ours by name and repository, and only a cron.** A stone claims a
+  trigger named `horadric: <label>` that clones the project's
+  repository and has a cron. A one off of the same name is a quest's
+  and is never a stone's. While the repository is not known, nothing is
+  adopted, shown as a stray or switched off.
+- **A switch off is never held by the usage hold.** At 90 % of a limit
+  no call that spends is made, but a switch off is what stops the
+  spending. It is written down as owed before the cloud is asked, and
+  the stone reads "Still on" until the answer to that one switch off
+  says it is off. It is tried again when a tome opens and when the app
+  starts, never from a timer.
+- **A list that is not whole drops and settles nothing.** A stone whose
+  trigger is missing from it stays armed, an owed switch off stays
+  owed, and an arming record is not cleared. What is on the page is
+  still used.
+- **Gone or changed only after 60 seconds over two reads.** A stone is
+  disarmed for being removed, or for other steps or another clock, once
+  the config has said so for 60 seconds without a break, on two reads
+  at least. A config that is missing or does not read disarms nothing:
+  a stash, a checkout or a save caught in the middle is not the human
+  taking the stone away.
+- **Arming has a durable record.** That a schedule is asked for is
+  written to `cloud-stones.json` before the cloud is asked, and struck
+  only on a certain answer. While it stands the stone cannot be armed
+  again, in this run or the next, so a stone is never armed twice. With
+  the answer lost it reads "Unsure" until a list settles it: the one
+  schedule found is adopted, or a whole list made late enough shows
+  none.
+- **The durable file is written by rename**, beside itself and then
+  moved in place, so a crash leaves the old one whole. One that does
+  not read is set aside as `cloud-stones.bad.json`, and the human is
+  told once that owed switch offs may be forgotten.
+- **The human's own word, where the cloud cannot settle it.** A stone
+  that reads "Still on" offers "I switched it off myself", on its menu
+  and in the header's "Still on in the cloud" list. One that reads
+  "Unsure" offers "It was not armed". Each asks once, names
+  claude.ai/code/routines as where to check, and then forgets the owed
+  id or the record with no call to the cloud. Neither does anything
+  while the switch off or the create it is about is still on its way.
+- **Closing a project switches nothing off.** Closing a project in
+  Horadric is not wanting its schedules gone. The close is not held up
+  by a question: a toast names what keeps running, with the count, the
+  labels and claude.ai/code/routines. What is armed, owed and unsure is
+  kept, so the project shows it again when it is opened. Until then
+  every tome's header lists the armed stones of projects that are not
+  open, each with "Switch off", which asks once and then goes the way
+  of any disarm, owed and tried again.
+- **A cloud schedule keeps firing through a Warriv stop.** Stopping
+  Warriv stops what runs on this PC. The cloud's schedules are the
+  account's and fire until they are switched off.
+- **The dev and the installed Horadric share the account and the
+  repository.** Neither can tell the other's schedules from its own
+  strays, so each lists what the other armed as running with no stone
+  here. Switching a stray off asks first and says so.
 - Results: not built. The plan was that `claude/` heads no quest claims
   become blocked "Review" quests. Today only `horadric cloud look`
   names them, as "No quest's", and the app does nothing with them.
@@ -289,7 +343,9 @@ The planner's recommendations. The human has not said yes to them.
   update and run are refused without a person's yes or auto mode's
   review. The helper passes auto mode today so the commands work at
   all. Whether Horadric may do that unasked, for a quest the runner
-  sends or a schedule the human armed, is not decided.
+  sends or a schedule the human armed, is not decided. Today every
+  create follows a click by the human: arming a stone is their yes,
+  and a quest is sent on their click only.
 - **May the runner send a cloud quest by itself in auto and review
   mode?** Claude Code asks a person before a cloud task is made, and
   the human has not said that Horadric may make one with nobody there.
@@ -316,6 +372,14 @@ The planner's recommendations. The human has not said yes to them.
   sent" and `adopt` say the list is too long to be sure, and the human
   looks at claude.ai/code/routines and uses `adopt --force`. Pruning
   old triggers on the web brings the list back to one page.
+- **The word of the human is not checked.** "I switched it off myself"
+  and "It was not armed" ask the cloud nothing. If the schedule is on
+  after all, it fires with nothing here that says so, unless a list
+  shows it as a stray.
+- **A closing project is told of by a toast, which goes by itself.**
+  A toast cannot yet stay until clicked, so what lasts is the list in
+  every tome's header. Asking before the close would be a change to
+  the project menu.
 - **Every create, update and run rests on auto mode's review.** If
   that review says no, or the open question above is answered no,
   nothing is sent unattended.
@@ -349,6 +413,7 @@ The planner's recommendations. The human has not said yes to them.
    state.
 5. **The quest UI.** Built (b8bbbfcf). The row, the reasons, the menu,
    the tile, and "It was sent" and "It was not sent" for a stuck quest.
-6. **The tome UI.** Built (eb1a9154, ed094397). Arming, disarming, run
-   now, and the list with "as of" when a tome opens.
+6. **The tome UI.** Built (eb1a9154, ed094397), hardened (1825197d,
+   090fd1aa, 75265987). Arming, disarming, run now, and the list with
+   "as of" when a tome opens.
 7. **Unclaimed branches as Review quests.** Not built, see Schedules.
