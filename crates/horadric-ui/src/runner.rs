@@ -15,7 +15,7 @@ use horadric_core::{Registry, Usage};
 
 use super::{post, push, with_app, App, Input, WM_HORADRIC_KEPT, WM_HORADRIC_TASK_MENU};
 use crate::ask;
-use crate::board::{Board, Ink, RowState};
+use crate::board::{self, Board, CloudRow, Ink, RowState};
 use crate::menu::{self, Item};
 use crate::questlog::Ask;
 use crate::quests::cloud::{self, Cloud, Pick};
@@ -440,17 +440,24 @@ fn cloud_menu(key: &str, line: usize, title: &str) {
     // After the picks, which are numbered from one in the order shown.
     const EDIT: usize = 100;
     const LOG: usize = 101;
-    let Some((t, picks)) = with_app(|app| {
+    let Some((t, row, picks)) = with_app(|app| {
         let t = app.task_at(key, line, title)?;
         let boards = app.shared.boards.borrow();
         let row = boards.get(key)?.cloud_row(&t, quests::unix_now())?;
         let picks = cloud::picks(row, cloud::session_of(&t).as_ref());
-        Some((t, picks))
+        Some((t, row, picks))
     })
     .flatten() else {
         return;
     };
     if picks.is_empty() {
+        // On its way it has nothing to offer yet, and a click that does
+        // nothing would read as a row that is broken. Only words: the
+        // cloud is not asked.
+        if matches!(row, CloudRow::Sending(_)) {
+            let (what, said) = board::sending_said(title);
+            with_app(|app| app.toast(Toast::Info, &what, &said));
+        }
         return;
     }
     let mut items: Vec<Item> = picks

@@ -266,6 +266,33 @@ pub(super) fn look_due(l: &Look) -> bool {
     l.by_hand || l.owed || l.unsure || (l.relevant && l.age.is_none_or(|age| age >= FRESH))
 }
 
+/// What a left click on a stone does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Click {
+    /// It is being cast: offers to stop it.
+    Stop,
+    /// An errand not armed for its steps: asks to arm it.
+    Arm,
+    /// An armed cloud stone: its menu, where running it now is a pick.
+    Menu,
+    /// Cast on this PC.
+    Cast,
+}
+
+/// What a left click on a stone does. `unarmed` says it is an errand not
+/// armed for the steps it has now. A cloud stone is never cast by a click:
+/// its work is the cloud's, and a click that ran it here would do on this
+/// PC what the human armed for there. Nor does a click run it there, since
+/// that is a model turn nobody asked for by name.
+pub(super) fn click(casting: bool, cloud: bool, unarmed: bool) -> Click {
+    match (casting, unarmed, cloud) {
+        (true, ..) => Click::Stop,
+        (_, true, _) => Click::Arm,
+        (_, _, true) => Click::Menu,
+        _ => Click::Cast,
+    }
+}
+
 /// How a cloud stone shows in the tome.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Face {
@@ -1228,6 +1255,23 @@ mod tests {
                 bypass: false,
                 cloud: true,
             }),
+        }
+    }
+
+    #[test]
+    fn a_click_never_casts_a_cloud_stone_here() {
+        // Any other stone: armed by a click when it is an errand, else cast.
+        assert_eq!(click(false, false, false), Click::Cast);
+        assert_eq!(click(false, false, true), Click::Arm);
+        // A cloud stone: asked to arm, and armed, its menu.
+        assert_eq!(click(false, true, true), Click::Arm);
+        assert_eq!(click(false, true, false), Click::Menu);
+        // One being cast offers only to stop it, whose ever it is.
+        for cloud in [false, true] {
+            for unarmed in [false, true] {
+                assert_eq!(click(true, cloud, unarmed), Click::Stop);
+                assert_ne!(click(false, true, unarmed), Click::Cast);
+            }
         }
     }
 

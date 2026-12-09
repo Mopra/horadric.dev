@@ -40,6 +40,7 @@ const KEYS_APART: Duration = Duration::from_millis(400);
 mod errand;
 #[path = "cloud_stones.rs"]
 mod cloud_stones;
+use cloud_stones::Click;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
@@ -1215,12 +1216,19 @@ fn cast_key(key: &str, label: &str) -> String {
 }
 
 /// What a click on a stone does: offers Stop while it is cast, otherwise
-/// casts it where it can without asking, or asks which session. Outside
+/// casts it where it can without asking, or asks which session. A cloud
+/// stone is never cast by a click, see [`cloud_stones::click`]. Outside
 /// the app's borrow, since a menu runs a loop of its own.
 pub(in crate::app) fn stone_clicked(key: &str, label: &str) {
     const STOP: usize = 1;
     let casting = app::with_app(|a| a.casting(key, label)).unwrap_or_default();
-    if !casting.is_empty() {
+    let (cloud, unarmed) = app::with_app(|a| {
+        let cloud = a.any_stone(key, label).is_some_and(|s| s.cloud());
+        (cloud, a.unarmed(key, label).is_some())
+    })
+    .unwrap_or_default();
+    let click = cloud_stones::click(!casting.is_empty(), cloud, unarmed);
+    if click == Click::Stop {
         let items: Vec<Item> = casting
             .iter()
             .enumerate()
@@ -1235,11 +1243,12 @@ pub(in crate::app) fn stone_clicked(key: &str, label: &str) {
         }
         return;
     }
-    // An errand not armed for its steps is armed by a click, not cast.
-    if app::with_app(|a| a.unarmed(key, label).is_some()).unwrap_or(false) {
-        return errand::ask_to_arm(key, label);
+    match click {
+        Click::Arm => errand::ask_to_arm(key, label),
+        Click::Menu => stone_menu(key, Some(label)),
+        Click::Cast => cast_by_hand(key, label),
+        Click::Stop => {}
     }
-    cast_by_hand(key, label);
 }
 
 /// Casts a stone where it can without asking, or asks which session.
@@ -1366,7 +1375,10 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
                     Item::action(STOP + i, format!("Stop {} ({at})", s.label))
                 }));
             } else if s.steps.is_ok() {
-                items.push(Item::action(CAST, "Cast"));
+                // Said in full on a cloud stone: its menu is what a click
+                // opens, and its work is otherwise the cloud's.
+                let cast = if cloud.stone { "Cast once on this PC" } else { "Cast" };
+                items.push(Item::action(CAST, cast));
             }
             match armed {
                 _ if cloud.arming => {
@@ -1415,14 +1427,10 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
     };
     let label = stone.as_ref().map(|s| s.label.as_str());
     match (picked, label) {
-        (CAST, Some(l)) => {
-            if armed == Some(false) {
-                // Cast once by hand, unarmed: as any stone, asked first.
-                cast_by_hand(key, l);
-            } else {
-                stone_clicked(key, l);
-            }
-        }
+        // Cast once by hand, armed or not: as any stone, asked first. Not
+        // as a click, which would open this menu again on a cloud stone.
+        // The pick is only there while none is cast.
+        (CAST, Some(l)) => cast_by_hand(key, l),
         (ARM, Some(l)) => errand::ask_to_arm(key, l),
         (DISARM, Some(l)) => {
             app::with_app(|a| a.arm(key, l, false));

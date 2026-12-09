@@ -221,6 +221,19 @@ pub fn cloud_row(task: &Task, unsent: bool, now: u64) -> Option<CloudRow> {
     landed_branch(task).map(|_| CloudRow::Landed)
 }
 
+/// What a click on a quest on its way to the cloud is told, as a toast's
+/// title and text. It has no menu until it is stuck, and a click that does
+/// nothing reads as a row that is broken.
+pub fn sending_said(title: &str) -> (String, String) {
+    (
+        format!("Being sent to the cloud: {}", tasks::one_line(title)),
+        format!(
+            "Nothing to do yet. If no answer comes within {} minutes its row reads \"stuck\",              and a click then offers \"It was sent\" and \"It was not sent\".",
+            cloud::STUCK / 60
+        ),
+    )
+}
+
 /// What the right end of a cloud quest's row says, none where the row
 /// reads as any other quest's does: one that waits for another quest
 /// says that first, since it is not sent before.
@@ -535,6 +548,11 @@ mod tests {
             row_note(t, &Ready::Yes, RowState::Cloud, at + 60).as_deref(),
             Some("sending")
         );
+        // A click before it is stuck is told what the row will offer.
+        let (title, said) = sending_said("Fix the login");
+        assert_eq!(title, "Being sent to the cloud: Fix the login");
+        assert!(said.contains("within 10 minutes") && said.contains("\"stuck\""));
+        assert!(said.contains("\"It was sent\"") && said.contains("\"It was not sent\""));
         assert_eq!(
             row_note(t, &Ready::Yes, RowState::Stuck, at + 3600).as_deref(),
             Some("stuck 1h")

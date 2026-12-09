@@ -141,12 +141,21 @@ pub(crate) struct State {
     /// row: a toast is gone in seconds, and the quest stays open for as
     /// long as the reason holds.
     reasons: HashMap<(String, String), String>,
-    /// The quests whose runs the cloud is being asked for, by project and
-    /// title, so a second click costs no second turn.
-    asking: HashSet<(String, String)>,
+    /// The quests the cloud is being asked about, so a second click costs
+    /// no second turn. Held by the thread that asks, as the projects are.
+    asking: Flags,
 }
 
 impl State {
+    /// Marks the quest `title` of project `key` as asked about, until what
+    /// this gives is dropped. None while a question about it is out.
+    fn ask_once(&self, key: &str, title: &str) -> Option<Raised> {
+        // No key and no title holds a line break, so no two quests share
+        // a mark.
+        self.asking.raise(&format!("{key}
+{title}"))
+    }
+
     /// The quests of project `key` that were last not sent, each with why.
     pub(crate) fn reasons(&self, key: &str) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self
@@ -190,7 +199,6 @@ enum Back {
     /// The human said a stuck quest was sent, and the cloud's list was
     /// asked for the trigger: its id, written down, or why not.
     Adopted {
-        key: String,
         title: String,
         result: Result<String, String>,
     },
@@ -1013,10 +1021,6 @@ pub(crate) trait Cloud: Runner {
                     }
                 }
                 Back::Asked { key, title, result } => {
-                    self.tasks_mut()
-                        .cloud
-                        .asking
-                        .remove(&(key.clone(), title.clone()));
                     self.cloud_answered(&key, &title, result);
                 }
                 Back::Stopped { title, id, result } => match result {
@@ -1031,11 +1035,7 @@ pub(crate) trait Cloud: Runner {
                         &format!("{why} Stop it at {}", cloud::link(&id)),
                     ),
                 },
-                Back::Adopted { key, title, result } => {
-                    self.tasks_mut()
-                        .cloud
-                        .asking
-                        .remove(&(key.clone(), title.clone()));
+                Back::Adopted { title, result } => {
                     self.refresh_boards(true);
                     let short = tasks::one_line(&title);
                     match result {
@@ -1216,21 +1216,23 @@ pub(crate) trait Cloud: Runner {
         if !cloud::stuck(task, unix_now()) {
             return;
         }
-        let asking = (key.to_string(), task.title.clone());
-        if !self.tasks_mut().cloud.asking.insert(asking.clone()) {
+        let Some(raised) = self.tasks().cloud.ask_once(key, &task.title) else {
             return;
-        }
+        };
         self.toast(
             Toast::Info,
             &format!("Asking the cloud: {}", tasks::one_line(&task.title)),
             "Looking for its cloud task. This takes a moment.",
         );
         let back = Arc::clone(&self.tasks().cloud.back);
-        let (key, title) = asking;
+        let title = task.title.clone();
         std::thread::spawn(move || {
+            // Let go of when the thread ends, however it ends, and after
+            // what it found was handed over.
+            let _raised = raised;
             let result = adopt(&dir, &title);
             if let Ok(mut b) = back.lock() {
-                b.push(Back::Adopted { key, title, result });
+                b.push(Back::Adopted { title, result });
             }
         });
     }
@@ -1357,18 +1359,20 @@ pub(crate) trait Cloud: Runner {
         let (Some(dir), Some(id)) = (self.project_dir(key), trigger_of(task)) else {
             return;
         };
-        let asking = (key.to_string(), task.title.clone());
-        if !self.tasks_mut().cloud.asking.insert(asking.clone()) {
+        let Some(raised) = self.tasks().cloud.ask_once(key, &task.title) else {
             return;
-        }
+        };
         self.toast(
             Toast::Info,
             &format!("Asking the cloud: {}", tasks::one_line(&task.title)),
             "This takes a moment.",
         );
         let back = Arc::clone(&self.tasks().cloud.back);
-        let (key, title) = asking;
+        let (key, title) = (key.to_string(), task.title.clone());
         std::thread::spawn(move || {
+            // Let go of when the thread ends, however it ends, and after
+            // what it found was handed over.
+            let _raised = raised;
             let result = ask(&dir, &id);
             if let Ok(mut b) = back.lock() {
                 b.push(Back::Asked { key, title, result });
@@ -1754,6 +1758,29 @@ mod tests {
         };
         assert_eq!(early(&flags), None);
         assert!(!flags.any());
+    }
+
+    #[test]
+    fn a_question_to_the_cloud_is_let_go_of_however_its_thread_ends() {
+        let state = State::default();
+        let raised = state.ask_once("a", TITLE).unwrap();
+        // A second click on the quest asks nothing, one on another does.
+        assert!(state.ask_once("a", TITLE).is_none());
+        assert!(state.ask_once("a", "Tidy the footer").is_some());
+        assert!(state.ask_once("b", TITLE).is_some());
+        let dies = std::thread::spawn(move || {
+            let _raised = raised;
+            panic!("as a thread might");
+        });
+        assert!(dies.join().is_err());
+        assert!(!state.asking.any());
+        // An early return lets go as well, and it can be asked again.
+        let early = |state: &State| {
+            let _raised = state.ask_once("a", TITLE)?;
+            None::<()>
+        };
+        assert_eq!(early(&state), None);
+        assert!(state.ask_once("a", TITLE).is_some());
     }
 
     #[test]
