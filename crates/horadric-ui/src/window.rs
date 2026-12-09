@@ -623,15 +623,21 @@ impl Cluster {
         )
     }
 
-    /// Whether a quest waits on the human: one to approve, one asking, or
-    /// one blocked or tangled that only a person can free. Shown on the
+    /// Whether a quest waits on the human: one to approve, one asking,
+    /// one blocked or tangled that only a person can free, one back from
+    /// the cloud to merge, or one stuck on its way there. Shown on the
     /// chevron while the quests are hidden, so hiding never hides it.
     fn quests_call(items: &[Item]) -> bool {
         items.iter().any(|i| {
             i.finish.is_none()
                 && matches!(
                     i.state,
-                    RowState::Review | RowState::Asks | RowState::Blocked | RowState::Tangled
+                    RowState::Review
+                        | RowState::Asks
+                        | RowState::Blocked
+                        | RowState::Tangled
+                        | RowState::Landed
+                        | RowState::Stuck
                 )
         })
     }
@@ -728,7 +734,7 @@ impl Cluster {
                     line: t.line,
                     title: t.title.clone(),
                     state,
-                    note: board::row_note(t, &ready[i], state, now),
+                    note: b.row_note(t, &ready[i], state, now),
                     finish: None,
                     holder: t.holder.clone(),
                     why: b.why(t),

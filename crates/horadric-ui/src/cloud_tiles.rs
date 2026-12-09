@@ -8,7 +8,7 @@
 //! have no source to list them from.
 
 use horadric_core::tasks::{self, Task};
-use horadric_core::{Phase, Registry, Session};
+use horadric_core::{Phase, Registry, Session, WaitReason};
 
 use crate::board::{self, CloudRow};
 use crate::project::folder_key;
@@ -39,10 +39,16 @@ pub struct Tile {
 /// is out reads as working, which the tile shows with its runes, a silent
 /// one as idle. One that is back reads as done rather than as waiting: a
 /// waiting tile raises a notification of its own, which would take the
-/// click from the one that offers the merge.
+/// click from the one that offers the merge. A stuck one does wait on the
+/// human, and nothing else tells them: its tile is the one that asks.
 fn tile(task: &Task, now: u64) -> Option<Tile> {
     let (phase, line) = match board::cloud_row(task, false, now)? {
         CloudRow::Waiting | CloudRow::Unready => return None,
+        CloudRow::Sending(_) => (Phase::Working, "On its way to the cloud"),
+        CloudRow::Stuck(_) => (
+            Phase::Waiting(WaitReason::Input),
+            "Stuck on its way to the cloud. Was it sent?",
+        ),
         CloudRow::Out(_) => (Phase::Working, "In the cloud"),
         CloudRow::Silent(_) => (Phase::Idle, "No word from the cloud"),
         CloudRow::Landed => (Phase::Done, "Back from the cloud, review and merge"),
@@ -157,6 +163,18 @@ mod tests {
         let back = cloud::take_back(&out(), 0, "Fix the login").unwrap();
         assert!(of(&back, at).is_empty());
         assert!(is_tile("cloud-fix-the-login") && !is_tile("cloud-") && !is_tile("bg-1"));
+    }
+
+    #[test]
+    fn a_stuck_quest_has_a_tile_that_waits_on_the_human() {
+        let at = sent().at;
+        let text = cloud::sending_line(LOG, 0, "Fix the login", &sent().branch, at).unwrap();
+        let list = tasks::parse(&text);
+        assert_eq!(tiles(&list, at + 60)[0].phase, Phase::Working);
+        let late = at + cloud::STUCK;
+        assert_eq!(tiles(&list, late)[0].phase, Phase::Waiting(WaitReason::Input));
+        // The tile leads to the quest, so its click can ask.
+        assert!(quest_of("cloud-fix-the-login", &list, late).is_some());
     }
 
     #[test]

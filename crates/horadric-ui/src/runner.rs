@@ -429,6 +429,8 @@ fn pick_label(pick: Pick) -> &'static str {
         Pick::Ask => "Ask the cloud",
         Pick::Teleport => "Teleport here",
         Pick::TakeBack => "Take it back",
+        Pick::WasSent => "It was sent",
+        Pick::WasNotSent => "It was not sent",
     }
 }
 
@@ -476,6 +478,8 @@ fn cloud_menu(key: &str, line: usize, title: &str) {
         (_, Some(Pick::Ask)) => app.cloud_ask(key, &t),
         (_, Some(Pick::Teleport)) => app.cloud_teleport(key, &t),
         (_, Some(Pick::TakeBack)) => app.cloud_take_back(key, &t),
+        (_, Some(Pick::WasSent)) => app.cloud_was_sent(key, &t),
+        (_, Some(Pick::WasNotSent)) => app.cloud_was_not_sent(key, &t),
         _ => {}
     });
 }

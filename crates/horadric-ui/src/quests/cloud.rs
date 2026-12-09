@@ -2,27 +2,37 @@
 //! is sent to Claude's cloud instead of getting a session here, and its
 //! work is looked for on GitHub as a branch, `claude/<slug>`.
 //!
-//! Sending costs a model turn and makes something that cannot be deleted
-//! from here, so every rule below is a fuse, as the runner's own are:
-//! - only review and auto mode send by themselves, manual sends on the
-//!   human's click, and Warriv's mode sends nothing yet;
+//! A send starts an unattended run under the human's account that cannot
+//! be deleted from here, so one quest must never make two. The log is
+//! what holds that, not this process's memory, which a restart empties:
+//! the quest is written down as `sending` before the cloud is asked, and
+//! the cloud is asked only once the file itself reads so. Whatever becomes
+//! of the create after that, the quest is no longer open, and nothing
+//! sends a quest that is not open. See [`send`] for the order.
+//!
+//! The other rules are fuses, as the runner's own are:
+//! - a quest is sent on the human's click only, in every mode, while
+//!   [`SENDS_ALONE`] is off;
 //! - one send at a time, of any project, and never within the runner's
 //!   start gap of another start in the project;
-//! - at most `cloud::MOST` quests of a project are out at once;
+//! - at most `cloud::MOST` quests of a project are out at once, those
+//!   being sent among them;
 //! - a quest that was not ready is tried again no sooner than
 //!   `cloud::LOOK_GAP`, and one whose send failed at most [`TRIES`] times
 //!   in a run;
-//! - a quest that is out is never sent again, however long it is silent.
+//! - a quest that is out or being sent is never sent again, however long
+//!   it is silent. One still `sending` after `cloud::STUCK` waits for a
+//!   person to say whether the cloud has it.
 //!
 //! What asks git, the network or the cloud runs on a thread, and what it
 //! found is heard on the runner's next look, a second later at most.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use horadric_core::cloud::{self, Run, Sent, Spec, Unready, When};
+use horadric_core::cloud::{self, Run, Sent, Spec, Trigger, Unready, When};
 use horadric_core::tasks::{self, Holder, Mark, Mode, Next, Task, Wait};
 use horadric_hooks::cloud::{self as helper, Cli};
 use horadric_hooks::tasks as file;
@@ -36,13 +46,15 @@ use crate::board::{self, Board, CloudRow};
 /// names them, so the human can tell them apart in the web list.
 const NAME: &str = "horadric: ";
 
-/// How far ahead a quest sent now is set to fire: the cloud refuses a
-/// time that has passed by the time the call arrives.
-const AHEAD: u64 = 120;
+/// Whether the runner sends a cloud quest by itself in the modes that run.
+/// Off: Claude Code asks for a person's approval before a cloud task is
+/// made, and the human has not yet said that Horadric may make one with
+/// nobody there. Until they do, a quest is sent on their click only, in
+/// every mode. Turning this on is the human's decision, not a tuning.
+pub(crate) const SENDS_ALONE: bool = false;
 
-/// How many sends of one quest may fail in a run before only a click
-/// sends it: each try is a model turn, and one whose answer was lost may
-/// have made a trigger all the same.
+/// How many sends of one quest may come to nothing in a run before only a
+/// click sends it: each try costs model turns.
 const TRIES: u32 = 3;
 
 const LOOK_GAP: Duration = Duration::from_secs(cloud::LOOK_GAP);
@@ -59,16 +71,63 @@ const SILENT: &str = "Cloud: silent, told";
 /// costs a whole model turn.
 type Envs = Arc<Mutex<HashMap<String, String>>>;
 
-/// What the runner keeps of the cloud between looks.
+/// The projects a thread is at work for. Each is held by its thread, not
+/// by what the thread reports: a thread that ends with no report, by a
+/// panic or an early return, would else leave its project marked for the
+/// rest of the run.
+#[derive(Clone, Default)]
+pub(crate) struct Flags(Arc<Mutex<HashSet<String>>>);
+
+impl Flags {
+    fn set(&self) -> MutexGuard<'_, HashSet<String>> {
+        // A thread that died holding the lock left the set whole.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.set().contains(key)
+    }
+
+    fn any(&self) -> bool {
+        !self.set().is_empty()
+    }
+
+    /// Marks `key` until what this gives is dropped. None when it is
+    /// marked already.
+    fn raise(&self, key: &str) -> Option<Raised> {
+        self.set().insert(key.to_string()).then(|| Raised {
+            flags: self.clone(),
+            key: key.to_string(),
+        })
+    }
+}
+
+/// A project marked in [`Flags`] for as long as this lives.
+pub(crate) struct Raised {
+    flags: Flags,
+    key: String,
+}
+
+impl Drop for Raised {
+    fn drop(&mut self) {
+        self.flags.set().remove(&self.key);
+    }
+}
+
+/// What the runner keeps of the cloud between looks. None of it is what
+/// keeps a quest from being sent twice: that is in the log.
 #[derive(Default)]
 pub(crate) struct State {
     /// What the threads found, heard on the next look.
     back: Arc<Mutex<Vec<Back>>>,
     envs: Envs,
     /// The projects with a send on its way.
-    sending: HashSet<String>,
+    sending: Flags,
     /// The projects whose branches a thread is looking at.
-    looking: HashSet<String>,
+    looking: Flags,
+    /// The quests last seen stuck, by project and title, so the boards
+    /// are read again when one becomes so: only the clock makes it so.
+    stuck: HashSet<(String, String)>,
     /// When each project's branches were last looked at.
     looked: HashMap<String, Instant>,
     /// When a send of each project last came to nothing.
@@ -128,6 +187,13 @@ enum Back {
         id: String,
         result: Result<(), String>,
     },
+    /// The human said a stuck quest was sent, and the cloud's list was
+    /// asked for the trigger: its id, written down, or why not.
+    Adopted {
+        key: String,
+        title: String,
+        result: Result<String, String>,
+    },
 }
 
 /// What the menu of a quest that is out or back offers.
@@ -143,18 +209,25 @@ pub(crate) enum Pick {
     Teleport,
     /// Open again and this machine's, its trigger stopped.
     TakeBack,
+    /// A stuck quest did reach the cloud: its trigger is looked for.
+    WasSent,
+    /// A stuck quest did not: open again, to be sent.
+    WasNotSent,
 }
 
 /// What a click on a cloud quest's row offers, in the menu's order. A
 /// page and a teleport need the session, which is known once the cloud
 /// was asked. Nothing is taken back once the work is here: only the merge
-/// is left to do. A quest not sent yet has no menu, a click sends it.
+/// is left to do. A quest not sent yet has no menu, a click sends it, and
+/// one on its way has none either. A stuck one has no trigger to ask or
+/// stop, only the question whether it was sent.
 pub(crate) fn picks(row: CloudRow, session: Option<&(String, Option<String>)>) -> Vec<Pick> {
     let mut out = Vec::new();
     let landed = match row {
+        CloudRow::Stuck(_) => return vec![Pick::WasSent, Pick::WasNotSent],
         CloudRow::Out(_) | CloudRow::Silent(_) => false,
         CloudRow::Landed => true,
-        CloudRow::Waiting | CloudRow::Unready => return out,
+        CloudRow::Waiting | CloudRow::Unready | CloudRow::Sending(_) => return out,
     };
     if landed {
         out.push(Pick::Merge);
@@ -245,15 +318,35 @@ pub(crate) struct Landed {
     run: Option<Run>,
 }
 
-/// Why a send came to nothing.
+/// Why a send came to nothing, or to less than a quest written down as
+/// sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Trouble {
     /// Nothing to say: the log changed, or the project's quests are out.
     Wait,
     /// Something the human can mend is in the way. Nothing was asked of
-    /// the cloud.
+    /// the cloud, and the quest is open as it was.
     Unready(String),
-    /// The cloud was asked, and it went wrong.
+    /// The quest could not be written down as being sent, so the cloud
+    /// was not asked.
+    Unwritten(String),
+    /// The cloud was asked and certainly made nothing. The quest is open
+    /// again.
     Failed(String),
+    /// The cloud was asked and may have made the run: its answer was lost
+    /// or does not read. The quest stays as being sent.
+    Lost(String),
+    /// The cloud made the run as this trigger, and the log could not be
+    /// marked with it. The quest stays as being sent.
+    Unmarked { id: String, why: String },
+}
+
+impl Trouble {
+    /// Whether the quest is left written down as being sent, so that
+    /// nothing sends it again before a person has looked.
+    pub(crate) fn left_sending(&self) -> bool {
+        matches!(self, Trouble::Lost(_) | Trouble::Unmarked { .. })
+    }
 }
 
 /// Why the runner does not send now.
@@ -303,10 +396,17 @@ pub(crate) fn may_send(g: &Gate, by_hand: bool) -> Result<(), Hold> {
     Ok(())
 }
 
-/// Whether the runner sends quests by itself in `mode`: where it starts
-/// sessions by itself, but not under Warriv, who does not send yet.
-pub(crate) fn sends(mode: Mode) -> bool {
+/// Whether the runner would send quests by itself in `mode`, were it
+/// allowed to: where it starts sessions by itself, but not under Warriv,
+/// who does not send.
+fn sends_in(mode: Mode) -> bool {
     matches!(mode, Mode::Review | Mode::Auto)
+}
+
+/// Whether the runner sends quests by itself in `mode`: in none while
+/// [`SENDS_ALONE`] is off.
+pub(crate) fn sends(mode: Mode) -> bool {
+    SENDS_ALONE && sends_in(mode)
 }
 
 /// Whether a quest is out in the cloud now.
@@ -359,6 +459,16 @@ pub(crate) fn to_send(
     holder: impl Fn(&str) -> Holder,
 ) -> Option<usize> {
     if !sends(mode) {
+        return None;
+    }
+    next_in(list, mode, holder)
+}
+
+/// The quest [`to_send`] would pick in a mode that sends. Only an open
+/// quest is ever picked: one being sent is blocked on the cloud, as one
+/// that is out is.
+fn next_in(list: &[Task], mode: Mode, holder: impl Fn(&str) -> Holder) -> Option<usize> {
+    if !sends_in(mode) {
         return None;
     }
     let view: Vec<Task> = list
@@ -471,18 +581,138 @@ fn environment(cli: Cli, dir: &Path, repo: &str, envs: &Envs) -> Result<String, 
     Ok(found)
 }
 
-/// Sends the open quest `title` of the log in `dir`, as `horadric cloud
-/// send` does. On a thread: it runs git, asks GitHub and waits for a
-/// headless `claude` twice at most.
-fn send(dir: &Path, title: &str, envs: &Envs) -> Result<Sent, Trouble> {
+/// Why a quest is not written down as being sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// No open quest of that title is marked for the cloud: the log
+    /// changed, or the quest is out or being sent already.
+    Gone,
+    /// `cloud::MOST` quests of the project are out or being sent.
+    Full,
+    /// Another quest's work comes back on the branch.
+    Branch,
+}
+
+/// The log with the quest `title` written down as being sent at `now`,
+/// and that quest as it stood. The quest is the one open and marked for
+/// the cloud, never just the first of that title, and one being sent or
+/// out is never it. The count of those out and the branches held are
+/// read from the same text, so under the log's lock two senders cannot
+/// both pass.
+pub(crate) fn claimed_text(
+    text: &str,
+    title: &str,
+    branch: &str,
+    now: u64,
+) -> Result<(String, Task), Refused> {
+    let line = cloud::line_of(text, title, cloud::wanted).ok_or(Refused::Gone)?;
+    let log = tasks::parse(text);
+    if cloud::out(&log) >= cloud::MOST {
+        return Err(Refused::Full);
+    }
+    if cloud::claimed(&log).iter().any(|b| b == branch) {
+        return Err(Refused::Branch);
+    }
+    let new = cloud::sending_line(text, line, title, branch, now).ok_or(Refused::Gone)?;
+    let task = log.into_iter().find(|t| t.line == line).ok_or(Refused::Gone)?;
+    Ok((new, task))
+}
+
+/// What became of a create, as far as the log is concerned.
+pub(crate) enum End<'a> {
+    /// The cloud made the trigger.
+    Made(&'a Sent),
+    /// It is certain that the cloud made none.
+    Unmade,
+    /// The cloud was asked and nothing certain came back.
+    Lost,
+}
+
+/// The log after a create for the quest `title`, which is written down as
+/// being sent: out as the trigger that was made, open again where none
+/// was, and left as it is where nobody knows. None for no change, and
+/// when no quest of that title is being sent.
+pub(crate) fn settled(text: &str, title: &str, end: &End) -> Option<String> {
+    let line = cloud::line_of(text, title, cloud::sending)?;
+    match end {
+        End::Made(sent) => cloud::send_line(text, line, title, sent),
+        End::Unmade => cloud::unsent(text, line, title),
+        End::Lost => None,
+    }
+}
+
+/// Whether an id the cloud gave can stand in a line of the log as one
+/// word.
+fn plain(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Writes the quest down as being sent, before the cloud is asked, and
+/// gives the quest as it stood. Believed only when the file itself says
+/// so afterwards: an error here means the cloud must not be asked.
+fn claim(dir: &Path, title: &str, branch: &str) -> Result<Task, Trouble> {
+    let now = unix_now();
+    let mut found = None;
+    let wrote = file::update(dir, |text| match claimed_text(text, title, branch, now) {
+        Ok((new, task)) => {
+            found = Some(Ok(task));
+            Some(new)
+        }
+        Err(refused) => {
+            found = Some(Err(refused));
+            None
+        }
+    });
+    let wrote = wrote.map_err(|e| {
+        Trouble::Unwritten(format!(
+            "The quest log could not be written, so nothing was sent. {}: {e}",
+            file::file(dir).display()
+        ))
+    })?;
+    let task = match found {
+        Some(Ok(task)) => task,
+        Some(Err(Refused::Gone | Refused::Full)) => return Err(Trouble::Wait),
+        Some(Err(Refused::Branch)) => {
+            return Err(Trouble::Unready(format!(
+                "Another quest's work already comes back on {branch}. Give this one a title that \
+                 shortens to other words."
+            )))
+        }
+        None => return Err(Trouble::Wait),
+    };
+    let there = cloud::line_of(&file::read(dir), title, cloud::sending).is_some();
+    if !wrote || !there {
+        return Err(Trouble::Unwritten(format!(
+            "The quest log does not show the quest as being sent after it was written, so \
+             nothing was sent. Look at {}",
+            file::file(dir).display()
+        )));
+    }
+    Ok(task)
+}
+
+/// What a refusal becomes when the quest it left could not be opened
+/// again: nothing was sent, but the quest stays as being sent, which is
+/// safe and needs a person.
+fn not_put_back(title: &str, trouble: Trouble) -> Trouble {
+    let why = match trouble {
+        Trouble::Unready(why) | Trouble::Failed(why) => why,
+        _ => String::new(),
+    };
+    Trouble::Failed(format!(
+        "{why} Nothing was sent, but the quest log could not be put back. Do it with: \
+         horadric cloud unsend \"{title}\""
+    ))
+}
+
+/// Asks the cloud for the trigger of a quest that is written down as
+/// being sent. Every error but [`Trouble::Lost`] says that nothing was
+/// made.
+fn create_for(dir: &Path, task: &Task, branch: &str, envs: &Envs) -> Result<Trigger, Trouble> {
     let exe = headless::claude_exe();
-    // Read now: the look that chose the quest is seconds old.
-    let log = tasks::parse(&file::read(dir));
-    let task = log
-        .iter()
-        .find(|t| t.title == title && cloud::wanted(t))
-        .ok_or(Trouble::Wait)?;
-    let facts = helper::facts(exe.as_deref(), dir);
+    let mut facts = helper::facts(exe.as_deref(), dir);
+    // This quest is among those out since it was written down.
+    facts.out = facts.out.saturating_sub(1);
     match cloud::ready(&facts) {
         Ok(()) => {}
         Err(Unready::Full) => return Err(Trouble::Wait),
@@ -491,20 +721,13 @@ fn send(dir: &Path, title: &str, envs: &Envs) -> Result<Sent, Trouble> {
     let (Some(exe), Some(repo)) = (exe, facts.repo) else {
         return Err(Trouble::Wait);
     };
-    let branch = cloud::branch(&task.title);
-    if cloud::claimed(&log).contains(&branch) {
-        return Err(Trouble::Unready(format!(
-            "Another quest's work already comes back on {branch}. Give this one a title that \
-             shortens to other words."
-        )));
-    }
     // A branch that is there already would read as this quest's work.
     let heads = helper::heads(dir)
         .map_err(|e| Trouble::Unready(format!("GitHub could not be asked for its branches: {e}")))?;
     let known = Sent {
         id: String::new(),
         at: 0,
-        branch: branch.clone(),
+        branch: branch.to_string(),
     };
     if cloud::landed(&known, &heads) {
         return Err(Trouble::Unready(format!(
@@ -515,21 +738,128 @@ fn send(dir: &Path, title: &str, envs: &Envs) -> Result<Sent, Trouble> {
         exe: &exe,
         unset: headless::ENV_REMOVE,
     };
-    let now = unix_now();
     let spec = Spec {
         name: format!("{NAME}{}", task.title),
-        when: When::Once(now + AHEAD),
-        prompt: cloud::prompt(task, &branch),
+        // The helper sets the time itself, right before it asks: one
+        // taken here has passed once the environment was asked for.
+        when: When::Once(unix_now() + helper::AHEAD),
+        prompt: cloud::prompt(task, branch),
         environment: environment(cli, dir, &repo, envs)?,
         repo,
         model: helper::model(task.model()).to_string(),
     };
-    let (trigger, _) = helper::create(cli, dir, &spec).map_err(|f| Trouble::Failed(f.why))?;
-    Ok(Sent {
+    match helper::create_soon(cli, dir, &spec) {
+        Ok(((trigger, _), _)) => Ok(trigger),
+        Err(f) if f.unmade => Err(Trouble::Failed(f.why)),
+        Err(f) => Err(Trouble::Lost(f.why)),
+    }
+}
+
+/// Sends the open quest `title` of the log in `dir`, as `horadric cloud
+/// send` does and in its order:
+/// 1. the quest is written down as being sent, and the file read back;
+/// 2. what must hold is checked, and on a refusal the quest opened again;
+/// 3. the cloud is asked, once;
+/// 4. the log is marked with the trigger, or the quest opened again when
+///    it is certain that none was made, or left as it is.
+///
+/// Nothing after step 1 can lead to a second create: the quest is not
+/// open, and this is never called for one that is not. A thread that dies
+/// or an app that is closed after step 1 leaves the quest as being sent.
+///
+/// On a thread: it runs git, asks GitHub and waits for a headless `claude`
+/// twice at most.
+fn send(dir: &Path, title: &str, envs: &Envs) -> Result<Sent, Trouble> {
+    let branch = cloud::branch(title);
+    let task = claim(dir, title, &branch)?;
+    let made = create_for(dir, &task, &branch, envs).map(|trigger| Sent {
         id: trigger.id,
-        at: now,
+        at: unix_now(),
         branch,
-    })
+    });
+    let end = match &made {
+        Ok(sent) if plain(&sent.id) => End::Made(sent),
+        // A run under an id the log cannot keep is a run all the same.
+        Ok(_) | Err(Trouble::Lost(_)) => End::Lost,
+        Err(_) => End::Unmade,
+    };
+    let wrote = file::update(dir, |text| settled(text, title, &end));
+    let sent = match made {
+        Ok(sent) => sent,
+        Err(lost @ Trouble::Lost(_)) => return Err(lost),
+        Err(unmade) if matches!(wrote, Ok(true)) => return Err(unmade),
+        Err(unmade) => return Err(not_put_back(title, unmade)),
+    };
+    let why = match wrote {
+        Ok(true) => return Ok(sent),
+        Ok(false) if !plain(&sent.id) => "its id is not one the quest log can keep.".to_string(),
+        Ok(false) => "the quest is no longer written down as being sent in the log.".to_string(),
+        Err(e) => format!("the quest log could not be written: {e}."),
+    };
+    Err(Trouble::Unmarked { id: sent.id, why })
+}
+
+/// The trigger a stuck quest was sent as, among the account's: the one
+/// that has the quest's name, when exactly one has. The error says what
+/// was found and what the human does then.
+pub(crate) fn adoptable(triggers: &[Trigger], title: &str) -> Result<String, String> {
+    let name = format!("{NAME}{title}");
+    let found: Vec<&str> = triggers
+        .iter()
+        .filter(|t| t.name == name)
+        .map(|t| t.id.as_str())
+        .collect();
+    match found.as_slice() {
+        [one] if plain(one) => Ok(one.to_string()),
+        [one] => Err(format!(
+            "The cloud task named \"{name}\" has an id the quest log cannot keep: {one}"
+        )),
+        [] => Err(format!(
+            "No cloud task is named \"{name}\". If it was not sent, pick \"It was not sent\". \
+             If it has another name: horadric cloud adopt \"{title}\" <trig id>"
+        )),
+        many => Err(format!(
+            "{} cloud tasks are named \"{name}\": {}. Say which one: horadric cloud adopt \
+             \"{title}\" <trig id>",
+            many.len(),
+            many.join(", ")
+        )),
+    }
+}
+
+/// The log with the quest `title`, left as being sent, out as trigger
+/// `id`: when it was sent and its branch stay as they were written down.
+pub(crate) fn adopted_text(text: &str, title: &str, id: &str) -> Option<String> {
+    let line = cloud::line_of(text, title, cloud::sending)?;
+    let task = tasks::parse(text).into_iter().find(|t| t.line == line)?;
+    let was = cloud::sent_of(&task)?;
+    let sent = Sent {
+        id: id.to_string(),
+        ..was
+    };
+    cloud::send_line(text, line, title, &sent)
+}
+
+/// Looks in the cloud's list for the trigger of the stuck quest `title`
+/// and writes it down. On a thread: one model turn, and only a read.
+fn adopt(dir: &Path, title: &str) -> Result<String, String> {
+    let exe = headless::claude_exe().ok_or("Claude Code is not installed")?;
+    let cli = Cli {
+        exe: &exe,
+        unset: headless::ENV_REMOVE,
+    };
+    let (triggers, _) = helper::list(cli, dir).map_err(|f| f.why)?;
+    let id = adoptable(&triggers, title)?;
+    match file::update(dir, |text| adopted_text(text, title, &id)) {
+        Ok(true) => Ok(id),
+        Ok(false) => Err(format!(
+            "{id} has its name, but the quest is no longer left as being sent."
+        )),
+        Err(e) => Err(format!(
+            "{id} has its name, but the quest log could not be written: {e}. Then: horadric \
+             cloud adopt \"{title}\" {id}"
+        )),
+    }
 }
 
 /// Looks on GitHub for the branches of the quests `out` of the log in
@@ -549,7 +879,10 @@ fn look(dir: &Path, out: Vec<(String, Sent)>, ask: bool) -> Result<(Vec<String>,
             eprintln!("horadric: cannot fetch {}: {e}", sent.branch);
             continue;
         }
-        let run = exe.as_ref().and_then(|exe| {
+        // A quest still written down as being sent has no trigger to ask
+        // about, and its branch has just said that the cloud took it.
+        let known = exe.as_ref().filter(|_| sent.id != cloud::SENDING);
+        let run = known.and_then(|exe| {
             let cli = Cli {
                 exe,
                 unset: headless::ENV_REMOVE,
@@ -564,8 +897,9 @@ fn look(dir: &Path, out: Vec<(String, Sent)>, ask: bool) -> Result<(Vec<String>,
 
 pub(crate) trait Cloud: Runner {
     /// Sends the next quest of the cloud's in the list, when the mode
-    /// sends by itself and no fuse holds it. True when a send is on its
-    /// way, which the caller counts as the project's start of the moment.
+    /// sends by itself and no fuse holds it, which is in no mode while
+    /// [`SENDS_ALONE`] is off. True when a send is on its way, which the
+    /// caller counts as the project's start of the moment.
     fn cloud_next(&mut self, key: &str, b: &Board) -> bool {
         let Some(i) = to_send(&b.tasks, b.mode, |id| self.holder(id)) else {
             return false;
@@ -576,6 +910,10 @@ pub(crate) trait Cloud: Runner {
     /// The human's click on an open quest of the cloud's: sent now, in
     /// any mode.
     fn cloud_clicked(&mut self, key: &str, task: &Task) {
+        // One being sent or out is not open, and no click sends it again.
+        if !cloud::wanted(task) {
+            return;
+        }
         let out = self
             .boards()
             .borrow()
@@ -601,7 +939,7 @@ pub(crate) trait Cloud: Runner {
         let id = (key.to_string(), title.to_string());
         let state = &self.tasks().cloud;
         let gate = Gate {
-            sending: !state.sending.is_empty(),
+            sending: state.sending.any(),
             out,
             tried: state.tried.get(key).map(Instant::elapsed),
             fails: state.fails.get(&id).copied().unwrap_or(0),
@@ -618,9 +956,14 @@ pub(crate) trait Cloud: Runner {
         }
         let back = Arc::clone(&state.back);
         let envs = Arc::clone(&state.envs);
-        self.tasks_mut().cloud.sending.insert(id.0.clone());
+        let Some(raised) = state.sending.raise(key) else {
+            return false;
+        };
         let (key, title) = id;
         std::thread::spawn(move || {
+            // Let go of when the thread ends, however it ends, and after
+            // what it found was handed over.
+            let _raised = raised;
             let result = send(&dir, &title, &envs);
             if let Ok(mut b) = back.lock() {
                 b.push(Back::Send {
@@ -651,14 +994,14 @@ pub(crate) trait Cloud: Runner {
                     by_hand,
                     result,
                 } => {
-                    self.tasks_mut().cloud.sending.remove(&key);
+                    // The thread wrote the log itself, whatever it found.
+                    self.refresh_boards(true);
                     match result {
                         Ok(sent) => self.cloud_sent(&key, &title, sent),
                         Err(trouble) => self.cloud_not_sent(&key, &title, by_hand, trouble),
                     }
                 }
                 Back::Looked { key, dir, result } => {
-                    self.tasks_mut().cloud.looking.remove(&key);
                     match result {
                         Ok((heads, landed)) => {
                             for l in landed {
@@ -688,40 +1031,32 @@ pub(crate) trait Cloud: Runner {
                         &format!("{why} Stop it at {}", cloud::link(&id)),
                     ),
                 },
+                Back::Adopted { key, title, result } => {
+                    self.tasks_mut()
+                        .cloud
+                        .asking
+                        .remove(&(key.clone(), title.clone()));
+                    self.refresh_boards(true);
+                    let short = tasks::one_line(&title);
+                    match result {
+                        Ok(id) => self.toast(
+                            Toast::Done,
+                            &format!("Out in the cloud: {short}"),
+                            &format!("Found as {id}. Its work comes back as a branch."),
+                        ),
+                        Err(why) => {
+                            self.toast(Toast::Failed, &format!("Not settled: {short}"), &why)
+                        }
+                    }
+                }
             }
         }
     }
 
-    /// The cloud took a quest: its line in the log says so from now on,
-    /// which is what keeps it from being sent again.
+    /// The cloud took a quest, and the thread that asked wrote its line in
+    /// the log: what is kept in memory of earlier tries is let go of.
     fn cloud_sent(&mut self, key: &str, title: &str, sent: Sent) {
-        let mut written = false;
-        self.change_list(key, |text| {
-            // The log may have moved while the cloud was asked.
-            let line = tasks::parse(text)
-                .into_iter()
-                .find(|t| t.title == title && t.mark == Mark::Open)?
-                .line;
-            let new = cloud::send_line(text, line, title, &sent)?;
-            written = true;
-            Some(new)
-        });
         let id = (key.to_string(), title.to_string());
-        if !written {
-            // Never again by itself: the trigger is made, and a second
-            // send would make a second.
-            self.tasks_mut().cloud.fails.insert(id, TRIES);
-            self.toast(
-                Toast::Failed,
-                &format!("Sent, but not marked: {title}"),
-                &format!(
-                    "The cloud took the quest as {}, but it is no longer open in the log. \
-                     Stop it with: horadric cloud stop {}",
-                    sent.id, sent.id
-                ),
-            );
-            return;
-        }
         let state = &mut self.tasks_mut().cloud;
         state.reasons.remove(&id);
         state.fails.remove(&id);
@@ -736,27 +1071,38 @@ pub(crate) trait Cloud: Runner {
         }
     }
 
-    /// A send came to nothing: the quest stays open, and the human hears
-    /// why once.
+    /// A send came to nothing, or to a quest left as being sent: the
+    /// human hears the real cause, once.
     fn cloud_not_sent(&mut self, key: &str, title: &str, by_hand: bool, trouble: Trouble) {
         self.tasks_mut()
             .cloud
             .tried
             .insert(key.to_string(), Instant::now());
         let id = (key.to_string(), title.to_string());
+        if trouble.left_sending() || matches!(trouble, Trouble::Unwritten(_)) {
+            // Not again by itself in this run. For a quest left as being
+            // sent the log holds that too. For one that could not be
+            // written down only this does: it is still open, and a log
+            // that cannot be written would be tried every few seconds.
+            self.tasks_mut().cloud.fails.insert(id.clone(), TRIES);
+        }
+        // Only an open quest has a reason on its row.
         let reason = match &trouble {
-            Trouble::Wait => None,
-            Trouble::Unready(why) | Trouble::Failed(why) => Some(why.clone()),
+            Trouble::Unready(why) | Trouble::Unwritten(why) | Trouble::Failed(why) => {
+                Some(why.clone())
+            }
+            Trouble::Wait | Trouble::Lost(_) | Trouble::Unmarked { .. } => None,
         };
         let reasons = &mut self.tasks_mut().cloud.reasons;
         let changed = match reason {
-            Some(why) => reasons.insert(id, why.clone()) != Some(why),
+            Some(why) => reasons.insert(id.clone(), why.clone()) != Some(why),
             None => reasons.remove(&id).is_some(),
         };
         if changed {
             // The rows draw from the boards, which carry the reasons.
             self.refresh_boards(true);
         }
+        let not_sent = format!("Not sent to the cloud: {title}");
         match trouble {
             Trouble::Wait => {}
             Trouble::Unready(why) => {
@@ -765,32 +1111,40 @@ pub(crate) trait Cloud: Runner {
                     return;
                 }
                 if by_hand || !self.quiet() {
-                    self.toast(
-                        Toast::Waiting,
-                        &format!("Not sent to the cloud: {title}"),
-                        &said.1,
-                    );
+                    self.toast(Toast::Waiting, &not_sent, &said.1);
                     self.tasks_mut().cloud.unready.insert(key.to_string(), said);
                 }
             }
+            Trouble::Unwritten(why) => self.toast(Toast::Failed, &not_sent, &why),
             Trouble::Failed(why) => {
-                let fails = self
-                    .tasks_mut()
-                    .cloud
-                    .fails
-                    .entry((key.to_string(), title.to_string()))
-                    .or_insert(0);
+                let fails = self.tasks_mut().cloud.fails.entry(id).or_insert(0);
                 *fails += 1;
-                let more = match *fails >= TRIES {
+                let more = match SENDS_ALONE && *fails >= TRIES {
                     true => " It is not tried again by itself. A click on the quest sends it.",
                     false => "",
                 };
-                self.toast(
-                    Toast::Failed,
-                    &format!("Not sent to the cloud: {title}"),
-                    &format!("{why}{more}"),
-                );
+                self.toast(Toast::Failed, &not_sent, &format!("{why}{more}"));
             }
+            Trouble::Lost(why) => self.toast(
+                Toast::Failed,
+                &format!("May be in the cloud: {title}"),
+                &format!(
+                    "{why} The cloud may have taken it all the same, so it stays as being sent \
+                     and is not sent again. Look at https://claude.ai/code/routines, then say \
+                     which: horadric cloud adopt \"{title}\" <trig id>, or horadric cloud unsend \
+                     \"{title}\". In {} minutes its row asks the same.",
+                    cloud::STUCK / 60
+                ),
+            ),
+            Trouble::Unmarked { id, why } => self.toast(
+                Toast::Failed,
+                &format!("Sent, but not written down: {title}"),
+                &format!(
+                    "The cloud made the run as {id}, but {why} The quest stays as being sent \
+                     and is not sent again. Adopt the run with: horadric cloud adopt \"{title}\" \
+                     {id}"
+                ),
+            ),
         }
     }
 
@@ -799,6 +1153,7 @@ pub(crate) trait Cloud: Runner {
     /// costs one question to the cloud, for its session: not while a
     /// usage limit holds the runner.
     fn cloud_look(&mut self, boards: &[(String, Board)], ask: bool) {
+        self.cloud_stuck(boards);
         for (key, b) in boards {
             let out: Vec<(String, Sent)> = b
                 .tasks
@@ -807,23 +1162,110 @@ pub(crate) trait Cloud: Runner {
                 .collect();
             let state = &self.tasks().cloud;
             let last = state.looked.get(key).map(Instant::elapsed);
-            if !look_due(out.len(), state.looking.contains(key), last) {
+            if !look_due(out.len(), state.looking.has(key), last) {
                 continue;
             }
             let Some(dir) = self.project_dir(key) else {
                 continue;
             };
             let back = Arc::clone(&state.back);
+            let Some(raised) = state.looking.raise(key) else {
+                continue;
+            };
             let state = &mut self.tasks_mut().cloud;
             state.looked.insert(key.clone(), Instant::now());
-            state.looking.insert(key.clone());
             let key = key.clone();
             std::thread::spawn(move || {
+                // Let go of when the thread ends, however it ends.
+                let _raised = raised;
                 let result = look(&dir, out, ask);
                 if let Ok(mut b) = back.lock() {
                     b.push(Back::Looked { key, dir, result });
                 }
             });
+        }
+    }
+
+    /// Reads the boards again when the quests that are stuck are not the
+    /// ones last seen so. Nothing in the log changes when a quest becomes
+    /// stuck, only the clock moves, and its row and its tile must say it.
+    fn cloud_stuck(&mut self, boards: &[(String, Board)]) {
+        let now = unix_now();
+        let stuck: HashSet<(String, String)> = boards
+            .iter()
+            .flat_map(|(key, b)| {
+                let stuck = b.tasks.iter().filter(move |t| cloud::stuck(t, now));
+                stuck.map(move |t| (key.clone(), t.title.clone()))
+            })
+            .collect();
+        if stuck == self.tasks().cloud.stuck {
+            return;
+        }
+        self.tasks_mut().cloud.stuck = stuck;
+        self.refresh_boards(true);
+    }
+
+    /// The human says a stuck quest did reach the cloud: the cloud's list
+    /// is asked once for a trigger of its name, and the quest is out as
+    /// that one when exactly one has it.
+    fn cloud_was_sent(&mut self, key: &str, task: &Task) {
+        let Some(dir) = self.project_dir(key) else {
+            return;
+        };
+        // Not while its send may still be at work.
+        if !cloud::stuck(task, unix_now()) {
+            return;
+        }
+        let asking = (key.to_string(), task.title.clone());
+        if !self.tasks_mut().cloud.asking.insert(asking.clone()) {
+            return;
+        }
+        self.toast(
+            Toast::Info,
+            &format!("Asking the cloud: {}", tasks::one_line(&task.title)),
+            "Looking for its cloud task. This takes a moment.",
+        );
+        let back = Arc::clone(&self.tasks().cloud.back);
+        let (key, title) = asking;
+        std::thread::spawn(move || {
+            let result = adopt(&dir, &title);
+            if let Ok(mut b) = back.lock() {
+                b.push(Back::Adopted { key, title, result });
+            }
+        });
+    }
+
+    /// The human says a stuck quest did not reach the cloud: it is open
+    /// again, and a click sends it.
+    fn cloud_was_not_sent(&mut self, key: &str, task: &Task) {
+        if !cloud::stuck(task, unix_now()) {
+            return;
+        }
+        let title = &task.title;
+        let mut written = false;
+        self.change_list(key, |text| {
+            let new = settled(text, title, &End::Unmade)?;
+            written = true;
+            Some(new)
+        });
+        // Read now: the change above says what it meant to write, not
+        // that the file took it.
+        let open = self.project_dir(key).is_some_and(|dir| {
+            cloud::line_of(&file::read(&dir), title, cloud::wanted).is_some()
+        });
+        let short = tasks::one_line(title);
+        match written && open {
+            true => self.toast(
+                Toast::Done,
+                &format!("Open again: {short}"),
+                "A click on the quest sends it to the cloud.",
+            ),
+            false => self.toast(
+                Toast::Failed,
+                &format!("Not opened: {short}"),
+                "The quest log could not be written, or the quest is no longer left as \
+                 being sent.",
+            ),
         }
     }
 
@@ -879,6 +1321,9 @@ pub(crate) trait Cloud: Runner {
                 b.tasks
                     .iter()
                     .filter_map(|t| Some((t, cloud::sent_of(t)?)))
+                    // One left as being sent reads as stuck, and has no
+                    // trigger whose runs could be shown.
+                    .filter(|(_, sent)| sent.id != cloud::SENDING)
                     .filter(|(t, sent)| !cloud::landed(sent, heads) && quiet_due(t, sent, now))
                     .map(|(t, sent)| (t.title.clone(), sent))
                     .collect()
@@ -967,6 +1412,11 @@ pub(crate) trait Cloud: Runner {
         let (Some(dir), Some(sent)) = (self.project_dir(key), cloud::sent_of(task)) else {
             return;
         };
+        // One left as being sent has no trigger to stop, and the cloud
+        // may have it: the human says which first.
+        if sent.id == cloud::SENDING {
+            return;
+        }
         let mut written = false;
         self.change_list(key, |text| {
             let new = cloud::take_back(text, task.line, &task.title)?;
@@ -1069,36 +1519,241 @@ mod tests {
         cloud::send_line(LOG, 1, "Fix the login redirect", &sent()).unwrap()
     }
 
+    const TITLE: &str = "Fix the login redirect";
+    const BRANCH: &str = "claude/fix-the-login-redirect";
+
+    /// The log with the quest written down as being sent, as a send
+    /// leaves it before the cloud is asked.
+    fn sending_log() -> String {
+        claimed_text(LOG, TITLE, BRANCH, sent().at).unwrap().0
+    }
+
     #[test]
-    fn only_review_and_auto_send_by_themselves() {
+    fn nothing_is_sent_by_itself_while_sending_alone_is_off() {
         let list = tasks::parse(LOG);
-        assert_eq!(to_send(&list, Mode::Auto, live), Some(1));
-        assert_eq!(to_send(&list, Mode::Review, live), Some(1));
-        assert_eq!(to_send(&list, Mode::Manual, live), None);
-        assert_eq!(to_send(&list, Mode::Warriv, live), None);
+        for mode in [Mode::Manual, Mode::Review, Mode::Auto, Mode::Warriv] {
+            assert!(!sends(mode));
+            assert_eq!(to_send(&list, mode, live), None);
+        }
+        // The quest is passed by all the same: no session here starts on
+        // it, in the modes that start sessions.
+        let view = local(&list);
+        let met = |t: &Task| t.wait.as_ref().and_then(|w| w.met(0)).unwrap_or(true);
+        assert_eq!(tasks::next(&view, Mode::Auto, 4, false, live, met), Next::Start(0));
+        let done = LOG.replace("- [ ] Tidy", "- [x] Tidy");
+        let view = local(&tasks::parse(&done));
+        assert_eq!(tasks::next(&view, Mode::Auto, 4, false, live, met), Next::Wait);
+        assert_eq!(tasks::next(&view, Mode::Review, 4, false, live, met), Next::Wait);
+    }
+
+    #[test]
+    fn were_it_allowed_only_review_and_auto_would_send() {
+        let list = tasks::parse(LOG);
+        assert_eq!(next_in(&list, Mode::Auto, live), Some(1));
+        assert_eq!(next_in(&list, Mode::Review, live), Some(1));
+        assert_eq!(next_in(&list, Mode::Manual, live), None);
+        assert_eq!(next_in(&list, Mode::Warriv, live), None);
     }
 
     #[test]
     fn the_first_ready_quest_of_the_clouds_is_sent_whatever_is_in_hand() {
         // A session at work here takes no place the cloud needs.
         let working = tasks::take(LOG, 0, "Tidy the footer", "tidy-1").unwrap();
-        assert_eq!(to_send(&tasks::parse(&working), Mode::Review, live), Some(1));
+        assert_eq!(next_in(&tasks::parse(&working), Mode::Review, live), Some(1));
         // One that is out is never the next, and what waits for it waits.
         let out = tasks::parse(&out_log());
-        assert_eq!(to_send(&out, Mode::Auto, live), None);
+        assert_eq!(next_in(&out, Mode::Auto, live), None);
         // No open quest of the cloud's, nothing to send.
         let plain = tasks::parse("- [ ] Tidy the footer\n");
-        assert_eq!(to_send(&plain, Mode::Auto, live), None);
+        assert_eq!(next_in(&plain, Mode::Auto, live), None);
     }
 
     #[test]
     fn what_holds_a_start_holds_a_send() {
         let asked = format!("- [!] Pick a colour @pick-1: which one\n{LOG}");
-        assert_eq!(to_send(&tasks::parse(&asked), Mode::Auto, live), None);
+        assert_eq!(next_in(&tasks::parse(&asked), Mode::Auto, live), None);
         let working = tasks::take(LOG, 0, "Tidy the footer", "tidy-1").unwrap();
         let list = tasks::parse(&working);
-        assert_eq!(to_send(&list, Mode::Auto, |_| Holder::Paused), None);
-        assert_eq!(to_send(&list, Mode::Auto, |_| Holder::Gone), None);
+        assert_eq!(next_in(&list, Mode::Auto, |_| Holder::Paused), None);
+        assert_eq!(next_in(&list, Mode::Auto, |_| Holder::Gone), None);
+    }
+
+    #[test]
+    fn a_quest_is_written_down_as_sending_before_the_cloud_is_asked() {
+        let now = sent().at;
+        let (text, task) = claimed_text(LOG, TITLE, BRANCH, now).unwrap();
+        // The quest as it stood, for what the cloud is told.
+        assert_eq!((task.line, task.mark), (1, Mark::Open));
+        let list = tasks::parse(&text);
+        assert!(cloud::sending(&list[1]) && !cloud::wanted(&list[1]));
+        assert_eq!(cloud::out(&list), 1);
+        assert_eq!(cloud::line_of(&text, TITLE, cloud::sending), Some(1));
+        assert_eq!(cloud::line_of(&text, TITLE, cloud::wanted), None);
+        // It holds its branch, so no other quest is sent for it.
+        assert_eq!(
+            claimed_text(&text, "Write the release notes", BRANCH, now).unwrap_err(),
+            Refused::Branch
+        );
+    }
+
+    #[test]
+    fn a_quest_being_sent_is_never_chosen_again() {
+        let text = sending_log();
+        let list = tasks::parse(&text);
+        // Not by a second send, a second later or a day later.
+        for now in [sent().at + 1, sent().at + 86_400] {
+            assert_eq!(claimed_text(&text, TITLE, BRANCH, now).unwrap_err(), Refused::Gone);
+        }
+        // Not by the runner, were it allowed to send, nor does what waits
+        // for it go in its place.
+        assert_eq!(next_in(&list, Mode::Auto, live), None);
+        assert_eq!(next_in(&list, Mode::Review, live), None);
+        // Not by a session here.
+        assert!(runs_there(&list[1]) && is_out(&list[1]));
+        // And neither is one that is out, or one already back.
+        assert_eq!(
+            claimed_text(&out_log(), TITLE, BRANCH, sent().at).unwrap_err(),
+            Refused::Gone
+        );
+        assert_eq!(
+            claimed_text(&landed_log(), TITLE, BRANCH, sent().at).unwrap_err(),
+            Refused::Gone
+        );
+    }
+
+    #[test]
+    fn of_two_quests_of_one_name_the_marked_one_is_sent() {
+        let twins = format!("- [ ] {TITLE}\n{LOG}");
+        let (text, task) = claimed_text(&twins, TITLE, BRANCH, sent().at).unwrap();
+        assert_eq!(task.line, 2);
+        let list = tasks::parse(&text);
+        // The one for a session here is left open and untouched.
+        assert_eq!((list[0].mark, list[0].notes.len()), (Mark::Open, 0));
+        assert!(cloud::sending(&list[2]));
+        // And the answer is written on the one being sent, not the first.
+        let made = settled(&text, TITLE, &End::Made(&sent())).unwrap();
+        let list = tasks::parse(&made);
+        assert_eq!(list[0].mark, Mark::Open);
+        assert_eq!(cloud::sent_of(&list[2]), Some(sent()));
+        let open = settled(&text, TITLE, &End::Unmade).unwrap();
+        assert_eq!(open, twins);
+    }
+
+    #[test]
+    fn no_more_are_written_down_than_may_be_out() {
+        let log: String = ["One", "Two", "Three"]
+            .iter()
+            .map(|t| format!("- [ ] {t}\n  Runs: cloud\n"))
+            .collect();
+        let now = sent().at;
+        let (one, _) = claimed_text(&log, "One", "claude/one", now).unwrap();
+        let (two, _) = claimed_text(&one, "Two", "claude/two", now).unwrap();
+        assert_eq!(cloud::MOST, 2);
+        // Those being sent count as out, whatever became of their creates.
+        assert_eq!(
+            claimed_text(&two, "Three", "claude/three", now).unwrap_err(),
+            Refused::Full
+        );
+        assert_eq!(
+            claimed_text(&log, "Four", "claude/four", now).unwrap_err(),
+            Refused::Gone
+        );
+    }
+
+    #[test]
+    fn each_outcome_of_a_create_leaves_the_log_as_it_must() {
+        let text = sending_log();
+        let quest = |text: &str| tasks::parse(text).remove(1);
+        // Made: out as that trigger, its note in place of the sending one.
+        let made = settled(&text, TITLE, &End::Made(&sent())).unwrap();
+        assert_eq!(cloud::sent_of(&quest(&made)), Some(sent()));
+        assert!(!cloud::sending(&quest(&made)) && !made.contains(cloud::SENDING));
+        // Certainly not made: open and wanted as before, nothing left over.
+        let open = settled(&text, TITLE, &End::Unmade).unwrap();
+        assert_eq!(open, LOG);
+        assert!(cloud::wanted(&quest(&open)));
+        // Nobody knows: no change, so it stays as being sent.
+        assert_eq!(settled(&text, TITLE, &End::Lost), None);
+        assert!(cloud::sending(&quest(&text)));
+        // A quest that is not being sent is touched by none of them.
+        for log in [LOG.to_string(), out_log(), landed_log()] {
+            assert_eq!(settled(&log, TITLE, &End::Made(&sent())), None);
+            assert_eq!(settled(&log, TITLE, &End::Unmade), None);
+            assert_eq!(settled(&log, TITLE, &End::Lost), None);
+        }
+        // Only a lost answer or an unmarked run leaves a quest as sending.
+        assert!(Trouble::Lost(String::new()).left_sending());
+        let unmarked = Trouble::Unmarked {
+            id: "trig_1".into(),
+            why: String::new(),
+        };
+        assert!(unmarked.left_sending());
+        assert!(!Trouble::Failed(String::new()).left_sending());
+        assert!(!Trouble::Unwritten(String::new()).left_sending());
+        assert!(!Trouble::Unready(String::new()).left_sending());
+        assert!(!Trouble::Wait.left_sending());
+    }
+
+    #[test]
+    fn a_stuck_quest_is_adopted_only_by_the_one_trigger_of_its_name() {
+        let trigger = |id: &str, name: &str| Trigger {
+            id: id.into(),
+            name: name.into(),
+            when: None,
+            enabled: true,
+            ended: None,
+            last_fired: None,
+            next_run: None,
+            repo: None,
+            model: None,
+            prompt: None,
+            environment: None,
+        };
+        let name = format!("{NAME}{TITLE}");
+        let other = trigger("trig_9", "horadric: Tidy the footer");
+        let mine = trigger("trig_01EXAMPLE", &name);
+        // The human's own trigger of the bare title is not Horadric's.
+        let bare = trigger("trig_8", TITLE);
+        let all = [other.clone(), mine.clone(), bare.clone()];
+        assert_eq!(adoptable(&all, TITLE).as_deref(), Ok("trig_01EXAMPLE"));
+        let none = adoptable(&[other.clone(), bare], TITLE).unwrap_err();
+        assert!(none.contains("No cloud task") && none.contains("horadric cloud adopt"));
+        let twice = [mine.clone(), trigger("trig_02EXAMPLE", &name)];
+        let several = adoptable(&twice, TITLE).unwrap_err();
+        assert!(several.starts_with("2 cloud tasks"));
+        assert!(several.contains("trig_01EXAMPLE, trig_02EXAMPLE"));
+        assert!(several.contains("horadric cloud adopt"));
+        assert!(adoptable(&[trigger("trig 1}", &name)], TITLE).is_err());
+
+        // Adopted, it is out as that trigger since it was written down.
+        let text = sending_log();
+        let out = adopted_text(&text, TITLE, "trig_01EXAMPLE").unwrap();
+        assert_eq!(cloud::sent_of(&tasks::parse(&out)[1]), Some(sent()));
+        assert_eq!(out, out_log());
+        // Only a quest left as being sent is.
+        assert_eq!(adopted_text(LOG, TITLE, "trig_01EXAMPLE"), None);
+        assert_eq!(adopted_text(&out, TITLE, "trig_02EXAMPLE"), None);
+    }
+
+    #[test]
+    fn a_thread_lets_go_of_its_project_however_it_ends() {
+        let flags = Flags::default();
+        let raised = flags.raise("a").unwrap();
+        assert!(flags.has("a") && flags.any() && !flags.has("b"));
+        assert!(flags.raise("a").is_none());
+        let dies = std::thread::spawn(move || {
+            let _raised = raised;
+            panic!("as a thread might");
+        });
+        assert!(dies.join().is_err());
+        assert!(!flags.has("a") && !flags.any());
+        // An early return lets go as well.
+        let early = |flags: &Flags| {
+            let _raised = flags.raise("a")?;
+            None::<()>
+        };
+        assert_eq!(early(&flags), None);
+        assert!(!flags.any());
     }
 
     #[test]
@@ -1233,6 +1888,13 @@ mod tests {
             picks(CloudRow::Silent(0), full.as_ref()),
             [Pick::Browser, Pick::Ask, Pick::Teleport, Pick::TakeBack]
         );
+        // Stuck, there is no trigger to ask or stop: only the question.
+        assert_eq!(
+            picks(CloudRow::Stuck(0), full.as_ref()),
+            [Pick::WasSent, Pick::WasNotSent]
+        );
+        assert!(picks(CloudRow::Sending(0), full.as_ref()).is_empty());
+        assert_eq!(trigger_of(&tasks::parse(&sending_log())[1]), None);
         assert_eq!(picks(CloudRow::Landed, none.as_ref()), [Pick::Merge, Pick::Ask]);
         assert_eq!(
             picks(CloudRow::Landed, full.as_ref()),
@@ -1332,7 +1994,7 @@ mod tests {
         // branch stays claimed.
         assert!(runs_there(quest));
         assert_eq!(cloud::claimed(&list), ["claude/fix-the-login-redirect"]);
-        assert_eq!(to_send(&list, Mode::Auto, live), None);
+        assert_eq!(next_in(&list, Mode::Auto, live), None);
         // Not twice, not a quest that is not out, and no run, no note.
         assert_eq!(landed_text(&back, 1, title, &sent(), None, now), None);
         assert_eq!(landed_text(LOG, 1, title, &sent(), None, now), None);

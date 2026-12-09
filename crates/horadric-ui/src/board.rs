@@ -81,6 +81,13 @@ impl Board {
             return Some(format!("Not sent to the cloud: {why}"));
         }
         if let Some(sent) = cloud::sent_of(task) {
+            if sent.id == cloud::SENDING {
+                return Some(format!(
+                    "Written down as being sent to the cloud {}, and no answer since. If none \
+                     comes, a click asks whether it was sent.",
+                    tasks::utc(sent.at)
+                ));
+            }
             return Some(format!(
                 "Sent to the cloud {}. Its work comes back on {}.",
                 tasks::utc(sent.at),
@@ -158,6 +165,11 @@ pub enum CloudRow {
     Waiting,
     /// Open, and the last try to send it came to nothing.
     Unready,
+    /// Written down as being sent since then, the cloud's answer not yet.
+    Sending(u64),
+    /// Being sent since then, for [`cloud::STUCK`] or longer: the answer
+    /// was lost, and a person says whether the cloud has it.
+    Stuck(u64),
     /// Out since then, in Unix seconds.
     Out(u64),
     /// Out since then, for [`cloud::QUIET`] or longer, with no branch.
@@ -194,6 +206,13 @@ pub fn cloud_row(task: &Task, unsent: bool, now: u64) -> Option<CloudRow> {
         });
     }
     if let Some(sent) = cloud::sent_of(task) {
+        // Before the silence: one being sent has no run to be silent.
+        if sent.id == cloud::SENDING {
+            return Some(match cloud::stuck(task, now) {
+                true => CloudRow::Stuck(sent.at),
+                false => CloudRow::Sending(sent.at),
+            });
+        }
         return Some(match now.saturating_sub(sent.at) >= cloud::QUIET {
             true => CloudRow::Silent(sent.at),
             false => CloudRow::Out(sent.at),
@@ -209,6 +228,8 @@ fn cloud_note(task: &Task, ready: &Ready, now: u64) -> Option<String> {
     match cloud_row(task, false, now)? {
         CloudRow::Waiting if *ready == Ready::Yes => Some("to the cloud".into()),
         CloudRow::Waiting | CloudRow::Unready => None,
+        CloudRow::Sending(_) => Some("sending".into()),
+        CloudRow::Stuck(at) => Some(format!("stuck {}", tasks::age(at, now))),
         CloudRow::Out(at) => Some(format!("in the cloud {}", tasks::age(at, now))),
         CloudRow::Silent(at) => Some(format!("silent {}", tasks::age(at, now))),
         CloudRow::Landed => Some(match task.since {
@@ -316,12 +337,28 @@ pub enum RowState {
     Cloud,
     /// Back from the cloud as a branch the human reviews and merges.
     Landed,
+    /// Left as being sent to the cloud with no answer: only the human can
+    /// say whether the cloud has it.
+    Stuck,
 }
 
-/// How `task` reads, from its holder's phase among the sessions in `r`.
+/// How `task` reads now, from its holder's phase among the sessions in
+/// `r`.
 pub fn state_in(task: &Task, r: &Registry) -> RowState {
     let holder = task.holder.as_deref().and_then(|h| r.get(h));
-    row_state(task, holder.map(|s| &s.phase))
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    stuck_at(row_state(task, holder.map(|s| &s.phase)), task, now)
+}
+
+/// How a row reads once the clock is known: a quest of the cloud's that
+/// has been sending for too long is stuck, which no line of the log says.
+pub fn stuck_at(state: RowState, task: &Task, now: u64) -> RowState {
+    match state == RowState::Cloud && cloud::stuck(task, now) {
+        true => RowState::Stuck,
+        false => state,
+    }
 }
 
 /// How `task` reads, given the phase of the session that holds it, none
@@ -365,6 +402,7 @@ impl RowState {
             RowState::Warriv => "Warriv",
             RowState::Cloud => "in the cloud",
             RowState::Landed => "review",
+            RowState::Stuck => "stuck",
         }
     }
 
@@ -379,7 +417,7 @@ impl RowState {
             RowState::Review => '\u{E73E}',
             RowState::Blocked => '\u{E7BA}',
             RowState::Waits | RowState::After => '\u{E823}',
-            RowState::Tangled => '\u{E7BA}',
+            RowState::Tangled | RowState::Stuck => '\u{E7BA}',
             RowState::Warriv => '\u{E99A}',
             RowState::Cloud => theme::BACKGROUND_ICON,
             RowState::Landed => '\u{E73E}',
@@ -393,7 +431,7 @@ impl RowState {
             RowState::Open | RowState::After => theme::text_dim(),
             RowState::Working | RowState::Warriv | RowState::Cloud => theme::working(),
             RowState::Asks | RowState::Review | RowState::Landed => theme::waiting(),
-            RowState::Blocked | RowState::Tangled => theme::error(),
+            RowState::Blocked | RowState::Tangled | RowState::Stuck => theme::error(),
             RowState::Paused | RowState::Gone | RowState::Waits => theme::idle(),
         }
     }
@@ -408,6 +446,7 @@ impl RowState {
                 | RowState::Gone
                 | RowState::Tangled
                 | RowState::Landed
+                | RowState::Stuck
         )
     }
 }
@@ -475,6 +514,39 @@ mod tests {
         assert_eq!(row(&back, 0, at), None);
         // A failed try says nothing of a quest that is out by now.
         assert_eq!(cloud_row(&parse(&out())[0], true, at), Some(CloudRow::Out(at)));
+    }
+
+    #[test]
+    fn a_quest_left_as_being_sent_reads_stuck_and_needs_the_human() {
+        let at = sent().at;
+        let text = cloud::sending_line(CLOUD, 0, "Fix the login", &sent().branch, at).unwrap();
+        let list = parse(&text);
+        let t = &list[0];
+        let late = at + cloud::STUCK;
+        assert_eq!(cloud_row(t, false, at + 60), Some(CloudRow::Sending(at)));
+        assert_eq!(cloud_row(t, false, late), Some(CloudRow::Stuck(at)));
+        // However long, it is never silent: it has no run to hear from.
+        assert_eq!(cloud_row(t, false, at + cloud::QUIET), Some(CloudRow::Stuck(at)));
+        let state = row_state(t, None);
+        assert_eq!(state, RowState::Cloud);
+        assert_eq!(stuck_at(state, t, late - 1), RowState::Cloud);
+        assert_eq!(stuck_at(state, t, late), RowState::Stuck);
+        assert_eq!(
+            row_note(t, &Ready::Yes, RowState::Cloud, at + 60).as_deref(),
+            Some("sending")
+        );
+        assert_eq!(
+            row_note(t, &Ready::Yes, RowState::Stuck, at + 3600).as_deref(),
+            Some("stuck 1h")
+        );
+        assert!(RowState::Stuck.needs_you());
+        assert_eq!(RowState::Stuck.label(), "stuck");
+        assert_eq!(RowState::Stuck.color(), RowState::Blocked.color());
+        // One that is out is never stuck, and neither is any other row.
+        let out = parse(&out());
+        assert_eq!(stuck_at(RowState::Cloud, &out[0], at + cloud::QUIET), RowState::Cloud);
+        assert_eq!(stuck_at(RowState::Open, t, late), RowState::Open);
+        assert!(board(&text).why(t).unwrap().starts_with("Written down as being sent"));
     }
 
     #[test]
