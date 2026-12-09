@@ -1375,11 +1375,16 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
     const LOOK: usize = 11;
     const UNSURE_OFF: usize = 12;
     const RETRY: usize = 13;
+    const OWN_WORD: usize = 14;
     const STOP: usize = 100;
     // Plus its place among the strays, so each has an id of its own.
     const STRAY: usize = 1000;
     // Plus its place among those still to be switched off.
     const OWED: usize = 2000;
+    // Plus its place among them, for the human's word that it is off.
+    const OWED_SELF: usize = 3000;
+    // Plus its place among the armed stones of projects with no tile.
+    const UNSEEN: usize = 4000;
     let Some((stone, casting, armed, cloud)) = app::with_app(|a| {
         let stone = label.and_then(|l| a.any_stone(key, l));
         let casting = label.map(|l| a.casting(key, l)).unwrap_or_default();
@@ -1394,6 +1399,7 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
             left: label.and_then(|l| a.cloud_owed_of(key, l)),
             strays: a.cloud_strays(key),
             owed: a.cloud_owed(),
+            unseen: a.cloud_unseen(),
             as_of: a.cloud_as_of(),
             shown: a.cloud_relevant(key),
         };
@@ -1427,6 +1433,7 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
                     items.push(Item::Disabled("May be armed in the cloud".into()));
                     items.push(Item::action(LOOK, "Ask the cloud"));
                     items.push(Item::action(UNSURE_OFF, "Switch off in the cloud"));
+                    items.extend(Odd::Unsure.own_word().map(|w| Item::action(OWN_WORD, w)));
                 }
                 (Some(Odd::Leaving), _) => {
                     items.push(Item::Disabled("Still on in the cloud".into()));
@@ -1434,6 +1441,7 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
                     // Switched off or deleted on the web meanwhile, only
                     // the cloud's list can say so.
                     items.push(Item::action(LOOK, "Ask the cloud"));
+                    items.extend(Odd::Leaving.own_word().map(|w| Item::action(OWN_WORD, w)));
                 }
                 (Some(Odd::Changed), _) => {
                     items.push(Item::Disabled(
@@ -1458,7 +1466,8 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
         None => {
             items.push(Item::action(NEW, "Make a new stone"));
             // The cloud's own list, for a tome that has anything there.
-            if cloud.shown || !cloud.strays.is_empty() || !cloud.owed.is_empty() {
+            let any = !cloud.strays.is_empty() || !cloud.owed.is_empty();
+            if cloud.shown || any || !cloud.unseen.is_empty() {
                 items.push(Item::Separator);
                 items.push(Item::Disabled(match &cloud.as_of {
                     Some(when) => format!("Cloud schedules, as the cloud said {when}"),
@@ -1471,6 +1480,19 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
                 }
                 items.extend(cloud.owed.iter().enumerate().map(|(i, (_, name))| {
                     Item::action(OWED + i, format!("Try again to switch off {name}"))
+                }));
+                // Deleted on the web, with a list too long to show it:
+                // only the human's word settles it.
+                items.extend(cloud.owed.iter().enumerate().map(|(i, (_, name))| {
+                    Item::action(OWED_SELF + i, format!("I switched off {name} myself..."))
+                }));
+                // Armed in a project that was closed since: no tome of
+                // its own shows it, so every tome's header does.
+                if !cloud.unseen.is_empty() {
+                    items.push(Item::Disabled("Armed in a project that is not open:".into()));
+                }
+                items.extend(cloud.unseen.iter().enumerate().map(|(i, (_, name))| {
+                    Item::action(UNSEEN + i, format!("Switch off {name}..."))
                 }));
                 if !cloud.strays.is_empty() {
                     items.push(Item::Disabled(
@@ -1513,6 +1535,25 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
         (RETRY, Some(_)) => {
             if let Some(id) = &cloud.left {
                 app::with_app(|a| a.cloud_retry_one(id));
+            }
+        }
+        (OWN_WORD, Some(l)) => match cloud.odd {
+            Some(Odd::Unsure) => not_armed(key, l),
+            Some(Odd::Leaving) => {
+                if let Some(id) = &cloud.left {
+                    off_myself(id, l);
+                }
+            }
+            _ => {}
+        },
+        (p, None) if p >= UNSEEN => {
+            if let Some((ck, name)) = cloud.unseen.get(p - UNSEEN) {
+                unseen_off(ck, name);
+            }
+        }
+        (p, None) if p >= OWED_SELF => {
+            if let Some((id, name)) = cloud.owed.get(p - OWED_SELF) {
+                off_myself(id, name);
             }
         }
         (p, None) if p >= OWED => {
@@ -1574,6 +1615,76 @@ fn stray_off(key: &str, id: &str, name: &str) {
     }
 }
 
+/// Asks once, then takes the human's word that they switched this owed
+/// schedule off themselves. No call to the cloud: where its list is too
+/// long to be read whole, nothing else ever settles a schedule deleted
+/// on the web, and its stone could not be armed again.
+fn off_myself(id: &str, name: &str) {
+    let web = cloud_stones::WEB;
+    let text = format!(
+        "Look at {web} first: the schedule should be off or deleted there.\n\nOn your word \
+         Horadric stops trying to switch it off and no longer shows it as still on. The cloud \
+         is not asked. If it is on after all, it keeps firing under your account, with \
+         nothing here to say so."
+    );
+    let pressed = app::ask(&Dialog {
+        tone: Tone::Warning,
+        title: &format!("Did you switch off {name} yourself?"),
+        text: &text,
+        buttons: &["Not now", "It is off"],
+        default: 0,
+        check: None,
+    });
+    if pressed == Some(1) {
+        app::with_app(|a| a.cloud_owed_forget(id));
+    }
+}
+
+/// Asks once, then takes the human's word that the stone whose arming
+/// was never answered made no schedule. No call to the cloud.
+fn not_armed(key: &str, label: &str) {
+    let web = cloud_stones::WEB;
+    let text = format!(
+        "Look at {web} first: no schedule named \"{}{label}\" should run there for this \
+         repository.\n\nOn your word Horadric forgets that it asked for one, and the stone \
+         can be armed again. The cloud is not asked. If one was made after all, it keeps \
+         firing under your account.",
+        runeword::Armed::NAMED
+    );
+    let pressed = app::ask(&Dialog {
+        tone: Tone::Warning,
+        title: &format!("Was {label} not armed?"),
+        text: &text,
+        buttons: &["Not now", "It was not armed"],
+        default: 0,
+        check: None,
+    });
+    if pressed == Some(1) {
+        app::with_app(|a| a.cloud_unsure_forget(key, label));
+    }
+}
+
+/// Asks once, then disarms a cloud stone of a project that has no tile
+/// and switches its schedule off. Closing a project switches nothing off
+/// by itself: this is where the human chooses to.
+fn unseen_off(ck: &str, name: &str) {
+    let text = "Its project is not open in Horadric, and its schedule fires in Claude's cloud \
+                all the same. Leave it, and it keeps running and shows on its stone when the \
+                project is opened again.\n\nSwitched off, the stone is disarmed and fires no \
+                more.";
+    let pressed = app::ask(&Dialog {
+        tone: Tone::Warning,
+        title: &format!("Switch off {name}?"),
+        text,
+        buttons: &["Leave it running", "Switch off"],
+        default: 0,
+        check: None,
+    });
+    if pressed == Some(1) {
+        app::with_app(|a| a.cloud_unseen_off(ck));
+    }
+}
+
 /// What a stone's menu, or the tome's, knows of the cloud.
 struct CloudMenu {
     /// The stone is a cloud stone.
@@ -1584,6 +1695,9 @@ struct CloudMenu {
     left: Option<String>,
     /// The triggers still to be switched off, as id and name.
     owed: Vec<(String, String)>,
+    /// The armed cloud stones of projects with no tile, as project key
+    /// with label and what the human reads.
+    unseen: Vec<(String, String)>,
     /// This repository's schedules that fire with no stone here, as id
     /// and name.
     strays: Vec<(String, String)>,

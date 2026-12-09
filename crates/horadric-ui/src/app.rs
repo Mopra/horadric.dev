@@ -7623,6 +7623,8 @@ impl App {
         // they would be back with the brother's next list.
         self.far_hide_in(key);
         self.end_all(Some(key));
+        // Last, so nothing said of the sessions that ended stands over it.
+        self.cloud_closing(key);
     }
 
     /// Paints the project in another colour: its cluster, and the stage

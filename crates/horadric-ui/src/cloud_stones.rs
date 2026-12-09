@@ -23,7 +23,12 @@
 //!   every project of the account names its schedules the same way;
 //! - a stone is taken for gone only when its file reads whole without it
 //!   for a minute. A stash, a checkout or a save caught in the middle
-//!   switches nothing off.
+//!   switches nothing off;
+//! - what only the human can know is taken on their word, asked once and
+//!   with no call: that they switched a schedule off themselves, or that
+//!   a stone was not armed;
+//! - closing a project switches nothing off. The human is told what keeps
+//!   running, and every tome's header lists it until they choose.
 //!
 //! What calls the cloud runs on a thread, and what it found is heard on
 //! the errands' next tick, a second later at most.
@@ -72,7 +77,7 @@ const HOLD: &str = "A usage limit of the account is at 90 % or more, and every c
                     cloud is a model turn.";
 
 /// Where the human switches a schedule off by hand.
-const WEB: &str = "claude.ai/code/routines";
+pub(super) const WEB: &str = "claude.ai/code/routines";
 
 const DAYS: [&str; 7] = [
     "Monday",
@@ -495,6 +500,107 @@ pub(super) fn look_due(l: &Look) -> bool {
     l.by_hand || l.unsure || (l.relevant && l.age.is_none_or(|age| age >= FRESH))
 }
 
+/// What the human's own word does to a note kept here of the cloud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Word {
+    /// The note is struck, and the cloud is asked nothing.
+    Forget,
+    /// The call the note is about is still on its way, and its own answer
+    /// is waited for.
+    Wait,
+    /// There is no such note any more.
+    Nothing,
+}
+
+/// What the human's word does: "I switched it off myself" of a trigger
+/// owed its switch off, "It was not armed" of a stone whose create was
+/// never answered. `held` says the note still stands, `flying` that the
+/// switch off, or the create, is on its way right now. Nothing is
+/// forgotten then: a create that lands after its record was struck would
+/// leave a schedule no stone knows of, and a click would make a second.
+pub(super) fn word(held: bool, flying: bool) -> Word {
+    match (held, flying) {
+        (false, _) => Word::Nothing,
+        (true, true) => Word::Wait,
+        (true, false) => Word::Forget,
+    }
+}
+
+/// What a project that closes leaves behind in the cloud, by the labels
+/// of its stones.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct Left {
+    /// Armed: their schedules keep firing.
+    armed: Vec<String>,
+    /// Maybe armed: the answer to arming them was lost.
+    unsure: Vec<String>,
+    /// Disarmed, and their schedules not switched off yet.
+    owed: Vec<String>,
+}
+
+/// What the project with this key leaves behind in the cloud when it
+/// closes.
+pub(super) fn left(
+    key: &str,
+    armed: &BTreeMap<String, Armed>,
+    records: &[Record],
+    offs: &[Off],
+) -> Left {
+    let here = format!("{key}\n");
+    let held = armed.iter().filter(|(_, a)| a.trigger.is_some());
+    Left {
+        armed: held
+            .filter_map(|(ck, _)| ck.strip_prefix(&here).map(str::to_string))
+            .collect(),
+        unsure: (records.iter().filter(|r| r.key() == key))
+            .map(|r| r.label().to_string())
+            .collect(),
+        owed: (offs.iter().filter(|o| o.key == key))
+            .map(|o| o.name.clone())
+            .collect(),
+    }
+}
+
+impl Left {
+    /// What the human is told as the project closes, as title and text.
+    /// None when it leaves nothing in the cloud.
+    pub(super) fn told(&self, project: &str) -> Option<(String, String)> {
+        let count = self.armed.len() + self.unsure.len() + self.owed.len();
+        let title = match count {
+            0 => return None,
+            1 => format!("A cloud schedule of {project} keeps running"),
+            n => format!("{n} cloud schedules of {project} keep running"),
+        };
+        let mut said = Vec::new();
+        if !self.armed.is_empty() {
+            said.push(format!("Armed: {}.", self.armed.join(", ")));
+        }
+        if !self.unsure.is_empty() {
+            said.push(format!("Maybe armed: {}.", self.unsure.join(", ")));
+        }
+        if !self.owed.is_empty() {
+            said.push(format!("Still on: {}.", self.owed.join(", ")));
+        }
+        said.push(format!(
+            "Closing the project switches nothing off. Right click any Runetome's header to \
+             switch them off, or look at {WEB}. Opened again, the project shows them."
+        ));
+        Some((title, said.join(" ")))
+    }
+}
+
+/// The armed cloud stones no tome shows, since their project has no tile:
+/// closed, or gone with its last session. `shown` are the keys of the
+/// projects that have one.
+pub(super) fn unseen(armed: &BTreeMap<String, Armed>, shown: &[String]) -> Vec<String> {
+    let held = armed.iter().filter(|(_, a)| a.trigger.is_some());
+    held.filter(|(ck, _)| {
+        (ck.split_once('\n')).is_some_and(|(key, _)| !shown.iter().any(|s| s == key))
+    })
+    .map(|(ck, _)| ck.clone())
+    .collect()
+}
+
 /// What a left click on a stone does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Click {
@@ -537,6 +643,17 @@ pub(super) enum Odd {
 }
 
 impl Odd {
+    /// What its menu offers the human to say of it on their own word, for
+    /// the two states the cloud may never settle: a list too long to be
+    /// read whole proves neither a schedule gone nor one never made.
+    pub(super) fn own_word(self) -> Option<&'static str> {
+        match self {
+            Odd::Unsure => Some("It was not armed..."),
+            Odd::Leaving => Some("I switched it off myself..."),
+            Odd::Arming | Odd::Changed => None,
+        }
+    }
+
     /// Why it cannot be armed now.
     pub(super) fn why(self) -> &'static str {
         match self {
@@ -1429,6 +1546,114 @@ impl App {
     pub(super) fn cloud_owed(&self) -> Vec<(String, String)> {
         let owed = self.tome.cloud.off.iter();
         owed.map(|o| (o.id.clone(), o.name.clone())).collect()
+    }
+
+    /// The human says they switched this owed trigger off themselves,
+    /// confirmed in its menu: it is owed nothing more, and the cloud is
+    /// not asked. This is the one way out when the trigger was deleted on
+    /// the web and the account's list is too long to show that.
+    pub(super) fn cloud_owed_forget(&mut self, id: &str) {
+        let state = &mut self.tome.cloud;
+        let Some(name) = (state.off.iter().find(|o| o.id == id)).map(|o| o.name.clone()) else {
+            return;
+        };
+        if word(true, state.disabling.has(id)) == Word::Wait {
+            return self.toasts.show(
+                Kind::Info,
+                &format!("{name} is being switched off right now"),
+                "The cloud's answer comes in a moment and says how it went.",
+            );
+        }
+        state.off.retain(|o| o.id != id);
+        match state.keep() {
+            Ok(()) => self.toasts.show(
+                Kind::Done,
+                &format!("{name}: taken as switched off"),
+                "On your word. Horadric tries no more to switch it off, and the cloud was not \
+                 asked.",
+            ),
+            Err(why) => self.toasts.show(
+                Kind::Failed,
+                &format!("{name}: not written down as switched off"),
+                &format!("{why} It may read as still on when Horadric next starts."),
+            ),
+        }
+        self.redraw_tiles();
+    }
+
+    /// The human says this stone was not armed, confirmed in its menu:
+    /// the record of its create is struck with no call to the cloud, and
+    /// the stone can be armed again.
+    pub(super) fn cloud_unsure_forget(&mut self, key: &str, label: &str) {
+        let ck = cast_key(key, label);
+        let state = &mut self.tome.cloud;
+        let held = state.records.iter().any(|r| r.ck == ck);
+        match word(held, state.arming.has(&ck)) {
+            Word::Nothing => return,
+            Word::Wait => {
+                return self.toasts.show(
+                    Kind::Info,
+                    &format!("{label} is being armed right now"),
+                    "The cloud's answer comes in a moment and says how it went.",
+                )
+            }
+            Word::Forget => {}
+        }
+        state.records.retain(|r| r.ck != ck);
+        match state.keep() {
+            Ok(()) => self.toasts.show(
+                Kind::Done,
+                &format!("{label}: taken as not armed"),
+                "On your word, and the cloud was not asked. A click on the stone arms it.",
+            ),
+            Err(why) => self.toasts.show(
+                Kind::Failed,
+                &format!("{label}: not written down as not armed"),
+                &format!("{why} It may read as unsure when Horadric next starts."),
+            ),
+        }
+        self.redraw_tiles();
+    }
+
+    /// Tells the human what the project with this key leaves in the cloud
+    /// as it closes. Nothing is switched off and nothing forgotten:
+    /// closing a project here is not wanting its schedules gone, so what
+    /// is armed, owed and unsure is kept, and shows again when the
+    /// project is opened.
+    pub(in crate::app) fn cloud_closing(&mut self, key: &str) {
+        let state = &self.tome.cloud;
+        let left = left(key, &self.tome.errands, &state.records, &state.off);
+        if let Some((title, text)) = left.told(&project_name(key)) {
+            self.toasts.show(Kind::Waiting, &title, &text);
+        }
+    }
+
+    /// The armed cloud stones of projects with no tile, so no tome shows
+    /// them, as project key with label and what the human reads.
+    pub(super) fn cloud_unseen(&self) -> Vec<(String, String)> {
+        let shown: Vec<String> = self.clusters.iter().map(|c| c.key.clone()).collect();
+        unseen(&self.tome.errands, &shown)
+            .into_iter()
+            .filter_map(|ck| {
+                let (key, label) = ck.split_once('\n')?;
+                let name = format!("{}: {label}", project_name(key));
+                Some((ck, name))
+            })
+            .collect()
+    }
+
+    /// Disarms a cloud stone of a project with no tile and switches its
+    /// schedule off, owed and tried again as any disarm: the human's pick
+    /// from a tome's header menu, confirmed there.
+    pub(super) fn cloud_unseen_off(&mut self, ck: &str) {
+        if !self.cloud_unseen().iter().any(|(k, _)| k == ck) {
+            return;
+        }
+        let before = self.cloud_before();
+        self.tome.errands.remove(ck);
+        self.cloud_disarmed(before);
+        self.save();
+        self.redraw_tiles();
     }
 
     /// Runs an armed cloud stone now, beside its clock: the human's pick
@@ -2701,6 +2926,74 @@ mod tests {
         assert_eq!(ask(&others, true, late), Settle::Off(Vec::new(), true));
         assert_eq!(ask(&others, false, late), Settle::Off(Vec::new(), false));
         assert_eq!(ask(&others, true, 1001), Settle::Off(Vec::new(), false));
+    }
+
+    #[test]
+    fn the_humans_word_forgets_a_note_only_when_no_call_is_on_its_way() {
+        assert_eq!(word(true, false), Word::Forget);
+        // The switch off, or the create, answers for itself in a moment.
+        assert_eq!(word(true, true), Word::Wait);
+        // Settled meanwhile, by the cloud's answer or a list.
+        assert_eq!(word(false, false), Word::Nothing);
+        assert_eq!(word(false, true), Word::Nothing);
+        // Offered only where the cloud may never settle it, and each asks
+        // first, as the dots say.
+        assert_eq!(Odd::Leaving.own_word(), Some("I switched it off myself..."));
+        assert_eq!(Odd::Unsure.own_word(), Some("It was not armed..."));
+        assert_eq!(Odd::Arming.own_word(), None);
+        assert_eq!(Odd::Changed.own_word(), None);
+    }
+
+    #[test]
+    fn a_project_that_closes_says_what_it_leaves_in_the_cloud() {
+        let held = armed(&[
+            ("p\nDaily", Some("trig_1"), 100),
+            ("p\nWeekly", Some("trig_2"), 100),
+            // Armed for this PC: nothing of the cloud's.
+            ("p\nHere", None, 100),
+            ("q\nNightly", Some("trig_3"), 100),
+        ]);
+        let records = [record("p\nMonthly", 1000), record("q\nHourly", 1000)];
+        let off = |key: &str, name: &str| Off {
+            id: format!("trig_{name}"),
+            dir: String::new(),
+            name: name.into(),
+            key: key.into(),
+            told: false,
+        };
+        let offs = [off("p", "Old"), off("q", "Older")];
+        let p = left("p", &held, &records, &offs);
+        assert_eq!(p.armed, ["Daily", "Weekly"]);
+        assert_eq!(p.unsure, ["Monthly"]);
+        assert_eq!(p.owed, ["Old"]);
+        let (title, text) = p.told("widgets").unwrap();
+        assert_eq!(title, "4 cloud schedules of widgets keep running");
+        assert!(
+            text.starts_with("Armed: Daily, Weekly. Maybe armed: Monthly. Still on: Old. "),
+            "{text}"
+        );
+        assert!(text.contains("switches nothing off") && text.contains(WEB));
+        let (title, text) = left("q", &held, &[], &[]).told("gadgets").unwrap();
+        assert_eq!(title, "A cloud schedule of gadgets keeps running");
+        assert!(text.starts_with("Armed: Nightly. Closing"), "{text}");
+        // A project with nothing there closes without a word, and a key
+        // that another's begins with is not taken for it.
+        assert_eq!(left("r", &held, &records, &offs), Left::default());
+        assert_eq!(Left::default().told("other"), None);
+        let long = armed(&[("pp\nDaily", Some("trig_1"), 100)]);
+        assert_eq!(left("p", &long, &[], &[]), Left::default());
+    }
+
+    #[test]
+    fn an_armed_cloud_stone_is_unseen_when_its_project_has_no_tile() {
+        let held = armed(&[
+            ("p\nDaily", Some("trig_1"), 100),
+            ("q\nNightly", Some("trig_2"), 100),
+            ("q\nHere", None, 100),
+        ]);
+        assert!(unseen(&held, &names(&["p", "q"])).is_empty());
+        assert_eq!(unseen(&held, &names(&["p"])), ["q\nNightly"]);
+        assert_eq!(unseen(&held, &[]), ["p\nDaily", "q\nNightly"]);
     }
 
     #[test]
