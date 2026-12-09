@@ -46,12 +46,13 @@ pub(in crate::app) fn clocked(stone: &Stone) -> bool {
 
 impl App {
     /// The errand of this label in the project with this key, as armed,
-    /// when it is armed for the steps it has now.
+    /// when it is armed for the steps it has now. A cloud stone is armed
+    /// only with the trigger that runs it: without one nothing would.
     pub(in crate::app) fn armed(&self, key: &str, stone: &Stone) -> Option<&Armed> {
         self.tome
             .errands
             .get(&cast_key(key, &stone.label))
-            .filter(|a| a.fits(stone))
+            .filter(|a| a.fits(stone) && (!stone.cloud() || a.trigger.is_some()))
     }
 
     /// Whether the errand of this label is being cast now.
@@ -179,9 +180,13 @@ impl App {
         }
         let now = unix_now();
         self.hear_events(now);
+        // Before the armed errands are looked at: a stone the cloud has
+        // just taken is armed here, and may be the first.
+        self.cloud_tick();
         if self.tome.errands.is_empty() {
             return;
         }
+        let before = self.cloud_before();
         let offset = crate::questlog::utc_offset(now);
         let too_full = self.too_full(now).is_some();
         let keys: BTreeSet<String> = self
@@ -213,6 +218,7 @@ impl App {
         let mut changed = false;
         for key in keys {
             let stones = self.stones_of(&key);
+            changed |= self.cloud_gone(&key, &stones);
             let casting = self.project_runewords(&key);
             let mut clock = Vec::new();
             for stone in stones.iter().filter(|s| clocked(s)) {
@@ -265,6 +271,9 @@ impl App {
                 }
             }
         }
+        // A cloud stone disarmed above, by a change to its steps or its
+        // clock or because it is gone, has its schedule switched off.
+        self.cloud_disarmed(before);
         if changed {
             self.save();
             self.redraw_tiles();
@@ -578,16 +587,23 @@ impl App {
     }
 
     /// Arms an errand for the steps it has now, its clock counted from
-    /// now, or with `arm` false disarms it.
+    /// now, or with `arm` false disarms it. A cloud stone is armed once
+    /// the cloud has made its schedule, and disarming one switches its
+    /// schedule off.
     pub(in crate::app) fn arm(&mut self, key: &str, label: &str, arm: bool) {
         let ck = cast_key(key, label);
         if !arm {
+            let before = self.cloud_before();
             self.tome.errands.remove(&ck);
+            self.cloud_disarmed(before);
         } else if let Some(stone) = self
             .stones_of(key)
             .into_iter()
             .find(|s| s.label == label && s.steps.is_ok())
         {
+            if stone.cloud() {
+                return self.arm_cloud(key, label);
+            }
             self.tome.errands.insert(ck, Armed::new(&stone, unix_now()));
         }
         self.save();
@@ -614,6 +630,9 @@ impl App {
 /// and arms it on a yes. Outside the app's borrow, since a dialog runs a
 /// loop of its own.
 pub(in crate::app) fn ask_to_arm(key: &str, label: &str) {
+    if app::with_app(|a| a.unarmed(key, label).is_some_and(|s| s.cloud())).unwrap_or(false) {
+        return ask_to_arm_cloud(key, label);
+    }
     let Some((title, text)) = app::with_app(|a| {
         a.unarmed(key, label)
             .map(|stone| a.arm_question(key, &stone))
@@ -637,5 +656,39 @@ pub(in crate::app) fn ask_to_arm(key: &str, label: &str) {
     });
     if pressed == Some(1) {
         app::with_app(|a| a.arm(key, label, true));
+    }
+}
+
+/// Asks before a cloud stone is armed: the yes lets Claude's cloud run it
+/// under the human's account for as long as it stays armed. One that the
+/// cloud could not run says why and asks nothing.
+fn ask_to_arm_cloud(key: &str, label: &str) {
+    let Some(question) = app::with_app(|a| {
+        a.unarmed(key, label)
+            .map(|stone| a.cloud_question(key, &stone))
+    })
+    .flatten() else {
+        return;
+    };
+    let (title, text) = match question {
+        Ok(asked) => asked,
+        Err(why) => {
+            app::with_app(|a| {
+                a.toasts
+                    .show(Kind::Failed, &format!("Cannot arm {label}"), &why)
+            });
+            return;
+        }
+    };
+    let pressed = app::ask(&Dialog {
+        tone: Tone::Warning,
+        title: &title,
+        text: &text,
+        buttons: &["Not now", "Arm in the cloud"],
+        default: 0,
+        check: None,
+    });
+    if pressed == Some(1) {
+        app::with_app(|a| a.arm_cloud(key, label));
     }
 }

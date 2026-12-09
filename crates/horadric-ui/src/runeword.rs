@@ -38,6 +38,8 @@ const KEYS_APART: Duration = Duration::from_millis(400);
 
 #[path = "errand.rs"]
 mod errand;
+#[path = "cloud_stones.rs"]
+mod cloud_stones;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
@@ -62,6 +64,8 @@ pub(in crate::app) struct Tome {
     /// When a quiet cast of each errand was last told to the chronicle,
     /// by project key and label.
     quiet: HashMap<String, u64>,
+    /// What the cloud runs of the stones, and what it last said of them.
+    cloud: cloud_stones::State,
     /// Whether errands last heard the human leave rather than come back.
     away: bool,
     /// When the app started from a reload, while it watches whether the
@@ -94,6 +98,7 @@ impl Tome {
             order: saved.stones_order.clone(),
             errands: saved.errands.clone(),
             ship_watch: reload.then(crate::app::unix_now),
+            cloud: cloud_stones::State::load(),
             ..Tome::default()
         }
     }
@@ -707,26 +712,37 @@ impl App {
             .map(|stone| {
                 // An errand's mark is that it is not armed for its steps.
                 let armed = self.armed(key, &stone);
-                let marked = match errand::clocked(&stone) {
-                    true => armed.is_none(),
-                    false => self.changed(key, &stone),
+                // A cloud stone shows what the cloud said of it: this
+                // machine's clock knows nothing of when it runs.
+                let cloud = self.cloud_face(key, &stone, now, offset);
+                let marked = match (&cloud, errand::clocked(&stone)) {
+                    (Some(face), _) => face.marked,
+                    (None, true) => armed.is_none(),
+                    (None, false) => self.changed(key, &stone),
                 };
                 let failed = armed.is_some_and(|a| a.failed);
                 let ring = stone.errand.as_ref().map(|e| ErrandRing {
-                    span: armed.map(|a| (a.last, runeword::due(e.every, a.last, offset))),
+                    span: match &cloud {
+                        Some(face) => face.span,
+                        None => armed.map(|a| (a.last, runeword::due(e.every, a.last, offset))),
+                    },
                     running: armed.is_some_and(|a| a.running),
                 });
                 let mut tip = runeword::tip(&stone, marked);
-                if let (Some(e), Some(a)) = (&stone.errand, armed) {
-                    for line in runeword::cast_lines(a, e.every, now, offset) {
-                        tip.push('\n');
-                        tip.push_str(&line);
-                    }
+                let lines = match (&cloud, &stone.errand, armed) {
+                    (Some(face), _, _) => face.lines.clone(),
+                    (None, Some(e), Some(a)) => runeword::cast_lines(a, e.every, now, offset),
+                    _ => Vec::new(),
+                };
+                for line in lines {
+                    tip.push('\n');
+                    tip.push_str(&line);
                 }
                 let progress = casting
                     .iter()
                     .find(|w| w.name == stone.label)
-                    .map(|w| format!("{}/{}", (w.at + 1).min(w.runes.len()), w.runes.len()));
+                    .map(|w| format!("{}/{}", (w.at + 1).min(w.runes.len()), w.runes.len()))
+                    .or_else(|| cloud.and_then(|face| face.progress));
                 TomeStone {
                     carving: runeword::carve(&stone.label),
                     tip,
@@ -824,7 +840,10 @@ impl App {
         let out = runeword::unwrite(text.trim_start_matches('\u{feff}'), label)?;
         std::fs::write(&file, format!("{bom}{out}"))
             .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        let before = self.cloud_before();
         let armed = self.tome.errands.remove(&cast_key(key, label)).is_some();
+        // Taken out of its file, a cloud stone stops running there too.
+        self.cloud_disarmed(before);
         if self.tome.cast.remove(&cast_key(key, label)).is_some() || armed {
             self.save();
         }
@@ -1311,15 +1330,26 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
     const HIDE: usize = 5;
     const ARM: usize = 8;
     const DISARM: usize = 9;
+    const RUN: usize = 10;
+    const LOOK: usize = 11;
     const STOP: usize = 100;
-    let Some((stone, casting, armed)) = app::with_app(|a| {
+    // Plus its place among the strays, so each has an id of its own.
+    const STRAY: usize = 1000;
+    let Some((stone, casting, armed, cloud)) = app::with_app(|a| {
         let stone = label.and_then(|l| a.any_stone(key, l));
         let casting = label.map(|l| a.casting(key, l)).unwrap_or_default();
         let armed = stone
             .as_ref()
             .filter(|s| errand::clocked(s))
             .map(|s| a.armed(key, s).is_some());
-        (stone, casting, armed)
+        let cloud = CloudMenu {
+            stone: stone.as_ref().is_some_and(|s| s.cloud()),
+            arming: label.is_some_and(|l| a.cloud_arming(key, l)),
+            strays: a.cloud_strays(),
+            as_of: a.cloud_as_of(),
+            shown: a.cloud_relevant(key),
+        };
+        (stone, casting, armed, cloud)
     }) else {
         return;
     };
@@ -1339,6 +1369,13 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
                 items.push(Item::action(CAST, "Cast"));
             }
             match armed {
+                _ if cloud.arming => {
+                    items.push(Item::Disabled("Being armed in the cloud".into()));
+                }
+                Some(true) if cloud.stone => {
+                    items.push(Item::action(RUN, "Run now in the cloud"));
+                    items.push(Item::action(DISARM, "Disarm and switch off in the cloud"));
+                }
                 Some(true) => items.push(Item::action(DISARM, "Disarm")),
                 Some(false) => items.push(Item::action(ARM, "Arm...")),
                 None => {}
@@ -1350,7 +1387,28 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
                 items.push(Item::action(REMOVE, "Remove"));
             }
         }
-        None => items.push(Item::action(NEW, "Make a new stone")),
+        None => {
+            items.push(Item::action(NEW, "Make a new stone"));
+            // The cloud's own list, for a tome that has anything there.
+            if cloud.shown || !cloud.strays.is_empty() {
+                items.push(Item::Separator);
+                items.push(Item::Disabled(match &cloud.as_of {
+                    Some(when) => format!("Cloud schedules, as the cloud said {when}"),
+                    None => "Cloud schedules, the cloud not asked yet".into(),
+                }));
+                if !cloud.strays.is_empty() {
+                    items.push(Item::Disabled("Running with no stone:".into()));
+                }
+                items.extend(
+                    cloud
+                        .strays
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (_, name))| Item::action(STRAY + i, format!("Switch off {name}"))),
+                );
+                items.push(Item::action(LOOK, "Ask the cloud again"));
+            }
+        }
     }
     let Some(picked) = menu::popup(&items) else {
         return;
@@ -1368,6 +1426,17 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
         (ARM, Some(l)) => errand::ask_to_arm(key, l),
         (DISARM, Some(l)) => {
             app::with_app(|a| a.arm(key, l, false));
+        }
+        (RUN, Some(l)) => {
+            app::with_app(|a| a.cloud_run(key, l));
+        }
+        (LOOK, None) => {
+            app::with_app(|a| a.cloud_look(key, true));
+        }
+        (p, None) if p >= STRAY => {
+            if let Some((id, _)) = cloud.strays.get(p - STRAY) {
+                app::with_app(|a| a.cloud_stray_off(key, id));
+            }
         }
         (NEW, _) => {
             app::with_app(|a| a.start_runesmith(key, None));
@@ -1393,6 +1462,20 @@ pub(in crate::app) fn stone_menu(key: &str, label: Option<&str>) {
         }
         _ => {}
     }
+}
+
+/// What a stone's menu, or the tome's, knows of the cloud.
+struct CloudMenu {
+    /// The stone is a cloud stone.
+    stone: bool,
+    /// It is being armed now.
+    arming: bool,
+    /// Horadric's schedules that fire with no stone, as id and name.
+    strays: Vec<(String, String)>,
+    /// When the cloud was last asked, in words.
+    as_of: Option<String>,
+    /// The project has a cloud stone, so its tome shows the cloud's list.
+    shown: bool,
 }
 
 /// Asks, then takes the stone of this label out of the file it is written
