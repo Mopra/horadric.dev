@@ -6,13 +6,14 @@
 //! Every call is a whole model turn on the human's subscription, so
 //! nothing here loops, retries or runs on a timer.
 
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use horadric_core::cloud::{self, Facts, Run, Spec, Trigger};
+use horadric_core::cloud::{self, Facts, Run, Spec, Trigger, When};
 use horadric_core::{handoff, tasks};
 use serde_json::{json, Value};
 
@@ -20,6 +21,22 @@ use crate::tasks as file;
 
 /// How long one call may take before the helper is stopped.
 pub const LONGEST: Duration = Duration::from_secs(90);
+
+/// How far ahead a quest sent now is set to fire. The cloud refuses a
+/// time that has passed when the call arrives, and the helper may take
+/// two slow turns to make it, so this is well past [`LONGEST`].
+pub const AHEAD: u64 = 5 * 60;
+
+/// How long git may take to ask GitHub for its branches, and to answer
+/// from the disk.
+const LISTING: Duration = Duration::from_secs(30);
+
+/// How long git may take to fetch a branch.
+const FETCHING: Duration = Duration::from_secs(120);
+
+/// How long the output of a process that is gone is waited for. Something
+/// it started may hold the pipe open for as long as it lives.
+const DRAINING: Duration = Duration::from_secs(2);
 
 /// The remote the cloud's branches are looked for on.
 const REMOTE: &str = "origin";
@@ -70,6 +87,11 @@ pub struct Reply {
 pub struct Failed {
     pub why: String,
     pub reply: Option<Reply>,
+    /// Set by a create only: it is certain that no trigger of it is left
+    /// to fire, because the cloud was never asked, said no, or what it
+    /// made was disabled. False says the cloud may have taken the quest,
+    /// and then it must not be sent again before a person has looked.
+    pub unmade: bool,
 }
 
 impl Failed {
@@ -82,6 +104,7 @@ impl Failed {
         Failed {
             why,
             reply: Some(reply),
+            unmade: false,
         }
     }
 }
@@ -115,12 +138,135 @@ fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     c
 }
 
+/// How a process that was run ended.
+enum End {
+    Done(ExitStatus),
+    /// Stopped at its limit, with all it started.
+    Stopped,
+    /// It could not be waited for, and was stopped.
+    Lost(String),
+}
+
+/// A process that was run to its end or to its limit.
+struct Ran {
+    end: End,
+    out: String,
+    err: String,
+    /// Whether both outputs were read to their end. Not when something
+    /// the process started still held one after it was gone.
+    #[cfg_attr(not(test), allow(dead_code))]
+    whole: bool,
+}
+
+/// One output of a process, read on a thread of its own so that a full
+/// pipe never stops the process, and kept where the reader can be left
+/// behind: a read ends only when every holder of the pipe is gone, which
+/// may be long after the process.
+struct Drain {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Drain {
+    fn of(pipe: Option<impl Read + Send + 'static>) -> Drain {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let (tell, done) = mpsc::channel();
+        if let Some(mut pipe) = pipe {
+            let into = Arc::clone(&bytes);
+            thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => match into.lock() {
+                            Ok(mut all) => all.extend_from_slice(&buf[..n]),
+                            Err(_) => break,
+                        },
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                let _ = tell.send(());
+            });
+        }
+        Drain { bytes, done }
+    }
+
+    /// What was read, and whether that is all of it. Called once the
+    /// process is gone, so the wait is for what was already written.
+    fn take(self) -> (String, bool) {
+        let whole = !matches!(
+            self.done.recv_timeout(DRAINING),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let text = match self.bytes.lock() {
+            Ok(all) => String::from_utf8_lossy(&all).into_owned(),
+            Err(_) => String::new(),
+        };
+        (text, whole)
+    }
+}
+
+/// Stops a process and everything it started. Killing the process alone
+/// leaves what it started running, with its pipes still held.
+fn stop(child: &mut Child) {
+    // By the tree first: once the process is gone, nothing leads to what
+    // it started.
+    #[cfg(windows)]
+    {
+        let _ = quiet("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Runs a command for `limit` at most and gives what it wrote. Nothing
+/// here waits longer than the limit and the drains, whatever the process
+/// or anything it started does.
+fn ran(mut c: Command, limit: Duration) -> io::Result<Ran> {
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let out = Drain::of(child.stdout.take());
+    let err = Drain::of(child.stderr.take());
+    let began = Instant::now();
+    let end = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break End::Done(status),
+            Ok(None) if began.elapsed() < limit => thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                stop(&mut child);
+                break End::Stopped;
+            }
+            Err(e) => {
+                stop(&mut child);
+                break End::Lost(e.to_string());
+            }
+        }
+    };
+    let (out, whole_out) = out.take();
+    let (err, whole_err) = err.take();
+    Ok(Ran {
+        end,
+        out,
+        err,
+        whole: whole_out && whole_err,
+    })
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Runs the helper for one call of the tool with `input`, in `project`.
 /// An error only when `claude` cannot be started: a run that failed or
 /// was stopped still gives its stream, since the tool may have been
 /// called before it went wrong.
 pub fn carry(cli: Cli, project: &Path, input: &Value) -> Result<Reply, Failed> {
-    let unstarted = |why: String| Failed { why, reply: None };
     let mut c = quiet(cli.exe);
     c.arg("-p")
         .arg(cloud::ask(input))
@@ -137,9 +283,7 @@ pub fn carry(cli: Cli, project: &Path, input: &Value) -> Result<Reply, Failed> {
         // Nobody is there to say yes, so the review decides, as it does in
         // the human's own sessions. Never a mode that skips the question.
         .args(["--permission-mode", if reads(input) { "default" } else { "auto" }])
-        .current_dir(project)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .current_dir(project);
     for k in cli.unset {
         c.env_remove(k);
     }
@@ -148,40 +292,23 @@ pub fn carry(cli: Cli, project: &Path, input: &Value) -> Result<Reply, Failed> {
             c.env_remove(k);
         }
     }
-    let mut child = c
-        .spawn()
-        .map_err(|e| unstarted(format!("cannot start claude: {e}")))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| unstarted("claude has no output".into()))?;
-    let reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    });
     let began = Instant::now();
-    let mut trouble = loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break None,
-            Ok(Some(status)) => break Some(format!("claude ended with {status}")),
-            Ok(None) if began.elapsed() < LONGEST => thread::sleep(Duration::from_millis(50)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Some(format!(
-                    "claude was stopped after {} seconds",
-                    LONGEST.as_secs()
-                ));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Some(format!("claude could not be waited for: {e}"));
-            }
-        }
+    let ran = ran(c, LONGEST).map_err(|e| Failed {
+        why: format!("cannot start claude: {e}"),
+        reply: None,
+        // It never ran, so the cloud was never asked.
+        unmade: true,
+    })?;
+    let mut trouble = match ran.end {
+        End::Done(status) if status.success() => None,
+        End::Done(status) => Some(format!("claude ended with {status}")),
+        End::Stopped => Some(format!(
+            "claude was stopped after {} seconds",
+            LONGEST.as_secs()
+        )),
+        End::Lost(e) => Some(format!("claude could not be waited for: {e}")),
     };
-    let stream = reader.join().unwrap_or_default();
+    let stream = ran.out;
     let secs = began.elapsed().as_secs_f32();
     let last = stream
         .lines()
@@ -212,23 +339,18 @@ pub fn carry(cli: Cli, project: &Path, input: &Value) -> Result<Reply, Failed> {
 }
 
 /// What the tool answered one call with `input`, and what the call cost.
-/// The call the model made is checked against the one asked for, so an
-/// answer about another trigger or another action is never believed.
+/// Believed only when the helper made that one call and no other: an
+/// answer to the right call says nothing of what a misled helper did to
+/// another trigger before it.
 pub fn call(cli: Cli, project: &Path, input: &Value) -> Result<(Value, Reply), Failed> {
     let reply = carry(cli, project, input)?;
-    let result = match cloud::tool_result(&reply.stream) {
-        Ok(result) => result,
-        Err(e) => return Err(Failed::after(reply, e)),
-    };
-    let echoed = cloud::tool_input(&reply.stream).unwrap_or(Value::Null);
-    if !cloud::sent_as_asked(input, &echoed) {
-        let why = format!(
-            "the helper did not make the call it was asked to make (it sent {})",
-            cut(&echoed.to_string())
-        );
+    if let Err(why) = cloud::one_as_asked(input, &reply.stream) {
         return Err(Failed::after(reply, why));
     }
-    Ok((result, reply))
+    match cloud::tool_result(&reply.stream) {
+        Ok(result) => Ok((result, reply)),
+        Err(e) => Err(Failed::after(reply, e)),
+    }
 }
 
 fn cut(text: &str) -> String {
@@ -244,98 +366,91 @@ pub fn list(cli: Cli, project: &Path) -> Result<(Vec<Trigger>, Reply), Failed> {
     Ok((cloud::triggers(&result), reply))
 }
 
-/// The ids of every trigger a helper run was answered with: after a
-/// create gone wrong, those that may have been made.
-fn answered(stream: &str) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
-    let lines = stream
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
-        .filter(|v| v["type"] == "user");
-    for v in lines {
-        let mut texts: Vec<String> = Vec::new();
-        for detail in [&v["tool_use_result"], &v["toolUseResult"]] {
-            texts.extend(detail["json"].as_str().map(str::to_string));
-        }
-        for block in v["message"]["content"].as_array().into_iter().flatten() {
-            let content = &block["content"];
-            let parts = content.as_array().into_iter().flatten();
-            for text in parts.filter_map(|b| b["text"].as_str()).chain(content.as_str()) {
-                texts.push(text.split_once('\n').map_or(text, |(_, body)| body).into());
-            }
-        }
-        for text in texts {
-            let Some(read) = cloud::leading_json(&text) else {
-                continue;
-            };
-            for t in cloud::triggers(&read) {
-                if !ids.contains(&t.id) {
-                    ids.push(t.id);
-                }
-            }
-        }
-    }
-    ids
-}
-
-/// Makes the trigger for `spec`. A model carried the body, so the call it
-/// made is checked against the one asked for: when it differs, or the
-/// tool was called more than once, whatever was made is disabled and the
-/// error says so.
+/// Makes the trigger for `spec`. A model carried the body, so the run is
+/// believed only when it made that one call and no other. When it did
+/// not, the triggers its own create was answered with, under the name
+/// asked for, are disabled, and nothing else is touched: a trigger the
+/// helper listed, ran or changed is the human's own, and the error names
+/// the calls so they can look.
 pub fn create(cli: Cli, project: &Path, spec: &Spec) -> Result<(Trigger, Reply), Failed> {
     let input = cloud::call("create", None, Some(&cloud::create_body(spec)));
     let reply = carry(cli, project, &input)?;
-    let times = cloud::calls(&reply.stream);
-    let echoed = cloud::tool_input(&reply.stream);
-    let wrong = if times > 1 {
-        Some(format!("The helper called the tool {times} times"))
-    } else if echoed
-        .as_ref()
-        .is_some_and(|e| !cloud::sent_as_asked(&input, e))
-    {
-        Some("The helper changed what it was asked to send".to_string())
-    } else {
-        None
-    };
-    if let Some(wrong) = wrong {
-        let made = answered(&reply.stream);
-        if made.is_empty() {
-            let why = format!("{wrong}, and the cloud made no trigger.");
-            return Err(Failed::after(reply, why));
-        }
-        let mut left = Vec::new();
-        for id in &made {
-            if let Err(e) = disable(cli, project, id) {
-                left.push(format!("{id} ({})", e.why));
+    let made = cloud::made(&reply.stream, &spec.name);
+    let Err(wrong) = cloud::one_as_asked(&input, &reply.stream) else {
+        let result = match cloud::tool_result(&reply.stream) {
+            Ok(result) => result,
+            Err(e) => {
+                return Err(Failed {
+                    unmade: made.nothing(),
+                    ..Failed::after(reply, e)
+                })
             }
-        }
-        let why = match left.is_empty() {
-            true => format!(
-                "{wrong}, so {} was disabled. Nothing was sent.",
-                made.join(", ")
-            ),
-            false => format!(
-                "{wrong}, and disabling failed for {}. Disable it at {}",
-                left.join(", "),
-                cloud::link(&made[0])
-            ),
         };
-        return Err(Failed::after(reply, why));
-    }
-    let result = match cloud::tool_result(&reply.stream) {
-        Ok(result) => result,
-        Err(e) => return Err(Failed::after(reply, e)),
+        return match cloud::triggers(&result).into_iter().next() {
+            Some(trigger) => Ok((trigger, reply)),
+            None => {
+                let why = format!(
+                    "the cloud answered with no trigger: {}",
+                    cut(&result.to_string())
+                );
+                Err(Failed::after(reply, why))
+            }
+        };
     };
-    match cloud::triggers(&result).into_iter().next() {
-        Some(trigger) => Ok((trigger, reply)),
-        None => {
-            let why = format!(
-                "the cloud answered with no trigger: {}",
-                cut(&result.to_string())
-            );
-            Err(Failed::after(reply, why))
+    let (mut off, mut left) = (Vec::new(), Vec::new());
+    for t in &made.ours {
+        match disable(cli, project, &t.id) {
+            Ok(_) => off.push(t.id.clone()),
+            Err(e) => left.push(format!(
+                "{} could not be disabled ({}), do it at {}",
+                t.id,
+                e.why,
+                cloud::link(&t.id)
+            )),
         }
     }
+    for t in &made.others {
+        left.push(format!(
+            "{} was made under the name \"{}\" and left as it is, see {}",
+            t.id,
+            cut(&t.name),
+            cloud::link(&t.id)
+        ));
+    }
+    let mut why = format!("{wrong}.");
+    if !off.is_empty() {
+        why.push_str(&format!(" What it made was disabled: {}.", off.join(", ")));
+    }
+    for one in &left {
+        why.push_str(&format!(" {one}."));
+    }
+    if made.unknown {
+        why.push_str(" It may have made a trigger its answer does not show.");
+    }
+    if made.nothing() {
+        why.push_str(" The cloud made no trigger.");
+    }
+    Err(Failed {
+        unmade: left.is_empty() && !made.unknown,
+        ..Failed::after(reply, why)
+    })
+}
+
+/// Makes the trigger for `spec` to fire once, [`AHEAD`] from now, whatever
+/// time the spec names, and says when that is. The time is taken here,
+/// after everything the caller did to build the spec: one taken before a
+/// list for the environment has passed by the time the cloud reads it.
+pub fn create_soon(
+    cli: Cli,
+    project: &Path,
+    spec: &Spec,
+) -> Result<((Trigger, u64), Reply), Failed> {
+    let at = unix_now() + AHEAD;
+    let spec = Spec {
+        when: When::Once(at),
+        ..spec.clone()
+    };
+    create(cli, project, &spec).map(|(trigger, reply)| ((trigger, at), reply))
 }
 
 /// Stops a trigger from firing. It stays in the web list, the one place
@@ -401,22 +516,69 @@ pub fn model(name: Option<&str>) -> &'static str {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = quiet("git")
-        .args(args)
+/// Runs git in `dir` for `limit` at most. With `ssh`, the command git
+/// reaches a remote with over ssh.
+fn git_as(
+    dir: &Path,
+    args: &[&str],
+    limit: Duration,
+    ssh: Option<String>,
+) -> Result<String, String> {
+    let mut c = quiet("git");
+    c.args(args)
         .current_dir(dir)
-        // A question about a login would wait for ever behind no console.
+        // A question about a login would wait for ever behind no console,
+        // and the credential manager would ask in a window of its own.
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        .env("GCM_INTERACTIVE", "never");
+    if let Some(ssh) = ssh {
+        c.env("GIT_SSH_COMMAND", ssh);
     }
-    let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    Err(match said.is_empty() {
-        true => format!("git {} failed", args.join(" ")),
-        false => said,
-    })
+    let ran = ran(c, limit).map_err(|e| format!("cannot run git: {e}"))?;
+    let verb = args.first().copied().unwrap_or_default();
+    match ran.end {
+        End::Done(status) if status.success() => Ok(ran.out),
+        End::Done(_) => Err(match ran.err.trim() {
+            "" => format!("git {} failed", args.join(" ")),
+            said => said.to_string(),
+        }),
+        End::Stopped => Err(format!(
+            "git {verb} was stopped after {} seconds",
+            limit.as_secs()
+        )),
+        End::Lost(e) => Err(format!("git {verb} could not be waited for: {e}")),
+    }
+}
+
+/// Git that answers from the disk.
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git_as(dir, args, LISTING, None)
+}
+
+/// Git that asks the remote. Over ssh it must fail and not ask: for a
+/// passphrase, or whether an unknown host is to be trusted.
+fn git_remote(dir: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+    git_as(dir, args, limit, ssh_unasked(dir))
+}
+
+/// The ssh command of this repository with the asking turned off. The
+/// variable that carries it wins over the repository's own setting, so
+/// that setting is read and kept: on Windows it is often what points git
+/// at the ssh that holds the keys. None where git is told its ssh in a
+/// way that takes no such option, and the limit alone must do.
+fn ssh_unasked(dir: &Path) -> Option<String> {
+    let set = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let own = set("GIT_SSH_COMMAND").or_else(|| {
+        git(dir, &["config", "--get", "core.sshCommand"])
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    });
+    match own {
+        Some(own) => Some(format!("{own} -o BatchMode=yes")),
+        None if set("GIT_SSH").is_some() => None,
+        None => Some("ssh -o BatchMode=yes".to_string()),
+    }
 }
 
 /// What must be known before a quest of `project` is sent. Nothing here
@@ -424,8 +586,9 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 /// last fetch or push left.
 pub fn facts(claude: Option<&Path>, project: &Path) -> Facts {
     let cli = claude.and_then(|exe| {
-        let out = quiet(exe).arg("--version").output().ok()?;
-        cloud::version(&String::from_utf8_lossy(&out.stdout))
+        let mut c = quiet(exe);
+        c.arg("--version");
+        cloud::version(&ran(c, LISTING).ok()?.out)
     });
     let remotes = format!("--remotes={REMOTE}");
     // A repository with no commit has none to push either.
@@ -444,7 +607,11 @@ pub fn facts(claude: Option<&Path>, project: &Path) -> Facts {
 /// The `claude/` branches on GitHub now, as `refs/heads/claude/<slug>`.
 /// One look over the network, no model.
 pub fn heads(project: &Path) -> Result<Vec<String>, String> {
-    let listed = git(project, &["ls-remote", "--heads", REMOTE, "claude/*"])?;
+    let listed = git_remote(
+        project,
+        &["ls-remote", "--heads", REMOTE, "claude/*"],
+        LISTING,
+    )?;
     Ok(listed
         .lines()
         .filter_map(|l| l.split_whitespace().nth(1))
@@ -457,7 +624,7 @@ pub fn heads(project: &Path) -> Result<Vec<String>, String> {
 pub fn fetch(project: &Path, branch: &str) -> Result<(), String> {
     // Written out in full so a name from the log is never read as a flag.
     let spec = format!("+refs/heads/{branch}:refs/remotes/{REMOTE}/{branch}");
-    git(project, &["fetch", "--no-tags", REMOTE, &spec]).map(|_| ())
+    git_remote(project, &["fetch", "--no-tags", REMOTE, &spec], FETCHING).map(|_| ())
 }
 
 #[cfg(test)]
@@ -493,25 +660,56 @@ mod tests {
         assert_eq!(environment(&[], "https://github.com/acme/new"), None);
     }
 
+    /// `cmd` running `line`, quoted as cmd reads it.
+    #[cfg(windows)]
+    fn cmd(line: &str) -> Command {
+        let mut c = quiet("cmd");
+        c.args(["/d", "/c", line]);
+        c
+    }
+
+    #[cfg(windows)]
     #[test]
-    fn every_trigger_a_run_was_answered_with_is_found() {
-        let answer = |id: &str, how: &str| {
-            let body = format!("{{\"id\":\"{id}\",\"name\":\"horadric: x\"}}");
-            match how {
-                "detail" => json!({"type": "user", "tool_use_result": {"status": 200, "json": body},
-                    "message": {"content": [{"type": "tool_result", "content": "HTTP 200"}]}}),
-                _ => json!({"type": "user", "message": {"content": [
-                    {"type": "tool_result", "content": format!("HTTP 200\n{body}\n\nScheduled: once")}]}}),
-            }
-        };
-        let stream = format!(
-            "{}\nnot json\n{}\n{}\n",
-            answer("trig_1", "detail"),
-            answer("trig_2", "text"),
-            answer("trig_1", "text")
-        );
-        assert_eq!(answered(&stream), ["trig_1", "trig_2"]);
-        assert!(answered("{\"type\":\"result\"}").is_empty());
+    fn a_run_past_its_limit_is_stopped_with_all_it_started() {
+        // Ping is started by cmd and holds its pipes: were cmd alone
+        // stopped, the output would not end for a minute.
+        let began = Instant::now();
+        let ran = ran(cmd("echo first& ping -n 60 127.0.0.1"), Duration::from_secs(1)).unwrap();
+        assert!(matches!(ran.end, End::Stopped));
+        assert!(ran.out.contains("first"));
+        assert!(ran.whole, "something still holds the output");
+        assert!(began.elapsed() < Duration::from_secs(30));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_held_by_what_a_process_left_behind_is_not_waited_for() {
+        // Cmd is gone at once and ping lives on with its pipes.
+        let began = Instant::now();
+        let ran = ran(
+            cmd("echo first& start /b ping -n 12 127.0.0.1"),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(matches!(ran.end, End::Done(status) if status.success()));
+        assert!(ran.out.contains("first"));
+        assert!(!ran.whole);
+        assert!(began.elapsed() < Duration::from_secs(9));
+    }
+
+    #[test]
+    fn a_process_that_ends_gives_both_its_outputs() {
+        let mut c = quiet("git");
+        c.arg("--version");
+        let ran = ran(c, LISTING).unwrap();
+        assert!(matches!(ran.end, End::Done(status) if status.success()));
+        assert!(ran.out.starts_with("git version"));
+        assert!(ran.whole && ran.err.is_empty());
+        assert!(ran_missing().is_err());
+    }
+
+    fn ran_missing() -> io::Result<Ran> {
+        ran(quiet("horadric-no-such-program"), LISTING)
     }
 
     #[test]
