@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use horadric_core::cloud::{self, Run, Sent, Spec, Trigger, Unready, When};
+use horadric_core::cloud::{self, Listed, Run, Sent, Spec, Trigger, Unready, When};
 use horadric_core::tasks::{self, Holder, Mark, Mode, Next, Task, Wait};
 use horadric_hooks::cloud::{self as helper, Cli};
 use horadric_hooks::tasks as file;
@@ -42,9 +42,11 @@ use super::runner::{Menu, Merge, Runner};
 use super::{unix_now, SessionSpec, Toast};
 use crate::board::{self, Board, CloudRow};
 
-/// What every trigger of Horadric's is named by, as `horadric cloud send`
-/// names them, so the human can tell them apart in the web list.
-const NAME: &str = "horadric: ";
+const NAME: &str = cloud::PREFIX;
+
+/// Where the human sees every cloud task of the account, the ones a list
+/// that is not whole left out among them.
+const ROUTINES: &str = "https://claude.ai/code/routines";
 
 /// Whether the runner sends a cloud quest by itself in the modes that run.
 /// Off: Claude Code asks for a person's approval before a cloud task is
@@ -123,6 +125,17 @@ pub(crate) struct State {
     envs: Envs,
     /// The projects with a send on its way.
     sending: Flags,
+    /// The quests with a send on its way, so nobody opens or adopts one
+    /// whose create may still land. Held by the thread that sends.
+    in_flight: Flags,
+    /// The triggers whose runs the cloud was asked for in this run of the
+    /// app, by project and trigger, with the newest run it gave. Asked
+    /// once: a branch that came back and cannot be written down is looked
+    /// at again every `cloud::LOOK_GAP`, and each asking is a model turn.
+    ran: HashMap<(String, String), Option<Run>>,
+    /// The triggers whose quest came back and could not be written down,
+    /// so the human is told once and not at every look.
+    unlanded: HashSet<(String, String)>,
     /// The projects whose branches a thread is looking at.
     looking: Flags,
     /// The quests last seen stuck, by project and title, so the boards
@@ -146,14 +159,29 @@ pub(crate) struct State {
     asking: Flags,
 }
 
+/// One mark for the quest `title` of project `key`. No key and no title
+/// holds a line break, so no two quests share a mark.
+fn quest_mark(key: &str, title: &str) -> String {
+    format!("{key}\n{title}")
+}
+
 impl State {
     /// Marks the quest `title` of project `key` as asked about, until what
     /// this gives is dropped. None while a question about it is out.
     fn ask_once(&self, key: &str, title: &str) -> Option<Raised> {
-        // No key and no title holds a line break, so no two quests share
-        // a mark.
-        self.asking.raise(&format!("{key}
-{title}"))
+        self.asking.raise(&quest_mark(key, title))
+    }
+
+    /// Marks the quest `title` of project `key` as having a send on its
+    /// way, until what this gives is dropped.
+    fn fly(&self, key: &str, title: &str) -> Option<Raised> {
+        self.in_flight.raise(&quest_mark(key, title))
+    }
+
+    /// Whether a send of the quest is on its way in this process: its
+    /// create may still land, whatever the log's clock says of it.
+    pub(crate) fn in_flight(&self, key: &str, title: &str) -> bool {
+        self.in_flight.has(&quest_mark(key, title))
     }
 
     /// The quests of project `key` that were last not sent, each with why.
@@ -324,6 +352,9 @@ pub(crate) struct Landed {
     sent: Sent,
     /// Its newest run, when the cloud was asked and said.
     run: Option<Run>,
+    /// Whether the cloud was asked for its runs by this look, whatever
+    /// came of it: the turn is spent.
+    asked: bool,
 }
 
 /// Why a send came to nothing, or to less than a quest written down as
@@ -347,6 +378,10 @@ pub(crate) enum Trouble {
     /// The cloud made the run as this trigger, and the log could not be
     /// marked with it. The quest stays as being sent.
     Unmarked { id: String, why: String },
+    /// The cloud made the run as this trigger for a quest that is neither
+    /// being sent nor open any more, so the trigger was turned off again,
+    /// or could not be, with why.
+    Orphan { id: String, off: Result<(), String> },
 }
 
 impl Trouble {
@@ -638,13 +673,20 @@ pub(crate) enum End<'a> {
 
 /// The log after a create for the quest `title`, which is written down as
 /// being sent: out as the trigger that was made, open again where none
-/// was, and left as it is where nobody knows. None for no change, and
-/// when no quest of that title is being sent.
+/// was, and left as it is where nobody knows. None for no change.
+///
+/// A trigger that was made is written down even when the quest is no
+/// longer being sent but open again, opened while the create was on its
+/// way: left open, the next click would send it a second time. None then
+/// only when the log holds no such quest at all, and [`send`] turns the
+/// trigger off.
 pub(crate) fn settled(text: &str, title: &str, end: &End) -> Option<String> {
-    let line = cloud::line_of(text, title, cloud::sending)?;
     match end {
-        End::Made(sent) => cloud::send_line(text, line, title, sent),
-        End::Unmade => cloud::unsent(text, line, title),
+        End::Made(sent) => cloud::made_line(text, title, sent),
+        End::Unmade => {
+            let line = cloud::line_of(text, title, cloud::sending)?;
+            cloud::unsent(text, line, title)
+        }
         End::Lost => None,
     }
 }
@@ -801,38 +843,80 @@ fn send(dir: &Path, title: &str, envs: &Envs) -> Result<Sent, Trouble> {
     let why = match wrote {
         Ok(true) => return Ok(sent),
         Ok(false) if !plain(&sent.id) => "its id is not one the quest log can keep.".to_string(),
-        Ok(false) => "the quest is no longer written down as being sent in the log.".to_string(),
+        // The log holds the quest neither as being sent nor open: it was
+        // taken back or removed while the create was on its way. Nothing
+        // would ever look for this run's branch, so it is stopped: the
+        // one trigger this create's own answer named, and no other.
+        Ok(false) => {
+            // Unless it is out as this very trigger already: `horadric
+            // cloud adopt` found it in the cloud's list a moment sooner.
+            let adopted = tasks::parse(&file::read(dir))
+                .iter()
+                .filter(|t| t.title == title)
+                .filter_map(cloud::sent_of)
+                .any(|s| s.id == sent.id);
+            if adopted {
+                return Ok(sent);
+            }
+            let off = stop(dir, &sent.id);
+            return Err(Trouble::Orphan { id: sent.id, off });
+        }
         Err(e) => format!("the quest log could not be written: {e}."),
     };
     Err(Trouble::Unmarked { id: sent.id, why })
 }
 
-/// The trigger a stuck quest was sent as, among the account's: the one
-/// that has the quest's name, when exactly one has. The error says what
-/// was found and what the human does then.
-pub(crate) fn adoptable(triggers: &[Trigger], title: &str) -> Result<String, String> {
+/// The trigger a stuck quest was sent as, among those the cloud listed:
+/// the one that is this project's own, of the quest's name, a one off,
+/// and from the half hour after the quest was written down at `sending`.
+/// By the name alone, a quest of one project could adopt, and then turn
+/// off, a schedule of the same title in another. The error says what was
+/// found and what the human does then. It says that nothing was sent only
+/// of a list that is whole: a trigger on a page that was not read is
+/// there all the same.
+pub(crate) fn adoptable(
+    listed: &Listed,
+    title: &str,
+    repo: &str,
+    sending: u64,
+) -> Result<String, String> {
     let name = format!("{NAME}{title}");
-    let found: Vec<&str> = triggers
-        .iter()
-        .filter(|t| t.name == name)
-        .map(|t| t.id.as_str())
-        .collect();
-    match found.as_slice() {
-        [one] if plain(one) => Ok(one.to_string()),
-        [one] => Err(format!(
-            "The cloud task named \"{name}\" has an id the quest log cannot keep: {one}"
-        )),
-        [] => Err(format!(
-            "No cloud task is named \"{name}\". If it was not sent, pick \"It was not sent\". \
-             If it has another name: horadric cloud adopt \"{title}\" <trig id>"
-        )),
-        many => Err(format!(
-            "{} cloud tasks are named \"{name}\": {}. Say which one: horadric cloud adopt \
-             \"{title}\" <trig id>",
-            many.len(),
-            many.join(", ")
-        )),
+    let by_hand = format!("horadric cloud adopt \"{title}\" <trig id>");
+    let none = match cloud::adoptable(listed, title, repo, sending) {
+        Ok(one) if plain(&one.id) => return Ok(one.id.clone()),
+        Ok(one) => {
+            return Err(format!(
+                "The cloud task named \"{name}\" has an id the quest log cannot keep: {}",
+                one.id
+            ))
+        }
+        Err(none) => none,
+    };
+    if !none.several.is_empty() {
+        return Err(format!(
+            "{} cloud tasks of this project are named \"{name}\" and were made when the quest \
+             was sent: {}. Say which one: {by_hand}",
+            none.several.len(),
+            none.several.join(", ")
+        ));
     }
+    let near: String = none
+        .near
+        .iter()
+        .map(|(id, why)| format!(" {id} has the name, but {why}."))
+        .collect();
+    Err(match none.whole {
+        true => format!(
+            "No cloud task of this project is named \"{name}\" and was made when the quest was \
+             sent.{near} If it was not sent, pick \"It was not sent\". If it is another one: \
+             {by_hand}"
+        ),
+        false => format!(
+            "The cloud has more tasks than it listed, and none of those listed is this \
+             quest's.{near} The list is too long to be sure whether it was sent: look at \
+             {ROUTINES}, then {by_hand}"
+        ),
+    })
 }
 
 /// The log with the quest `title`, left as being sent, out as trigger
@@ -856,8 +940,15 @@ fn adopt(dir: &Path, title: &str) -> Result<String, String> {
         exe: &exe,
         unset: headless::ENV_REMOVE,
     };
-    let (triggers, _) = helper::list(cli, dir).map_err(|f| f.why)?;
-    let id = adoptable(&triggers, title)?;
+    let repo = helper::repo(dir).ok_or_else(|| Unready::NoGitHub.why())?;
+    let sending = tasks::parse(&file::read(dir))
+        .iter()
+        .filter(|t| t.title == title && cloud::sending(t))
+        .find_map(cloud::sent_of)
+        .ok_or("The quest is no longer left as being sent.")?
+        .at;
+    let (listed, _) = helper::list_all(cli, dir).map_err(|f| f.why)?;
+    let id = adoptable(&listed, title, &repo, sending)?;
     match file::update(dir, |text| adopted_text(text, title, &id)) {
         Ok(true) => Ok(id),
         Ok(false) => Err(format!(
@@ -870,14 +961,32 @@ fn adopt(dir: &Path, title: &str) -> Result<String, String> {
     }
 }
 
+/// Whether the cloud is asked for the runs of a quest whose branch came:
+/// when asking is allowed now, the quest has a trigger to ask about, and
+/// it was not `asked` before in this run of the app. One still written
+/// down as being sent has no trigger, and its branch has just said that
+/// the cloud took it.
+pub(crate) fn runs_due(ask: bool, sent: &Sent, asked: bool) -> bool {
+    ask && !asked && sent.id != cloud::SENDING
+}
+
+/// Whether the quest `title` is still out as `sent` in the log: after its
+/// branch came and it was to be handed to the human, this says the write
+/// did not take.
+pub(crate) fn still_out(text: &str, title: &str, sent: &Sent) -> bool {
+    tasks::parse(text)
+        .iter()
+        .any(|t| t.title == title && cloud::sent_of(t).as_ref() == Some(sent))
+}
+
 /// Looks on GitHub for the branches of the quests `out` of the log in
-/// `dir`, and fetches those that came. With `ask`, the cloud is asked
-/// once for the runs of each that came, for its session. On a thread.
-fn look(dir: &Path, out: Vec<(String, Sent)>, ask: bool) -> Result<(Vec<String>, Vec<Landed>), String> {
+/// `dir`, and fetches those that came. The cloud is asked once for the
+/// runs of each that came and is marked so, for its session. On a thread.
+fn look(dir: &Path, out: Vec<(String, Sent, bool)>) -> Result<(Vec<String>, Vec<Landed>), String> {
     let heads = helper::heads(dir)?;
-    let exe = headless::claude_exe().filter(|_| ask);
+    let exe = headless::claude_exe();
     let mut landed = Vec::new();
-    for (title, sent) in out {
+    for (title, sent, ask) in out {
         if !cloud::landed(&sent, &heads) {
             continue;
         }
@@ -887,9 +996,8 @@ fn look(dir: &Path, out: Vec<(String, Sent)>, ask: bool) -> Result<(Vec<String>,
             eprintln!("horadric: cannot fetch {}: {e}", sent.branch);
             continue;
         }
-        // A quest still written down as being sent has no trigger to ask
-        // about, and its branch has just said that the cloud took it.
-        let known = exe.as_ref().filter(|_| sent.id != cloud::SENDING);
+        let known = exe.as_ref().filter(|_| ask);
+        let asked = known.is_some();
         let run = known.and_then(|exe| {
             let cli = Cli {
                 exe,
@@ -898,7 +1006,12 @@ fn look(dir: &Path, out: Vec<(String, Sent)>, ask: bool) -> Result<(Vec<String>,
             let ((runs, _), _) = helper::runs(cli, dir, &sent.id).ok()?;
             runs.into_iter().next()
         });
-        landed.push(Landed { title, sent, run });
+        landed.push(Landed {
+            title,
+            sent,
+            run,
+            asked,
+        });
     }
     Ok((heads, landed))
 }
@@ -967,11 +1080,14 @@ pub(crate) trait Cloud: Runner {
         let Some(raised) = state.sending.raise(key) else {
             return false;
         };
+        let Some(flying) = state.fly(key, title) else {
+            return false;
+        };
         let (key, title) = id;
         std::thread::spawn(move || {
             // Let go of when the thread ends, however it ends, and after
             // what it found was handed over.
-            let _raised = raised;
+            let _raised = (raised, flying);
             let result = send(&dir, &title, &envs);
             if let Ok(mut b) = back.lock() {
                 b.push(Back::Send {
@@ -1091,7 +1207,10 @@ pub(crate) trait Cloud: Runner {
             Trouble::Unready(why) | Trouble::Unwritten(why) | Trouble::Failed(why) => {
                 Some(why.clone())
             }
-            Trouble::Wait | Trouble::Lost(_) | Trouble::Unmarked { .. } => None,
+            Trouble::Wait
+            | Trouble::Lost(_)
+            | Trouble::Unmarked { .. }
+            | Trouble::Orphan { .. } => None,
         };
         let reasons = &mut self.tasks_mut().cloud.reasons;
         let changed = match reason {
@@ -1145,6 +1264,23 @@ pub(crate) trait Cloud: Runner {
                      {id}"
                 ),
             ),
+            Trouble::Orphan { id, off: Ok(()) } => self.toast(
+                Toast::Failed,
+                &format!("Sent, then stopped: {title}"),
+                &format!(
+                    "The cloud made the run as {id}, but the quest was taken back or removed \
+                     meanwhile, so that cloud task was turned off and fires no more."
+                ),
+            ),
+            Trouble::Orphan { id, off: Err(why) } => self.toast(
+                Toast::Failed,
+                &format!("Sent, and not stopped: {title}"),
+                &format!(
+                    "The cloud made the run as {id}, but the quest was taken back or removed \
+                     meanwhile, and that cloud task could not be turned off: {why} Stop it at {}",
+                    cloud::link(&id)
+                ),
+            ),
         }
     }
 
@@ -1155,12 +1291,17 @@ pub(crate) trait Cloud: Runner {
     fn cloud_look(&mut self, boards: &[(String, Board)], ask: bool) {
         self.cloud_stuck(boards);
         for (key, b) in boards {
-            let out: Vec<(String, Sent)> = b
+            let state = &self.tasks().cloud;
+            let out: Vec<(String, Sent, bool)> = b
                 .tasks
                 .iter()
                 .filter_map(|t| Some((t.title.clone(), cloud::sent_of(t)?)))
+                .map(|(title, sent)| {
+                    let asked = state.ran.contains_key(&(key.clone(), sent.id.clone()));
+                    let due = runs_due(ask, &sent, asked);
+                    (title, sent, due)
+                })
                 .collect();
-            let state = &self.tasks().cloud;
             let last = state.looked.get(key).map(Instant::elapsed);
             if !look_due(out.len(), state.looking.has(key), last) {
                 continue;
@@ -1178,7 +1319,7 @@ pub(crate) trait Cloud: Runner {
             std::thread::spawn(move || {
                 // Let go of when the thread ends, however it ends.
                 let _raised = raised;
-                let result = look(&dir, out, ask);
+                let result = look(&dir, out);
                 if let Ok(mut b) = back.lock() {
                     b.push(Back::Looked { key, dir, result });
                 }
@@ -1205,15 +1346,34 @@ pub(crate) trait Cloud: Runner {
         self.refresh_boards(true);
     }
 
+    /// Whether a send of the quest is still on its way here, and says so
+    /// when it is. Its create may yet land, however long ago the quest
+    /// was written down: opened now, the quest would be sent a second
+    /// time, and adopted now, the send would find it gone.
+    fn cloud_in_flight(&mut self, key: &str, title: &str) -> bool {
+        let flying = self.tasks().cloud.in_flight(key, title);
+        if flying {
+            self.toast(
+                Toast::Info,
+                &format!("Still being sent: {}", tasks::one_line(title)),
+                "Its send has not ended yet. Say which once it has.",
+            );
+        }
+        flying
+    }
+
     /// The human says a stuck quest did reach the cloud: the cloud's list
-    /// is asked once for a trigger of its name, and the quest is out as
-    /// that one when exactly one has it.
+    /// is asked once for this project's one off of its name from when it
+    /// was sent, and the quest is out as that one when exactly one fits.
     fn cloud_was_sent(&mut self, key: &str, task: &Task) {
         let Some(dir) = self.project_dir(key) else {
             return;
         };
         // Not while its send may still be at work.
         if !cloud::stuck(task, unix_now()) {
+            return;
+        }
+        if self.cloud_in_flight(key, &task.title) {
             return;
         }
         let Some(raised) = self.tasks().cloud.ask_once(key, &task.title) else {
@@ -1241,6 +1401,9 @@ pub(crate) trait Cloud: Runner {
     /// again, and a click sends it.
     fn cloud_was_not_sent(&mut self, key: &str, task: &Task) {
         if !cloud::stuck(task, unix_now()) {
+            return;
+        }
+        if self.cloud_in_flight(key, &task.title) {
             return;
         }
         let title = &task.title;
@@ -1275,19 +1438,48 @@ pub(crate) trait Cloud: Runner {
     /// the human, and a click on the notification offers the merge.
     fn cloud_landed(&mut self, key: &str, dir: &Path, l: Landed) {
         let now = unix_now();
+        let id = (key.to_string(), l.sent.id.clone());
+        // What the cloud said of its runs is kept, so a write that fails
+        // here is tried again at the next look without asking again.
+        let run = match l.asked {
+            true => {
+                let state = &mut self.tasks_mut().cloud;
+                state.ran.insert(id.clone(), l.run.clone());
+                l.run
+            }
+            false => self.tasks().cloud.ran.get(&id).cloned().flatten(),
+        };
         let mut written = false;
         self.change_list(key, |text| {
             let line = tasks::parse(text)
                 .into_iter()
                 .find(|t| t.title == l.title && cloud::sent_of(t).as_ref() == Some(&l.sent))?
                 .line;
-            let new = landed_text(text, line, &l.title, &l.sent, l.run.as_ref(), now)?;
+            let new = landed_text(text, line, &l.title, &l.sent, run.as_ref(), now)?;
             written = true;
             Some(new)
         });
         if !written {
             return;
         }
+        // Read now: the change above says what it meant to write, not
+        // that the file took it.
+        if still_out(&file::read(dir), &l.title, &l.sent) {
+            if self.tasks_mut().cloud.unlanded.insert(id) {
+                self.toast(
+                    Toast::Failed,
+                    &format!("Back, but not written down: {}", tasks::one_line(&l.title)),
+                    &format!(
+                        "origin/{} is fetched, but the quest log could not be written. It is \
+                         tried again every {} minutes, and this is not said again.",
+                        l.sent.branch,
+                        cloud::LOOK_GAP / 60
+                    ),
+                );
+            }
+            return;
+        }
+        self.tasks_mut().cloud.unlanded.remove(&id);
         // The fetch left it as a remote branch, which is what merges.
         let branch = format!("origin/{}", l.sent.branch);
         if !self.quiet() {
@@ -1679,12 +1871,15 @@ mod tests {
         // Nobody knows: no change, so it stays as being sent.
         assert_eq!(settled(&text, TITLE, &End::Lost), None);
         assert!(cloud::sending(&quest(&text)));
-        // A quest that is not being sent is touched by none of them.
-        for log in [LOG.to_string(), out_log(), landed_log()] {
+        // A quest that is out or back is touched by none of them, and an
+        // open one only by a trigger that was made for it after all.
+        for log in [out_log(), landed_log()] {
             assert_eq!(settled(&log, TITLE, &End::Made(&sent())), None);
             assert_eq!(settled(&log, TITLE, &End::Unmade), None);
             assert_eq!(settled(&log, TITLE, &End::Lost), None);
         }
+        assert_eq!(settled(LOG, TITLE, &End::Unmade), None);
+        assert_eq!(settled(LOG, TITLE, &End::Lost), None);
         // Only a lost answer or an unmarked run leaves a quest as sending.
         assert!(Trouble::Lost(String::new()).left_sending());
         let unmarked = Trouble::Unmarked {
@@ -1698,38 +1893,193 @@ mod tests {
         assert!(!Trouble::Wait.left_sending());
     }
 
-    #[test]
-    fn a_stuck_quest_is_adopted_only_by_the_one_trigger_of_its_name() {
-        let trigger = |id: &str, name: &str| Trigger {
+    const HERE: &str = "https://github.com/acme/widgets";
+
+    /// A one off named for `title` in the repository `repo`, made a
+    /// minute after the quest was written down as being sent.
+    fn trigger(id: &str, title: &str, repo: &str) -> Trigger {
+        Trigger {
             id: id.into(),
-            name: name.into(),
-            when: None,
+            name: format!("{NAME}{title}"),
+            when: Some(When::Once(sent().at + 360)),
             enabled: true,
             ended: None,
             last_fired: None,
             next_run: None,
-            created: None,
-            repo: None,
+            created: Some(sent().at + 60),
+            repo: Some(repo.into()),
             model: None,
             prompt: None,
             environment: None,
-        };
-        let name = format!("{NAME}{TITLE}");
-        let other = trigger("trig_9", "horadric: Tidy the footer");
-        let mine = trigger("trig_01EXAMPLE", &name);
+        }
+    }
+
+    fn whole(triggers: Vec<Trigger>) -> Listed {
+        Listed {
+            triggers,
+            whole: true,
+        }
+    }
+
+    #[test]
+    fn a_stuck_quest_is_adopted_only_by_its_own_projects_one_off() {
+        let at = sent().at;
+        let other = trigger("trig_9", "Tidy the footer", HERE);
+        let mine = trigger("trig_01EXAMPLE", TITLE, HERE);
         // The human's own trigger of the bare title is not Horadric's.
-        let bare = trigger("trig_8", TITLE);
-        let all = [other.clone(), mine.clone(), bare.clone()];
-        assert_eq!(adoptable(&all, TITLE).as_deref(), Ok("trig_01EXAMPLE"));
-        let none = adoptable(&[other.clone(), bare], TITLE).unwrap_err();
-        assert!(none.contains("No cloud task") && none.contains("horadric cloud adopt"));
-        let twice = [mine.clone(), trigger("trig_02EXAMPLE", &name)];
-        let several = adoptable(&twice, TITLE).unwrap_err();
+        let bare = Trigger {
+            name: TITLE.into(),
+            ..trigger("trig_8", TITLE, HERE)
+        };
+        let all = whole(vec![other.clone(), mine.clone(), bare.clone()]);
+        assert_eq!(adoptable(&all, TITLE, HERE, at).as_deref(), Ok("trig_01EXAMPLE"));
+        let none = adoptable(&whole(vec![other.clone(), bare]), TITLE, HERE, at).unwrap_err();
+        assert!(none.starts_with("No cloud task of this project"));
+        assert!(none.contains("It was not sent") && none.contains("horadric cloud adopt"));
+        let twice = whole(vec![mine.clone(), trigger("trig_02EXAMPLE", TITLE, HERE)]);
+        let several = adoptable(&twice, TITLE, HERE, at).unwrap_err();
         assert!(several.starts_with("2 cloud tasks"));
         assert!(several.contains("trig_01EXAMPLE, trig_02EXAMPLE"));
         assert!(several.contains("horadric cloud adopt"));
-        assert!(adoptable(&[trigger("trig 1}", &name)], TITLE).is_err());
+        let odd = whole(vec![trigger("trig 1}", TITLE, HERE)]);
+        assert!(adoptable(&odd, TITLE, HERE, at).is_err());
+    }
 
+    #[test]
+    fn a_quest_never_adopts_the_trigger_of_another_project() {
+        let at = sent().at;
+        // Project gears has an armed schedule and a one off, both named
+        // as this project's stuck quest, whose own create never happened.
+        let gears = "https://github.com/acme/gears";
+        let schedule = Trigger {
+            when: Some(When::Cron("0 7 * * *".into())),
+            ..trigger("trig_0GEXAMPLE", TITLE, gears)
+        };
+        let theirs = trigger("trig_0HEXAMPLE", TITLE, gears);
+        let all = whole(vec![schedule.clone(), theirs.clone()]);
+        let none = adoptable(&all, TITLE, HERE, at).unwrap_err();
+        assert!(none.starts_with("No cloud task of this project"));
+        assert!(none.contains("trig_0GEXAMPLE has the name, but it clones"));
+        assert!(none.contains("it is a schedule"));
+        // So nothing of theirs is written down here, to be taken back and
+        // turned off later. A schedule of this project is no quest either.
+        let own_schedule = Trigger {
+            repo: Some(HERE.into()),
+            ..schedule
+        };
+        assert!(adoptable(&whole(vec![own_schedule]), TITLE, HERE, at).is_err());
+        // Nor this project's one off of the same title from an earlier
+        // send: an hour before the quest was written down.
+        let old = Trigger {
+            when: Some(When::Once(at - 3300)),
+            created: Some(at - 3600),
+            ..trigger("trig_0OEXAMPLE", TITLE, HERE)
+        };
+        let stale = adoptable(&whole(vec![old.clone()]), TITLE, HERE, at).unwrap_err();
+        assert!(stale.contains("neither made nor set to run"));
+        // With its own among them, that one alone is taken.
+        let mine = trigger("trig_01EXAMPLE", TITLE, "git@github.com:acme/widgets.git");
+        let mixed = whole(vec![theirs, old, mine]);
+        assert_eq!(adoptable(&mixed, TITLE, HERE, at).as_deref(), Ok("trig_01EXAMPLE"));
+    }
+
+    #[test]
+    fn a_list_that_is_not_whole_never_says_the_quest_was_not_sent() {
+        let at = sent().at;
+        let part = |triggers: Vec<Trigger>| Listed {
+            triggers,
+            whole: false,
+        };
+        let other = trigger("trig_9", "Tidy the footer", HERE);
+        let unsure = adoptable(&part(vec![other]), TITLE, HERE, at).unwrap_err();
+        assert!(unsure.contains("too long to be sure"));
+        assert!(unsure.contains(ROUTINES));
+        assert!(!unsure.contains("It was not sent") && !unsure.contains("unsend"));
+        assert!(!unsure.starts_with("No cloud task"));
+        // What is on the page that was read is still found.
+        let mine = trigger("trig_01EXAMPLE", TITLE, HERE);
+        assert_eq!(
+            adoptable(&part(vec![mine]), TITLE, HERE, at).as_deref(),
+            Ok("trig_01EXAMPLE")
+        );
+    }
+
+    #[test]
+    fn a_trigger_made_for_a_quest_opened_again_is_written_on_it() {
+        let quest = |text: &str| tasks::parse(text).remove(1);
+        // Opened again while its create was on its way: "It was not
+        // sent", `horadric cloud unsend`, or a stale copy of the log.
+        let opened = settled(&sending_log(), TITLE, &End::Unmade).unwrap();
+        assert!(cloud::wanted(&quest(&opened)));
+        let made = settled(&opened, TITLE, &End::Made(&sent())).unwrap();
+        assert_eq!(made, out_log());
+        // Out as that trigger, so no click sends it a second time.
+        assert!(!cloud::wanted(&quest(&made)));
+        assert_eq!(
+            claimed_text(&made, TITLE, BRANCH, sent().at + 60).unwrap_err(),
+            Refused::Gone
+        );
+        // Taken back, out already or back, there is no quest to write it
+        // on: no change, and the send turns the trigger off.
+        let back = cloud::take_back(&sending_log(), 1, TITLE).unwrap();
+        for log in [back, out_log(), landed_log()] {
+            assert_eq!(settled(&log, TITLE, &End::Made(&sent())), None);
+        }
+        // Nothing but a made trigger ever touches an open quest.
+        assert_eq!(settled(&opened, TITLE, &End::Unmade), None);
+        assert_eq!(settled(&opened, TITLE, &End::Lost), None);
+        let orphan = Trouble::Orphan {
+            id: "trig_1".into(),
+            off: Ok(()),
+        };
+        assert!(!orphan.left_sending());
+    }
+
+    #[test]
+    fn a_quest_with_a_send_on_its_way_is_known_until_the_thread_ends() {
+        let state = State::default();
+        assert!(!state.in_flight("a", TITLE));
+        let flying = state.fly("a", TITLE).unwrap();
+        assert!(state.in_flight("a", TITLE));
+        // Another quest, or the same title in another project, is not.
+        assert!(!state.in_flight("a", "Tidy the footer"));
+        assert!(!state.in_flight("b", TITLE));
+        assert!(state.fly("a", TITLE).is_none());
+        let dies = std::thread::spawn(move || {
+            let _flying = flying;
+            panic!("as a thread might");
+        });
+        assert!(dies.join().is_err());
+        assert!(!state.in_flight("a", TITLE));
+    }
+
+    #[test]
+    fn the_runs_of_a_quest_are_asked_for_once_in_a_run_of_the_app() {
+        assert!(runs_due(true, &sent(), false));
+        // Asked before: a landed quest that cannot be written down comes
+        // by at every look, and costs no turn again.
+        assert!(!runs_due(true, &sent(), true));
+        // Not while a usage limit holds the runner, and never for a quest
+        // that has no trigger written down.
+        assert!(!runs_due(false, &sent(), false));
+        let sending = Sent {
+            id: cloud::SENDING.into(),
+            ..sent()
+        };
+        assert!(!runs_due(true, &sending, false));
+        // The write that hands a quest over is believed by the file only.
+        assert!(still_out(&out_log(), TITLE, &sent()));
+        assert!(!still_out(&landed_log(), TITLE, &sent()));
+        assert!(!still_out(LOG, TITLE, &sent()));
+        let other = Sent {
+            id: "trig_02EXAMPLE".into(),
+            ..sent()
+        };
+        assert!(!still_out(&out_log(), TITLE, &other));
+    }
+
+    #[test]
+    fn a_quest_left_as_being_sent_is_out_as_the_trigger_adopted() {
         // Adopted, it is out as that trigger since it was written down.
         let text = sending_log();
         let out = adopted_text(&text, TITLE, "trig_01EXAMPLE").unwrap();
