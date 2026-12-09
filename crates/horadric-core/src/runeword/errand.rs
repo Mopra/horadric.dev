@@ -4,10 +4,18 @@
 //! runs past `"for"`. When each is due and which one goes now is decided
 //! here, from Unix seconds and the local clock's offset, so the app only
 //! reads the clock, hears the events and carries it out.
+//!
+//! A stone that also says `"cloud": true` is the same errand run by
+//! Claude's cloud, so it goes on while this machine is off. Arming is
+//! still the consent, and keeps the id of the cloud trigger that runs it.
+//! The clock here never casts one.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use super::{Rune, Stone};
+use crate::cloud::{Trigger, When};
 use crate::warriv::Full;
 
 /// How often an errand is cast.
@@ -60,11 +68,24 @@ pub fn hears(errand: &Errand, event: Event) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Errand {
     pub every: Every,
-    /// Seconds a cast may run before it is stopped.
+    /// Seconds a cast may run before it is stopped. 0 for a cloud stone:
+    /// this machine never casts it, so it has no cast to stop.
     pub most: u64,
     /// `"mode": "bypass"`: its session skips every permission prompt
     /// rather than stop at one as the project's sessions do.
     pub bypass: bool,
+}
+
+/// What `most` is for a cloud stone. No `"for"` reads as it, so no stone
+/// cast here has it. Kept in a field that is there already, since an
+/// errand is written out field by field where it is made.
+const CLOUD: u64 = 0;
+
+impl Errand {
+    /// Whether Claude's cloud runs it, not this machine: `"cloud": true`.
+    pub fn cloud(&self) -> bool {
+        self.most == CLOUD
+    }
 }
 
 /// What an errand session's id starts with.
@@ -257,12 +278,25 @@ pub fn length(secs: u64) -> String {
 
 /// A stone's `"every"` or `"on"`, and its `"for"`, when it has one of
 /// the two. A stone with it whose steps need a quest's session (test,
-/// review, merge) cannot be an errand, which has no quest.
+/// review, merge) cannot be an errand, which has no quest. One with
+/// `"cloud": true` runs in the cloud: it needs `"every"`, since nothing
+/// that happens here is seen there, and takes no `"for"` or `"mode"`,
+/// which are about a cast on this machine.
 pub(super) fn errand_of(
     value: &serde_json::Value,
     runes: &[Rune],
 ) -> Result<Option<Errand>, String> {
+    let cloud = match value.get("cloud") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or("\"cloud\" is true, or left out to run on this machine")?,
+    };
     let every = match (value.get("every"), value.get("on")) {
+        // Not left a stone for clicking: the human meant a schedule.
+        (None, None) if cloud => {
+            return Err("a cloud stone says \"every\": the cloud runs it on a clock".into());
+        }
         (None, None) => return Ok(None),
         (Some(_), Some(_)) => {
             return Err("a stone says \"every\" or \"on\", not both".into());
@@ -276,7 +310,24 @@ pub(super) fn errand_of(
                 .ok_or("\"on\" is landed, shipped, away or back")?,
         )?),
     };
+    if cloud {
+        if let Every::On(_) = every {
+            return Err(
+                "a cloud stone says \"every\", not \"on\": the cloud does not see what \
+                 happens on this machine"
+                    .into(),
+            );
+        }
+        if value.get("for").is_some() || value.get("mode").is_some() {
+            return Err(
+                "\"for\" and \"mode\" are for a cast on this machine, which a cloud stone \
+                 has none of"
+                    .into(),
+            );
+        }
+    }
     let most = match value.get("for") {
+        None if cloud => CLOUD,
         None => FOR_DEFAULT,
         Some(v) => span(v.as_str().ok_or("\"for\" is text like \"30m\"")?)?,
     };
@@ -334,6 +385,25 @@ pub struct Armed {
     /// Why its last cast failed, while `failed`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub why: String,
+    /// The cloud trigger that runs it, `trig_...`, for a cloud stone armed
+    /// once the trigger was made. None for an errand cast here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+}
+
+/// How an armed cloud stone and the cloud's triggers stand to each other,
+/// as [`Armed::reconcile`] finds them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Reconciled {
+    /// The armed stones whose trigger is there and fires, by the key they
+    /// are armed under.
+    pub fine: Vec<String>,
+    /// The armed stones whose trigger is gone, switched off or ended, by
+    /// key: they look armed here and run nowhere.
+    pub lost: Vec<String>,
+    /// The ids of Horadric's schedules that still fire and no armed stone
+    /// holds: they run with nothing here that shows them.
+    pub unclaimed: Vec<String>,
 }
 
 impl Armed {
@@ -349,7 +419,66 @@ impl Armed {
             session: None,
             cast: None,
             why: String::new(),
+            trigger: None,
         }
+    }
+
+    /// A cloud stone armed at `now`, run by the trigger with this id.
+    pub fn cloud(stone: &Stone, now: u64, trigger: &str) -> Armed {
+        Armed {
+            trigger: Some(trigger.to_string()),
+            ..Armed::new(stone, now)
+        }
+    }
+
+    /// What Horadric's cloud triggers are named: this, then the stone's
+    /// label. Only a schedule named so is taken for Horadric's own.
+    pub const NAMED: &'static str = "horadric: ";
+
+    /// The triggers to switch off after the armed errands went from
+    /// `before` to `after`: each one a stone held that none holds now,
+    /// because it was disarmed by hand or by a change to its steps. One
+    /// armed again under a new trigger gives its old one.
+    pub fn disarmed(
+        before: &BTreeMap<String, Armed>,
+        after: &BTreeMap<String, Armed>,
+    ) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for id in before.values().filter_map(|a| a.trigger.as_ref()) {
+            let held = after.values().any(|a| a.trigger.as_ref() == Some(id));
+            if !held && !out.contains(id) {
+                out.push(id.clone());
+            }
+        }
+        out
+    }
+
+    /// Sets the armed cloud stones against the triggers the cloud lists,
+    /// which must be the whole list, since one missing from it is taken
+    /// for lost. Only an errand armed with a trigger is looked at. A
+    /// trigger switched off that no stone holds is what a disarmed stone
+    /// leaves behind, the cloud having no delete, and is passed over.
+    pub fn reconcile(armed: &BTreeMap<String, Armed>, triggers: &[Trigger]) -> Reconciled {
+        let live = |t: &Trigger| t.enabled && t.ended.is_none();
+        let mut out = Reconciled::default();
+        for (key, id) in armed
+            .iter()
+            .filter_map(|(key, a)| Some((key, a.trigger.as_ref()?)))
+        {
+            match triggers.iter().find(|t| t.id == *id) {
+                Some(t) if live(t) => out.fine.push(key.clone()),
+                _ => out.lost.push(key.clone()),
+            }
+        }
+        out.unclaimed = triggers
+            .iter()
+            .filter(|t| live(t) && t.name.starts_with(Armed::NAMED))
+            // A quest sent to the cloud is named the same way and fires once.
+            .filter(|t| matches!(t.when, Some(When::Cron(_))))
+            .filter(|t| !armed.values().any(|a| a.trigger.as_ref() == Some(&t.id)))
+            .map(|t| t.id.clone())
+            .collect();
+        out
     }
 
     /// Whether it is armed for the steps and the mode the stone has now.
@@ -360,10 +489,21 @@ impl Armed {
     /// What arming keeps of a stone: its steps, and whether it bypasses
     /// prompts, so one turned to bypass after it was armed is not the one
     /// that was. One that does not is its steps' fingerprint alone, as
-    /// arming was before modes.
+    /// arming was before modes. A cloud stone is its clock as well: the
+    /// trigger holds the clock it was armed with, so one whose `"every"`
+    /// changed, or that was moved to the cloud or back, is not the one
+    /// that was either.
     fn print(stone: &Stone) -> u64 {
         let steps = super::fingerprint(stone.runes().unwrap_or_default());
         match &stone.errand {
+            Some(e) if e.cloud() => {
+                let clock = format!("{:?}", e.every);
+                clock
+                    .bytes()
+                    .fold(steps.rotate_left(2) ^ 0x636c_6f75_64, |h, b| {
+                        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+                    })
+            }
             Some(e) if e.bypass => steps.rotate_left(1) ^ 0x6279_7061_7373,
             _ => steps,
         }
@@ -403,9 +543,11 @@ pub enum Tick {
 /// runs casts it once more after. Otherwise the one due longest is cast,
 /// unless `full` says the account's fullest limit is at 90 % or more:
 /// then every due one is skipped, or with `Full::Wait` they all stay due
-/// and the one due longest is cast once the limit has reset.
+/// and the one due longest is cast once the limit has reset. A cloud
+/// stone is none of this clock's: the cloud casts it.
 pub fn tick(errands: &[Clocked], now: u64, offset: i64, full: Option<Full>) -> Vec<Tick> {
-    let running: Vec<&Clocked> = errands.iter().filter(|e| e.armed.running).collect();
+    let errands: Vec<&Clocked> = errands.iter().filter(|e| !e.errand.cloud()).collect();
+    let running: Vec<&Clocked> = errands.iter().copied().filter(|e| e.armed.running).collect();
     if !running.is_empty() {
         return running
             .into_iter()
@@ -415,6 +557,7 @@ pub fn tick(errands: &[Clocked], now: u64, offset: i64, full: Option<Full>) -> V
     }
     let mut due: Vec<(u64, &Clocked)> = errands
         .iter()
+        .copied()
         .filter_map(|e| match e.errand.every {
             Every::On(_) => e.armed.fired.map(|at| (at, e)),
             every => Some((due(every, e.armed.last, offset), e)),
@@ -512,7 +655,14 @@ pub fn arm_text(stone: &Stone, on: &str) -> String {
         out.push_str(&stone.about);
         out.push_str("\n\n");
     }
-    if let Some(e) = &stone.errand {
+    if let Some(e) = stone.errand.as_ref().filter(|e| e.cloud()) {
+        out.push_str(&format!(
+            "Runs {} in Claude's cloud without asking, whether this machine is on or not. \
+             It works on GitHub's copy of the project and hands its work back as a branch. \
+             Its time is kept in UTC, so it moves an hour when the clocks change.\n\n",
+            describe(e.every)
+        ));
+    } else if let Some(e) = &stone.errand {
         let missed = match e.every {
             Every::On(_) => "",
             _ => " A cast it misses while Horadric is off runs once when it starts.",
@@ -529,7 +679,13 @@ pub fn arm_text(stone: &Stone, on: &str) -> String {
         }
     }
     out.push_str(&super::stone::ask_text(stone, on, false));
-    out.push_str("\n\nIf its steps or its mode change it is disarmed until you arm it again.");
+    out.push_str(match stone.cloud() {
+        true => {
+            "\n\nIf its steps or its schedule change it is disarmed, and its cloud schedule \
+             switched off, until you arm it again."
+        }
+        false => "\n\nIf its steps or its mode change it is disarmed until you arm it again.",
+    });
     out
 }
 
@@ -637,6 +793,7 @@ mod tests {
                 session: None,
                 cast: None,
                 why: String::new(),
+                trigger: None,
             },
         }
     }
@@ -821,6 +978,210 @@ mod tests {
         let skips = "skips every permission prompt";
         assert!(arm_text(&stone(say.clone(), true), "x").contains(skips));
         assert!(!arm_text(&stone(say, false), "x").contains(skips));
+    }
+
+    fn cloud_stone(steps: Vec<Rune>, every: Every) -> Stone {
+        let mut s = stone(steps, false);
+        s.errand = Some(Errand {
+            every,
+            most: CLOUD,
+            bypass: false,
+        });
+        s
+    }
+
+    #[test]
+    fn a_stone_reads_cloud_and_a_cloud_stone_wants_a_clock_alone() {
+        let steps = [Rune::Say("Look".into())];
+        let of = |v: &str| errand_of(&serde_json::from_str(v).unwrap(), &steps);
+        let e = of(r#"{"every":"day 09:00","cloud":true}"#).unwrap().unwrap();
+        assert!(e.cloud());
+        assert_eq!(e.every, Every::Day(540));
+        assert!(!e.bypass);
+        // Left out or false, it is cast here as it always was.
+        assert!(!of(r#"{"every":"day 09:00"}"#).unwrap().unwrap().cloud());
+        let here = of(r#"{"every":"1h","cloud":false,"for":"5m"}"#).unwrap().unwrap();
+        assert!(!here.cloud());
+        assert_eq!(here.most, 300);
+        assert_eq!(of(r#"{"cloud":false}"#), Ok(None));
+        assert!(of(r#"{"on":"landed","cloud":true}"#)
+            .unwrap_err()
+            .contains("not \"on\""));
+        assert!(of(r#"{"cloud":true}"#).unwrap_err().contains("\"every\""));
+        assert!(of(r#"{"every":"1h","cloud":"yes"}"#)
+            .unwrap_err()
+            .contains("\"cloud\" is true"));
+        assert!(of(r#"{"every":"1h","cloud":true,"for":"5m"}"#).is_err());
+        assert!(of(r#"{"every":"1h","cloud":true,"mode":"bypass"}"#).is_err());
+        let merge = [Rune::Merge];
+        assert!(errand_of(
+            &serde_json::from_str(r#"{"every":"1h","cloud":true}"#).unwrap(),
+            &merge
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn the_clock_here_never_casts_a_cloud_stone() {
+        let mut cloud = clocked("Cloud", Every::Span(3600), 500);
+        cloud.errand.most = CLOUD;
+        let here = clocked("Here", Every::Span(3600), 1000);
+        assert_eq!(tick(std::slice::from_ref(&cloud), u64::MAX - 1, 0, None), []);
+        assert_eq!(
+            tick(std::slice::from_ref(&cloud), 9000, 0, Some(Full::Skip)),
+            []
+        );
+        // Due longer than the one cast here, and still passed over.
+        assert_eq!(
+            tick(&[cloud.clone(), here.clone()], 9000, 0, None),
+            [Tick::Cast("Here".into())]
+        );
+        // Marked running by a state file gone wrong, it neither holds the
+        // others back nor is stopped as one that ran too long.
+        cloud.armed.running = true;
+        assert_eq!(
+            tick(&[cloud, here], 9000, 0, None),
+            [Tick::Cast("Here".into())]
+        );
+    }
+
+    #[test]
+    fn a_cloud_stone_is_armed_for_its_steps_its_clock_and_the_cloud() {
+        let say = || vec![Rune::Say("Check the dependencies".into())];
+        let daily = Every::Day(540);
+        let armed = Armed::cloud(&cloud_stone(say(), daily), 10, "trig_01");
+        assert_eq!(armed.trigger.as_deref(), Some("trig_01"));
+        assert_eq!(armed.last, 10);
+        assert!(armed.fits(&cloud_stone(say(), daily)));
+        let other = vec![Rune::Say("Check the licences".into())];
+        assert!(!armed.fits(&cloud_stone(other, daily)));
+        // The trigger holds the clock it was made with.
+        assert!(!armed.fits(&cloud_stone(say(), Every::Day(600))));
+        // Moved back to this machine, or to the cloud after arming.
+        let mut here = cloud_stone(say(), daily);
+        here.errand.as_mut().unwrap().most = FOR_DEFAULT;
+        assert!(!armed.fits(&here));
+        assert!(!Armed::new(&here, 10).fits(&cloud_stone(say(), daily)));
+        // One cast here is still armed for any clock, as before.
+        let mut later = here.clone();
+        later.errand.as_mut().unwrap().every = Every::Day(600);
+        assert!(Armed::new(&here, 10).fits(&later));
+    }
+
+    #[test]
+    fn an_old_state_file_reads_and_a_trigger_is_kept_only_where_there_is_one() {
+        let old: Armed = serde_json::from_str(r#"{"steps":7,"last":1000,"running":true}"#).unwrap();
+        assert_eq!(old.trigger, None);
+        assert!(old.running);
+        assert!(!serde_json::to_string(&old).unwrap().contains("trigger"));
+        let mut cloud = old.clone();
+        cloud.trigger = Some("trig_01".into());
+        let text = serde_json::to_string(&cloud).unwrap();
+        assert!(text.contains(r#""trigger":"trig_01""#), "{text}");
+        assert_eq!(serde_json::from_str::<Armed>(&text).unwrap(), cloud);
+    }
+
+    fn held(list: &[(&str, Option<&str>)]) -> BTreeMap<String, Armed> {
+        list.iter()
+            .map(|(key, trigger)| {
+                let mut a = clocked(key, Every::Day(540), 1000).armed;
+                a.trigger = trigger.map(str::to_string);
+                (key.to_string(), a)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_disarmed_cloud_stone_gives_its_trigger_to_switch_off() {
+        let before = held(&[
+            ("p\nDaily", Some("trig_1")),
+            ("p\nWeekly", Some("trig_2")),
+            ("p\nHere", None),
+            ("q\nDaily", Some("trig_3")),
+        ]);
+        assert_eq!(Armed::disarmed(&before, &before), Vec::<String>::new());
+        // One disarmed, one armed again under a new trigger, one cast here
+        // disarmed, which has nothing in the cloud.
+        let after = held(&[("p\nWeekly", Some("trig_9")), ("q\nDaily", Some("trig_3"))]);
+        assert_eq!(Armed::disarmed(&before, &after), ["trig_1", "trig_2"]);
+        assert_eq!(
+            Armed::disarmed(&before, &BTreeMap::new()),
+            ["trig_1", "trig_2", "trig_3"]
+        );
+        // Arming switches nothing off.
+        assert_eq!(Armed::disarmed(&after, &before), ["trig_9"]);
+        assert_eq!(
+            Armed::disarmed(&BTreeMap::new(), &before),
+            Vec::<String>::new()
+        );
+    }
+
+    fn trigger(id: &str, name: &str, cron: bool, enabled: bool) -> Trigger {
+        Trigger {
+            id: id.into(),
+            name: name.into(),
+            when: Some(match cron {
+                true => When::Cron("0 8 * * *".into()),
+                false => When::Once(MONDAY),
+            }),
+            enabled,
+            ended: None,
+            last_fired: None,
+            next_run: None,
+            repo: None,
+            model: None,
+            prompt: None,
+            environment: None,
+        }
+    }
+
+    #[test]
+    fn armed_cloud_stones_are_set_against_the_clouds_triggers() {
+        let armed = held(&[
+            ("p\nDaily", Some("trig_1")),
+            ("p\nGone", Some("trig_2")),
+            ("p\nHere", None),
+            ("p\nOff", Some("trig_3")),
+            ("p\nOver", Some("trig_4")),
+        ]);
+        let mut ended = trigger("trig_4", "horadric: Over", true, true);
+        ended.ended = Some("expired".into());
+        let triggers = [
+            trigger("trig_1", "horadric: Daily", true, true),
+            trigger("trig_3", "horadric: Off", true, false),
+            ended,
+            // Disarmed long ago, which the cloud keeps for good.
+            trigger("trig_5", "horadric: Old", true, false),
+            trigger("trig_6", "horadric: Stray", true, true),
+            // A quest out in the cloud, and the human's own schedule.
+            trigger("trig_7", "horadric: Fix the login redirect", false, true),
+            trigger("trig_8", "Widgets build check", true, true),
+        ];
+        assert_eq!(
+            Armed::reconcile(&armed, &triggers),
+            Reconciled {
+                fine: vec!["p\nDaily".into()],
+                lost: vec!["p\nGone".into(), "p\nOff".into(), "p\nOver".into()],
+                unclaimed: vec!["trig_6".into()],
+            }
+        );
+        assert_eq!(
+            Armed::reconcile(&BTreeMap::new(), &[]),
+            Reconciled::default()
+        );
+    }
+
+    #[test]
+    fn arming_a_cloud_stone_says_where_it_runs_and_what_disarms_it() {
+        let s = cloud_stone(vec![Rune::Say("Check it".into())], Every::Day(540));
+        let text = arm_text(&s, "the project x");
+        assert!(
+            text.starts_with("Runs every day at 09:00 in Claude's cloud without asking,"),
+            "{text}"
+        );
+        assert!(text.contains("On the project x:\n1. say \"Check it\""));
+        assert!(text.contains("its cloud schedule switched off"));
+        assert!(!text.contains("stopped after"));
     }
 
     #[test]

@@ -8,6 +8,14 @@
 use super::{Rune, Stone};
 use crate::tasks::one_line;
 
+impl Stone {
+    /// Whether it is an errand Claude's cloud runs, not this machine: it
+    /// says `"cloud": true` beside its `"every"`.
+    pub fn cloud(&self) -> bool {
+        self.errand.as_ref().is_some_and(|e| e.cloud())
+    }
+}
+
 /// The 33 runes, in the order the game ranks them.
 pub const RUNES: [&str; 33] = [
     "El", "Eld", "Tir", "Nef", "Eth", "Ith", "Tal", "Ral", "Ort", "Thul", "Amn", "Sol", "Shael",
@@ -222,7 +230,13 @@ fn smith(horadric: &str, config: &str, global: &str, ask: &str) -> String {
          thing it came from, which is how it knows not to file it twice. An errand does \
          nothing until I arm it by clicking its stone in the Runetome, which shows me its \
          steps and its schedule, and changing its steps or its mode disarms it again. \
-         You can not arm it, so tell me to. For example:\n\n\
+         You can not arm it, so tell me to. An errand that also has \"cloud\": true \
+         runs in Claude's cloud, so it goes on while this machine is off: once an hour \
+         at most (every 1, 2, 3, 4, 6, 8, 12 or 24 hours, or at a time of day), with \
+         say steps only and no \"on\", \"for\", \"mode\" or {{since}}. It works on \
+         GitHub's copy of the project, where there is no Horadric, so a say step should \
+         tell it to push a branch or open a pull request rather than to file quests. \
+         For example:\n\n\
          {{ \"Feedback to quests\": {{ \"about\": \"Turns new feedback into quests\", \
          \"every\": \"1h\", \"steps\": [ {{ \"say\": \"Read Slack #feedback since \
          {{since}}. File each new point as a quest with a From: line.\" }} ] }} }}\n\n\
@@ -276,7 +290,10 @@ pub fn tip(stone: &Stone, changed: bool) -> String {
         Some(e) => {
             let mut when = super::describe(e.every);
             when[..1].make_ascii_uppercase();
-            lines.push(format!("{when}, for {} at most", super::length(e.most)));
+            lines.push(match e.cloud() {
+                true => format!("{when}, in Claude's cloud"),
+                false => format!("{when}, for {} at most", super::length(e.most)),
+            });
             if changed {
                 lines.push("Not armed: a click arms it".into());
             }
@@ -476,6 +493,9 @@ mod tests {
             "`From: <link or id>`",
             "until I arm it",
             "You can not arm it",
+            "\"cloud\": true",
+            "once an hour at most",
+            "or {since}.",
         ] {
             assert!(p.contains(word), "{word}");
         }
@@ -545,6 +565,27 @@ mod tests {
             "Tests it and writes the changelog\n\nOn fix-login:\n1. test\n\
              2. say \"Update the changelog\"\n\nNot cast since these steps came in."
         );
+    }
+
+    #[test]
+    fn a_stone_is_a_cloud_stone_by_its_config_and_its_tip_says_so() {
+        let text = r#"{ "runewords": {
+            "Security": { "every": "day 09:00", "cloud": true, "steps": [ "Check the dependencies" ] },
+            "Inbox": { "every": "1h", "steps": [ "Read the inbox" ] },
+            "Post": { "on": "landed", "cloud": true, "steps": [ "Post what landed" ] },
+            "Plain": [ "Tidy" ] } }"#;
+        let stones = super::super::stones(text, "");
+        let get = |l: &str| stones.iter().find(|s| s.label == l).unwrap();
+        assert!(get("Security").cloud());
+        assert!(!get("Inbox").cloud());
+        assert!(!get("Plain").cloud());
+        // An event is not seen in the cloud: cracked, not cast here instead.
+        assert!(!get("Post").cloud());
+        assert_eq!(get("Post").errand, None);
+        assert!(get("Post").steps.as_ref().unwrap_err().contains("\"on\""));
+        assert!(tip(get("Security"), true)
+            .ends_with("\nEvery day at 09:00, in Claude's cloud\nNot armed: a click arms it"));
+        assert!(tip(get("Inbox"), false).ends_with("\nEvery 1h, for 30m at most"));
     }
 
     #[test]
