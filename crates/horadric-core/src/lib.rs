@@ -23,6 +23,7 @@ pub mod brothers;
 pub mod changes;
 pub mod checkpoint;
 pub mod chronicle;
+pub mod cloud;
 pub mod context;
 pub mod desk;
 pub mod desk_apps;
