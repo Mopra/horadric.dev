@@ -775,6 +775,93 @@ pub fn ours(t: &Trigger, repo: &str) -> bool {
     t.name.starts_with(PREFIX) && t.repo.as_deref().is_some_and(|r| same_repo(r, repo))
 }
 
+/// How long after a quest was written down as being sent its trigger may
+/// have been made, or be set to run, and still be taken for its own. A
+/// create is asked for within minutes of the write, and set to run
+/// minutes after that.
+pub const ADOPT_WITHIN: u64 = 30 * 60;
+
+/// What keeps a trigger from being the one a quest left as being sent was
+/// made as, each in words a person reads. Empty when it fits: it has the
+/// quest's name, is [`ours`] for the project's repository, fires once and
+/// never on a cron, and was made or set to run within [`ADOPT_WITHIN`]
+/// after `sending`, when the quest was written down.
+///
+/// The name alone once stood for all of this. Then a stuck quest of one
+/// project could adopt an armed schedule of the same title in another,
+/// and taking the quest back would have turned that schedule off.
+pub fn misfits(t: &Trigger, title: &str, repo: &str, sending: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    let name = format!("{PREFIX}{title}");
+    if t.name != name {
+        out.push(format!("it is named \"{}\", not \"{name}\"", brief(&t.name)));
+    }
+    match t.repo.as_deref() {
+        None => out.push("it names no repository".to_string()),
+        Some(theirs) if !same_repo(theirs, repo) => {
+            out.push(format!("it clones {}, not {repo}", brief(theirs)));
+        }
+        Some(_) => {}
+    }
+    let within = |at: u64| at >= sending && at - sending <= ADOPT_WITHIN;
+    match &t.when {
+        Some(When::Cron(_)) => out.push("it is a schedule, and a quest runs once".to_string()),
+        None => out.push("it has no run time that reads".to_string()),
+        Some(When::Once(at)) if !within(*at) && !t.created.is_some_and(within) => {
+            out.push(format!(
+                "it was neither made nor set to run in the {} minutes after {}, when the \
+                 quest was written down as being sent",
+                ADOPT_WITHIN / 60,
+                tasks::utc(sending)
+            ));
+        }
+        Some(When::Once(_)) => {}
+    }
+    out
+}
+
+/// Why no trigger was found for a quest left as being sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unadopted {
+    /// Whether the list was all the cloud has. When it was not, the
+    /// trigger may be on a page that was not read, and nobody may
+    /// conclude that the quest was never made.
+    pub whole: bool,
+    /// The ids of those that fit, when more than one does.
+    pub several: Vec<String>,
+    /// Those that carry the quest's name and do not fit, each with why.
+    pub near: Vec<(String, String)>,
+}
+
+/// The trigger a quest left as being sent was made as, among those
+/// listed: the one that fits by [`misfits`], when exactly one does.
+pub fn adoptable<'a>(
+    listed: &'a Listed,
+    title: &str,
+    repo: &str,
+    sending: u64,
+) -> Result<&'a Trigger, Unadopted> {
+    let name = format!("{PREFIX}{title}");
+    let mut fits = Vec::new();
+    let mut near = Vec::new();
+    for t in &listed.triggers {
+        let wrong = misfits(t, title, repo, sending);
+        match wrong.is_empty() {
+            true => fits.push(t),
+            false if t.name == name => near.push((t.id.clone(), wrong.join(", "))),
+            false => {}
+        }
+    }
+    match fits.as_slice() {
+        [one] => Ok(one),
+        many => Err(Unadopted {
+            whole: listed.whole,
+            several: many.iter().map(|t| t.id.clone()).collect(),
+            near,
+        }),
+    }
+}
+
 /// The runs in a `list_runs` result, newest first as the cloud lists
 /// them: `{"data": [{id, title, status, worker_status, created_at,
 /// last_event_at, url}], "next_cursor": null}` as seen on 2026-12-09.
@@ -1004,6 +1091,19 @@ pub fn send_line(text: &str, line: usize, title: &str, sent: &Sent) -> Option<St
         }
         None => Some(tasks::insert_note(&text, end, &note)),
     }
+}
+
+/// The log with the quest `title` out as the trigger a create has just
+/// made for it. The quest is the one written down as being sent. When
+/// none is, it was opened again while the create was on its way, by a
+/// person's word or by a stale copy of the log written over the file, and
+/// the trigger is there all the same: then the open quest of that title
+/// marked for the cloud is the one, since left open it would be sent a
+/// second time. None when the log holds neither, and then the trigger has
+/// no quest and must be turned off by whoever made it.
+pub fn made_line(text: &str, title: &str, sent: &Sent) -> Option<String> {
+    let line = line_of(text, title, sending).or_else(|| line_of(text, title, wanted))?;
+    send_line(text, line, title, sent)
 }
 
 /// Opens the quest on `line` titled `title` that was being sent, as it
@@ -1366,6 +1466,106 @@ mod tests {
         assert!(!ours(&other, here));
         assert!(!ours(&listed_one("trig_1", "Daily check", Some(here)), here));
         assert!(!ours(&listed_one("trig_1", name, None), here));
+    }
+
+    /// A one off of project `repo` named for `title`, made at `made` and
+    /// set to run five minutes later.
+    fn one_off(id: &str, title: &str, repo: &str, made: u64) -> Trigger {
+        Trigger {
+            when: Some(When::Once(made + 300)),
+            created: Some(made),
+            ..listed_one(id, &format!("{PREFIX}{title}"), Some(repo))
+        }
+    }
+
+    #[test]
+    fn a_stuck_quest_never_adopts_another_projects_trigger() {
+        let (widgets, gears) = ("https://github.com/acme/widgets", "https://github.com/acme/gears");
+        let at = sent().at;
+        // Project gears has an armed schedule "Daily check". Project
+        // widgets has a quest of that title whose create never happened.
+        let schedule = Trigger {
+            when: Some(When::Cron("0 7 * * *".into())),
+            created: Some(at + 60),
+            ..listed_one("trig_0GEXAMPLE", "horadric: Daily check", Some(gears))
+        };
+        let list = |triggers: Vec<Trigger>| Listed { triggers, whole: true };
+        let all = list(vec![schedule.clone()]);
+        let none = adoptable(&all, "Daily check", widgets, at).unwrap_err();
+        assert!(none.whole && none.several.is_empty());
+        assert_eq!(none.near.len(), 1);
+        assert_eq!(none.near[0].0, "trig_0GEXAMPLE");
+        assert!(none.near[0].1.contains("it clones https://github.com/acme/gears"));
+        assert!(none.near[0].1.contains("it is a schedule"));
+        // Nor that project's one off of the same name and minute.
+        let theirs = one_off("trig_0HEXAMPLE", "Daily check", gears, at + 60);
+        assert!(adoptable(&list(vec![theirs.clone()]), "Daily check", widgets, at).is_err());
+        // Its own one off of that minute is the one, whatever else is there.
+        let mine = one_off("trig_0WEXAMPLE", "Daily check", "git@github.com:acme/widgets.git", at + 60);
+        let both = list(vec![schedule, theirs, mine.clone()]);
+        assert_eq!(adoptable(&both, "Daily check", widgets, at), Ok(&mine));
+        // And gears, asked the same, would find only its own.
+        assert_eq!(
+            adoptable(&both, "Daily check", gears, at).map(|t| t.id.as_str()),
+            Ok("trig_0HEXAMPLE")
+        );
+    }
+
+    #[test]
+    fn a_trigger_fits_a_quest_only_from_its_own_half_hour() {
+        let here = "https://github.com/acme/widgets";
+        let at = sent().at;
+        let fits = |t: &Trigger| misfits(t, TITLE, here, at).is_empty();
+        assert!(fits(&one_off("trig_1", TITLE, here, at)));
+        assert!(fits(&one_off("trig_1", TITLE, here, at + ADOPT_WITHIN - 300)));
+        // An earlier send of the same title, taken back since.
+        let old = one_off("trig_1", TITLE, here, at - 3600);
+        assert!(misfits(&old, TITLE, here, at)[0].contains("neither made nor set to run"));
+        assert!(!fits(&one_off("trig_1", TITLE, here, at + ADOPT_WITHIN + 1)));
+        // Either time is enough: the cloud's clock is not this machine's.
+        let mut early = one_off("trig_1", TITLE, here, at);
+        early.created = Some(at - 5);
+        assert!(fits(&early));
+        early.created = None;
+        assert!(fits(&early));
+        early.when = None;
+        assert!(!fits(&early));
+        assert!(!fits(&one_off("trig_1", "Another quest", here, at)));
+        let mut bare = one_off("trig_1", TITLE, here, at);
+        bare.repo = None;
+        assert_eq!(misfits(&bare, TITLE, here, at), ["it names no repository"]);
+
+        let list = |triggers: Vec<Trigger>, whole| Listed { triggers, whole };
+        let two = list(
+            vec![one_off("trig_1", TITLE, here, at), one_off("trig_2", TITLE, here, at + 90)],
+            true,
+        );
+        let several = adoptable(&two, TITLE, here, at).unwrap_err();
+        assert_eq!(several.several, ["trig_1", "trig_2"]);
+        // A list that is not whole never says that nothing was made.
+        let part = adoptable(&list(Vec::new(), false), TITLE, here, at).unwrap_err();
+        assert!(!part.whole && part.several.is_empty() && part.near.is_empty());
+        assert!(adoptable(&list(Vec::new(), true), TITLE, here, at).unwrap_err().whole);
+    }
+
+    #[test]
+    fn a_trigger_made_for_a_quest_opened_again_is_still_written_down() {
+        let s = sent();
+        let text = sending_line(LOG, 2, TITLE, &s.branch, s.at).unwrap();
+        // As a send leaves it: the quest being sent becomes the sent one.
+        assert_eq!(made_line(&text, TITLE, &s), send_line(&text, 2, TITLE, &s));
+        // Opened again while the create was on its way, the trigger is
+        // written on the open quest, which is then out and not sent twice.
+        let opened = unsent(&text, 2, TITLE).unwrap();
+        let after = made_line(&opened, TITLE, &s).unwrap();
+        let quests = tasks::parse(&after);
+        assert_eq!(sent_of(&quests[0]), Some(s.clone()));
+        assert!(!wanted(&quests[0]));
+        // Taken back or gone, it has no quest, and the caller stops it.
+        let back = take_back(&text, 2, TITLE).unwrap();
+        assert_eq!(made_line(&back, TITLE, &s), None);
+        assert_eq!(made_line("- [ ] Another quest\n", TITLE, &s), None);
+        assert_eq!(made_line(&after, TITLE, &s), None);
     }
 
     #[test]

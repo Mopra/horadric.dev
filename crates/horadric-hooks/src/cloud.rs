@@ -614,6 +614,12 @@ pub fn facts(claude: Option<&Path>, project: &Path) -> Facts {
     }
 }
 
+/// The project's repository on GitHub, as its triggers name it. Read from
+/// the git config, with no look over the network.
+pub fn repo(project: &Path) -> Option<String> {
+    cloud::repo_url(&handoff::remote_urls(project))
+}
+
 /// The `claude/` branches on GitHub now, as `refs/heads/claude/<slug>`.
 /// One look over the network, no model.
 pub fn heads(project: &Path) -> Result<Vec<String>, String> {
