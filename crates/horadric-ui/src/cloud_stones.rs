@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use horadric_core::cloud::{self, Facts, Spec, Trigger, When};
 use horadric_core::runeword::{self, Armed, Stone};
@@ -37,6 +37,13 @@ use crate::window::project_name;
 
 /// Where what must outlive the app is kept, beside its state.
 const FILE: &str = "cloud-stones.json";
+
+/// Where a file that did not read is put aside, so what it held of
+/// schedules still to be switched off can be looked up by hand.
+const BAD: &str = "cloud-stones.bad.json";
+
+/// What the one list on its way is marked as.
+const LIST: &str = "list";
 
 /// How old the cloud's list may be before a tome that opens asks again.
 const FRESH: u64 = 10 * 60;
@@ -425,6 +432,7 @@ impl Seen {
             ended: None,
             last_fired: self.last_fired,
             next_run: self.next_run,
+            created: None,
             repo: self.repo,
             model: None,
             prompt: None,
@@ -448,20 +456,67 @@ struct Kept {
     triggers: Vec<Seen>,
 }
 
+/// What threads are at work on. Each mark is held by its thread, not by
+/// what the thread reports: a thread that ends with no report, by a panic
+/// or an early return, would else leave its stone marked as being armed
+/// for the rest of the run.
+#[derive(Clone, Default)]
+struct Flags(Arc<Mutex<HashSet<String>>>);
+
+impl Flags {
+    fn set(&self) -> MutexGuard<'_, HashSet<String>> {
+        // A thread that died holding the lock left the set whole.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.set().contains(key)
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.set().iter().cloned().collect()
+    }
+
+    /// Marks `key` until what this gives is dropped. None when it is
+    /// marked already.
+    fn raise(&self, key: &str) -> Option<Raised> {
+        self.set().insert(key.to_string()).then(|| Raised {
+            flags: self.clone(),
+            key: key.to_string(),
+        })
+    }
+}
+
+/// A mark in [`Flags`] for as long as this lives.
+struct Raised {
+    flags: Flags,
+    key: String,
+}
+
+impl Drop for Raised {
+    fn drop(&mut self) {
+        self.flags.set().remove(&self.key);
+    }
+}
+
 /// What the tome keeps of the cloud.
 #[derive(Default)]
 pub(in crate::app) struct State {
     /// What the threads found, heard on the next tick.
     back: Arc<Mutex<Vec<Back>>>,
-    /// The stones being armed, by project key and label, each as it was
-    /// when the human said yes.
-    arming: HashMap<String, Stone>,
+    /// The stones being armed, by project key and label.
+    arming: Flags,
     /// The stones a run now is on its way for, by project key and label.
-    running: HashSet<String>,
+    running: Flags,
     /// The triggers being switched off, by id.
-    disabling: HashSet<String>,
-    /// When the list on its way was asked for.
-    listing: Option<u64>,
+    disabling: Flags,
+    /// The one list on its way, as [`LIST`].
+    listing: Flags,
+    /// The file did not read when the app started and was put aside, which
+    /// the human is told once.
+    bad: bool,
+    /// The first tick has been.
+    started: bool,
     /// The cloud's triggers as last listed, and when.
     triggers: Vec<Trigger>,
     as_of: Option<u64>,
@@ -482,21 +537,20 @@ pub(in crate::app) struct State {
 impl State {
     /// What the last run of the app left in the file.
     pub(in crate::app) fn load() -> State {
-        let kept: Kept = store::dir()
-            .and_then(|d| std::fs::read_to_string(d.join(FILE)).ok())
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let (kept, bad) = store::dir().map(|d| read(&d)).unwrap_or_default();
         State {
             triggers: kept.triggers.into_iter().map(Seen::trigger).collect(),
             as_of: kept.at,
             whole: kept.whole,
             unsure: kept.unsure,
             off: kept.off,
+            bad,
             ..State::default()
         }
     }
 
-    fn keep(&self) {
+    /// Writes the file. An error is why what was to be kept is not.
+    fn keep(&self) -> Result<(), String> {
         let kept = Kept {
             off: self.off.clone(),
             unsure: self.unsure,
@@ -504,17 +558,11 @@ impl State {
             whole: self.whole,
             triggers: self.triggers.iter().map(Seen::of).collect(),
         };
-        let Some(dir) = store::dir() else {
-            return;
-        };
-        match serde_json::to_string_pretty(&kept) {
-            Ok(text) => {
-                if let Err(e) = std::fs::write(dir.join(FILE), text) {
-                    eprintln!("horadric: cannot write {FILE}: {e}");
-                }
-            }
-            Err(e) => eprintln!("horadric: cannot write {FILE}: {e}"),
-        }
+        let dir = store::dir().ok_or("Horadric has no folder for its state.")?;
+        write(&dir, &kept).map_err(|e| {
+            eprintln!("horadric: cannot write {FILE}: {e}");
+            format!("{FILE} could not be written: {e}.")
+        })
     }
 
     /// The cloud's list and when it was made, None when it was never
@@ -524,12 +572,45 @@ impl State {
     }
 }
 
+/// The file in `dir` as it was left, and whether it was there but did not
+/// read. One that did not is moved aside rather than read as empty and
+/// written over: it may name schedules still to be switched off.
+fn read(dir: &Path) -> (Kept, bool) {
+    let path = dir.join(FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        // Not there is a first run.
+        return (Kept::default(), path.exists());
+    };
+    match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+        Ok(kept) => (kept, false),
+        Err(e) => {
+            eprintln!("horadric: {FILE} does not read: {e}");
+            let aside = dir.join(BAD);
+            if std::fs::rename(&path, &aside).is_err() {
+                let _ = std::fs::write(&aside, &text);
+            }
+            (Kept::default(), true)
+        }
+    }
+}
+
+/// Writes the file in `dir` beside itself and moves it in place, so a
+/// crash in the middle leaves the old file whole and never half of one.
+fn write(dir: &Path, kept: &Kept) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(kept).map_err(std::io::Error::other)?;
+    let temp = dir.join(format!("{FILE}.tmp"));
+    std::fs::write(&temp, text)?;
+    std::fs::rename(&temp, dir.join(FILE))
+}
+
 // The threads.
 
 /// What a thread found.
 enum Back {
     Armed {
         ck: String,
+        /// The stone as it was when the human said yes.
+        stone: Box<Stone>,
         result: Result<Trigger, NotMade>,
     },
     Off {
@@ -553,6 +634,14 @@ struct NotMade {
     why: String,
     /// It is certain that no trigger of it is left to fire.
     unmade: bool,
+}
+
+/// Leaves what a thread found for the next tick.
+fn push(back: &Mutex<Vec<Back>>, found: Back) {
+    // A thread that died holding the lock left the list whole.
+    back.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(found);
 }
 
 fn installed() -> Result<PathBuf, String> {
@@ -678,7 +767,7 @@ impl App {
 
     /// Whether the stone of this label is being armed now.
     pub(super) fn cloud_arming(&self, key: &str, label: &str) -> bool {
-        self.tome.cloud.arming.contains_key(&cast_key(key, label))
+        self.tome.cloud.arming.has(&cast_key(key, label))
     }
 
     /// Arms a cloud stone after the human's yes: makes its schedule on a
@@ -686,7 +775,7 @@ impl App {
     /// then it shows as being armed and cannot be armed again.
     pub(super) fn arm_cloud(&mut self, key: &str, label: &str) {
         let ck = cast_key(key, label);
-        if self.tome.cloud.arming.contains_key(&ck) {
+        if self.tome.cloud.arming.has(&ck) {
             return;
         }
         let Some(stone) = self
@@ -715,18 +804,22 @@ impl App {
         };
         let name = format!("{}{label}", Armed::NAMED);
         let state = &mut self.tome.cloud;
+        let Some(raised) = state.arming.raise(&ck) else {
+            return;
+        };
         let known = state.triggers.clone();
         let back = Arc::clone(&state.back);
-        state.arming.insert(ck.clone(), stone);
         // Written down before the cloud is asked: a create whose answer
         // the app does not live to hear may still have made a schedule.
         state.unsure += 1;
-        state.keep();
+        let _ = state.keep();
         std::thread::spawn(move || {
             let result = make(&dir, &name, &cron, &prompt, &known);
-            if let Ok(mut b) = back.lock() {
-                b.push(Back::Armed { ck, result });
-            }
+            // Let go of before the report, so the tick that hears it
+            // paints the stone as it then is.
+            drop(raised);
+            let stone = Box::new(stone);
+            push(&back, Back::Armed { ck, stone, result });
         });
         self.toasts.show(
             Kind::Info,
@@ -798,19 +891,18 @@ impl App {
                 );
                 continue;
             }
-            if !self.tome.cloud.disabling.insert(off.id.clone()) {
+            let Some(raised) = self.tome.cloud.disabling.raise(&off.id) else {
                 continue;
-            }
+            };
             let dir = self.cloud_dir(&off.dir);
             let back = Arc::clone(&self.tome.cloud.back);
             std::thread::spawn(move || {
                 let result = switch_off(&dir, &off.id);
-                if let Ok(mut b) = back.lock() {
-                    b.push(Back::Off { off, result });
-                }
+                drop(raised);
+                push(&back, Back::Off { off, result });
             });
         }
-        self.tome.cloud.keep();
+        let _ = self.tome.cloud.keep();
     }
 
     /// Runs an armed cloud stone now, beside its clock: the human's pick
@@ -825,15 +917,14 @@ impl App {
             let title = format!("{label} was not started");
             return self.toasts.show(Kind::Failed, &title, HOLD);
         }
-        if !self.tome.cloud.running.insert(ck.clone()) {
+        let Some(raised) = self.tome.cloud.running.raise(&ck) else {
             return;
-        }
+        };
         let back = Arc::clone(&self.tome.cloud.back);
         std::thread::spawn(move || {
             let result = run(&dir, &id);
-            if let Ok(mut b) = back.lock() {
-                b.push(Back::Ran { ck, result });
-            }
+            drop(raised);
+            push(&back, Back::Ran { ck, result });
         });
         self.toasts.show(
             Kind::Info,
@@ -858,7 +949,7 @@ impl App {
         let look = Look {
             relevant: (self.tome.errands.iter())
                 .any(|(ck, a)| a.trigger.is_some() && ck.starts_with(&here)),
-            listing: state.listing.is_some(),
+            listing: state.listing.has(LIST),
             age: state.as_of.map(|at| now.saturating_sub(at)),
             unsure: state.unsure > 0,
             owed: !state.off.is_empty(),
@@ -877,17 +968,19 @@ impl App {
         let Some(dir) = self.project_dir(key) else {
             return;
         };
+        let Some(raised) = state.listing.raise(LIST) else {
+            return;
+        };
         let back = Arc::clone(&state.back);
-        self.tome.cloud.listing = Some(now);
         std::thread::spawn(move || {
             let result = list(&dir);
-            if let Ok(mut b) = back.lock() {
-                b.push(Back::Listed {
-                    began: now,
-                    by_hand,
-                    result,
-                });
-            }
+            drop(raised);
+            let found = Back::Listed {
+                began: now,
+                by_hand,
+                result,
+            };
+            push(&back, found);
         });
         if by_hand {
             self.toasts.show(
@@ -902,6 +995,17 @@ impl App {
     /// found, and sees which tomes opened since the last look. Seeing is
     /// all the tick does: a call follows only a tome that opened.
     pub(super) fn cloud_tick(&mut self) {
+        if !std::mem::replace(&mut self.tome.cloud.started, true) && self.tome.cloud.bad {
+            self.toasts.show(
+                Kind::Failed,
+                "What Horadric kept of the cloud did not read",
+                &format!(
+                    "Schedules that were still to be switched off may be forgotten, and may \
+                     still run. Look at {WEB} and switch off what should not run. The file \
+                     is kept as {BAD}."
+                ),
+            );
+        }
         self.cloud_heard();
         let open: Vec<(String, bool)> = self
             .clusters
@@ -949,19 +1053,15 @@ impl App {
 
     /// Hears what the threads found since the last tick.
     fn cloud_heard(&mut self) {
-        let back = self
-            .tome
-            .cloud
-            .back
-            .lock()
-            .map(|mut b| std::mem::take(&mut *b))
-            .unwrap_or_default();
+        let back = {
+            let mut heard = (self.tome.cloud.back.lock()).unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *heard)
+        };
         for b in back {
             match b {
-                Back::Armed { ck, result } => self.cloud_armed(&ck, result),
+                Back::Armed { ck, stone, result } => self.cloud_armed(&ck, *stone, result),
                 Back::Off { off, result } => {
                     let state = &mut self.tome.cloud;
-                    state.disabling.remove(&off.id);
                     match result {
                         Ok(()) => {
                             state.off.retain(|o| o.id != off.id);
@@ -987,11 +1087,10 @@ impl App {
                             ),
                         ),
                     }
-                    self.tome.cloud.keep();
+                    let _ = self.tome.cloud.keep();
                     self.redraw_tiles();
                 }
                 Back::Ran { ck, result } => {
-                    self.tome.cloud.running.remove(&ck);
                     let label = ck.split_once('\n').map_or(ck.as_str(), |(_, l)| l);
                     match result {
                         Ok(()) => self.toasts.show(
@@ -1011,7 +1110,6 @@ impl App {
                     by_hand,
                     result,
                 } => {
-                    self.tome.cloud.listing = None;
                     match result {
                         Ok((triggers, whole)) => self.cloud_listed(began, triggers, whole),
                         // A tome that opened asked, not the human, so it
@@ -1032,11 +1130,10 @@ impl App {
 
     /// The cloud answered a create: the stone is armed with the trigger
     /// it made, or nothing is armed and the human reads why.
-    fn cloud_armed(&mut self, ck: &str, result: Result<Trigger, NotMade>) {
-        let stone = self.tome.cloud.arming.remove(ck);
+    fn cloud_armed(&mut self, ck: &str, stone: Stone, result: Result<Trigger, NotMade>) {
         let (key, label) = ck.split_once('\n').unwrap_or(("", ck));
-        match (result, stone) {
-            (Ok(trigger), Some(stone)) => {
+        match result {
+            Ok(trigger) => {
                 let now = unix_now();
                 let offset = crate::questlog::utc_offset(now);
                 // A stale arming under this key gives its trigger up.
@@ -1053,7 +1150,7 @@ impl App {
                 state.unsure = state.unsure.saturating_sub(1);
                 state.triggers.retain(|t| t.id != trigger.id);
                 state.triggers.push(trigger);
-                state.keep();
+                let _ = state.keep();
                 self.toasts.show(
                     Kind::Done,
                     &format!("{label} is armed in the cloud"),
@@ -1064,20 +1161,11 @@ impl App {
                 );
                 self.save();
             }
-            // Nothing here asked for it, so it must not go on firing.
-            (Ok(trigger), None) => {
-                let dir = self.project_dir(key);
-                self.cloud_off(vec![Off {
-                    id: trigger.id,
-                    dir: dir.map_or_else(String::new, |d| d.to_string_lossy().into_owned()),
-                    name: label.to_string(),
-                }]);
-            }
-            (Err(e), _) => {
+            Err(e) => {
                 let more = if e.unmade {
                     let state = &mut self.tome.cloud;
                     state.unsure = state.unsure.saturating_sub(1);
-                    state.keep();
+                    let _ = state.keep();
                     " No schedule was made."
                 } else {
                     " If the cloud made the schedule all the same, it is listed in the \
@@ -1122,7 +1210,7 @@ impl App {
         state.as_of = Some(began);
         state.whole = whole;
         // A create still on its way may yet be lost.
-        state.unsure = state.arming.len() as u32;
+        state.unsure = state.arming.all().len() as u32;
         self.cloud_off(owed);
         let strays = self.cloud_strays();
         let ids: Vec<String> = strays.iter().map(|(id, _)| id.clone()).collect();
@@ -1138,7 +1226,7 @@ impl App {
             );
         }
         self.tome.cloud.told = ids;
-        self.tome.cloud.keep();
+        let _ = self.tome.cloud.keep();
         if !dropped.is_empty() {
             self.save();
         }
@@ -1153,11 +1241,12 @@ impl App {
             .off
             .iter()
             .map(|o| o.id.clone())
-            .chain(state.disabling.iter().cloned())
+            .chain(state.disabling.all())
             .collect();
         let arming: Vec<String> = state
             .arming
-            .keys()
+            .all()
+            .iter()
             .filter_map(|ck| ck.split_once('\n'))
             .map(|(_, label)| format!("{}{label}", Armed::NAMED))
             .collect();
@@ -1236,6 +1325,7 @@ mod tests {
             ended: None,
             last_fired: None,
             next_run: None,
+            created: None,
             repo: None,
             model: None,
             prompt: None,
@@ -1555,6 +1645,93 @@ mod tests {
             moment(MONDAY + 9 * 24 * HOUR, now, 0),
             "on 2026-10-14 at 00:00"
         );
+    }
+
+    #[test]
+    fn a_mark_is_let_go_of_however_its_thread_ends() {
+        let state = State::default();
+        for flags in [
+            &state.arming,
+            &state.listing,
+            &state.disabling,
+            &state.running,
+        ] {
+            let raised = flags.raise("a").unwrap();
+            assert!(flags.has("a") && !flags.has("b"));
+            // One call in flight a stone, a trigger, a list.
+            assert!(flags.raise("a").is_none());
+            let dies = std::thread::spawn(move || {
+                let _raised = raised;
+                panic!("as a thread might");
+            });
+            assert!(dies.join().is_err());
+            assert!(!flags.has("a") && flags.all().is_empty());
+            // An early return lets go as well.
+            let early = |flags: &Flags| {
+                let _raised = flags.raise("a")?;
+                None::<()>
+            };
+            assert_eq!(early(flags), None);
+            assert!(flags.raise("a").is_some());
+        }
+        // A thread that died while it reported loses no other's report.
+        let back = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::clone(&back);
+        let dies = std::thread::spawn(move || {
+            let _lock = held.lock().unwrap();
+            panic!("as a thread might");
+        });
+        assert!(dies.join().is_err());
+        let found = Back::Ran {
+            ck: "p\nDaily".into(),
+            result: Ok(()),
+        };
+        push(&back, found);
+        assert_eq!(back.lock().unwrap_or_else(PoisonError::into_inner).len(), 1);
+    }
+
+    /// An empty folder of this test's own.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "horadric-cloud-stones-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_file_is_replaced_whole_and_a_bad_one_is_put_aside() {
+        let dir = folder("file");
+        // No file is a first run, not a bad one.
+        let (first, bad) = read(&dir);
+        assert!(first.off.is_empty() && !bad);
+        let kept = Kept {
+            off: vec![Off {
+                id: "trig_01EXAMPLE".into(),
+                dir: String::new(),
+                name: "Daily".into(),
+            }],
+            ..Kept::default()
+        };
+        write(&dir, &kept).unwrap();
+        write(&dir, &kept).unwrap();
+        assert!(!dir.join(format!("{FILE}.tmp")).exists());
+        let (back, bad) = read(&dir);
+        assert_eq!(back.off, kept.off);
+        assert!(!bad);
+        // Half a file: put aside as it was, told, and not read as empty
+        // only to be written over.
+        let half = &std::fs::read_to_string(dir.join(FILE)).unwrap()[..40];
+        std::fs::write(dir.join(FILE), half).unwrap();
+        let (empty, bad) = read(&dir);
+        assert!(empty.off.is_empty() && bad);
+        assert!(!dir.join(FILE).exists());
+        assert_eq!(std::fs::read_to_string(dir.join(BAD)).unwrap(), half);
+        // The next run starts clean and is not told again.
+        assert!(!read(&dir).1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
