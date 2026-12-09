@@ -97,11 +97,17 @@ pub struct Trigger {
 /// One run of a trigger, as `list_runs` returns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
-    /// The cloud session's id, which `get_run_log` takes.
+    /// The cloud session's id, `cse_...`, which `get_run_log` takes.
     pub id: String,
+    /// The session's state, `active` for one that can still be told more,
+    /// which a run that finished its turn is too.
     pub status: Option<String>,
+    /// What the agent in it does, `idle` once its turn is over.
+    pub worker: Option<String>,
     pub at: Option<u64>,
     pub title: Option<String>,
+    /// Where the human sees the session.
+    pub url: Option<String>,
 }
 
 /// What the log keeps of a quest that was sent.
@@ -207,6 +213,9 @@ pub fn create_body(spec: &Spec) -> Value {
     let mut body = json!({
         "name": spec.name,
         "enabled": true,
+        // An unattended run must not reach the mail and chat the human's
+        // account is connected to, which a trigger gets unless told not to.
+        "clear_mcp_connections": true,
         "job_config": {"ccr": {
             "environment_id": spec.environment,
             "session_context": {
@@ -388,9 +397,9 @@ pub fn tool_result(stream: &str) -> Result<Value, String> {
             Some(json) => (detail["status"].as_u64(), json.to_string()),
             None => split_status(&text),
         };
-        let read = serde_json::from_str::<Value>(&body);
+        let read = leading_json(&body);
         if let Some(status) = status.filter(|s| !(200..300).contains(s)) {
-            let said = read.as_ref().ok().and_then(error_text);
+            let said = read.as_ref().and_then(error_text);
             return Err(format!(
                 "HTTP {status}: {}",
                 said.unwrap_or_else(|| brief(&body))
@@ -399,6 +408,39 @@ pub fn tool_result(stream: &str) -> Result<Value, String> {
         return Ok(read.unwrap_or(Value::String(body)));
     }
     Err(format!("{TOOL} was called and gave no answer"))
+}
+
+/// The JSON a text starts with. A create's answer goes on after it, with
+/// lines for the model on when the trigger fires and where to see it.
+pub fn leading_json(text: &str) -> Option<Value> {
+    serde_json::Deserializer::from_str(text)
+        .into_iter::<Value>()
+        .next()?
+        .ok()
+}
+
+/// What the tool wrote beside the JSON of its last answer: the log of a
+/// run, which `get_run_log` gives as lines of text, or the lines a create
+/// adds on when it fires. None when it wrote nothing more.
+pub fn tool_text(stream: &str) -> Option<String> {
+    let (id, _) = calls_in(stream).pop()?;
+    lines(stream).filter(|v| v["type"] == "user").find_map(|v| {
+        let blocks = v["message"]["content"].as_array()?;
+        let block = blocks
+            .iter()
+            .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == id.as_str())?;
+        let detail = match &v["tool_use_result"] {
+            Value::Null => &v["toolUseResult"],
+            d => d,
+        };
+        if let Some(said) = text(&detail["summary"]) {
+            return Some(said);
+        }
+        // Without the tool's own account, what follows the JSON's line.
+        let (_, body) = split_status(&result_text(&block["content"]));
+        let (_, rest) = body.trim_start().split_once('\n')?;
+        Some(rest.trim().to_string()).filter(|r| !r.is_empty())
+    })
 }
 
 /// A tool result's content as text, whether it came as one or as blocks.
@@ -501,8 +543,10 @@ fn trigger(v: &Value) -> Option<Trigger> {
 }
 
 /// The runs in a `list_runs` result, newest first as the cloud lists
-/// them. No answer of that call has been seen yet, so each field is read
-/// under the names it is likely to have, and one with no id is left out.
+/// them: `{"data": [{id, title, status, worker_status, created_at,
+/// last_event_at, url}], "next_cursor": null}` as seen on 2026-12-09.
+/// Other names a field might get are read too, and a run with no id is
+/// left out.
 pub fn runs(result: &Value) -> Vec<Run> {
     let list = ["data", "runs", "sessions"]
         .iter()
@@ -515,10 +559,12 @@ pub fn runs(result: &Value) -> Vec<Run> {
             Some(Run {
                 id: first(v, &["session_id", "id"])?,
                 status: first(v, &["status", "session_status", "state"]),
+                worker: first(v, &["worker_status"]),
                 at: ["started_at", "created_at", "last_active_at", "updated_at"]
                     .iter()
                     .find_map(|k| time(&v[*k])),
                 title: first(v, &["title", "name"]),
+                url: first(v, &["url"]),
             })
         })
         .collect()
@@ -989,6 +1035,7 @@ mod tests {
     fn a_create_body_has_one_of_the_two_times_and_the_prompt() {
         let body = create_body(&spec());
         assert_eq!(body["run_once_at"], "2026-12-09T19:17:00Z");
+        assert_eq!(body["clear_mcp_connections"], true);
         assert!(body.get("cron_expression").is_none());
         let ccr = &body["job_config"]["ccr"];
         assert_eq!(ccr["environment_id"], "env_01EXAMPLE");
@@ -1075,6 +1122,77 @@ mod tests {
             run_log("sess_1"),
             json!({"action": "get_run_log", "session_id": "sess_1"})
         );
+    }
+
+    /// The real answers of 2026-12-09 to a create, a `list_runs` and a
+    /// `get_run_log`, cleaned of every name and id.
+    const CREATE: &str = include_str!("../tests/fixtures/cloud/create.jsonl");
+    const RUNS: &str = include_str!("../tests/fixtures/cloud/list_runs.jsonl");
+    const RUN_LOG: &str = include_str!("../tests/fixtures/cloud/get_run_log.jsonl");
+
+    #[test]
+    fn a_create_answers_with_the_trigger_under_a_name() {
+        assert_eq!(calls(CREATE), 1);
+        let asked = tool_input(CREATE).unwrap();
+        assert_eq!(asked["action"], "create");
+        assert_eq!(asked["body"]["clear_mcp_connections"], true);
+        let result = tool_result(CREATE).unwrap();
+        assert_eq!(result["outcome"], "CREATE_TRIGGER_OUTCOME_CREATED");
+        let made = triggers(&result);
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].id, "trig_02EXAMPLE");
+        assert_eq!(made[0].name, "horadric: probe");
+        assert!(made[0].enabled);
+        assert_eq!(made[0].ended, None);
+        assert_eq!(made[0].next_run, tasks::parse_utc("2026-12-09T19:42:59Z"));
+        assert_eq!(made[0].model.as_deref(), Some("claude-sonnet-5-5"));
+        // What it was asked to make is what it says it made.
+        assert_eq!(
+            asked["body"]["job_config"]["ccr"]["events"][0]["data"]["message"]["content"],
+            made[0].prompt.as_deref().unwrap()
+        );
+        assert!(tool_text(CREATE).unwrap().contains("Scheduled: runs once"));
+    }
+
+    #[test]
+    fn a_create_reads_from_its_content_alone_too() {
+        // The lines after the JSON are for the model, and no part of it.
+        let content = "HTTP 200\n{\"outcome\":\"x\",\"trigger\":{\"id\":\"trig_9\"}}\n\n\
+                       Scheduled: runs once in 1m\nView: https://claude.ai/code/routines/trig_9";
+        let s = stream(&json!({"action": "create", "body": {}}), content, false);
+        assert_eq!(triggers(&tool_result(&s).unwrap())[0].id, "trig_9");
+        assert!(tool_text(&s).unwrap().starts_with("Scheduled: runs once"));
+        let bare = stream(&json!({"action": "list"}), "HTTP 200\n{}", false);
+        assert_eq!(tool_text(&bare), None);
+    }
+
+    #[test]
+    fn the_runs_of_a_trigger_are_read_as_the_cloud_gives_them() {
+        let found = runs(&tool_result(RUNS).unwrap());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "cse_01EXAMPLE");
+        assert_eq!(found[0].status.as_deref(), Some("active"));
+        assert_eq!(found[0].worker.as_deref(), Some("idle"));
+        assert_eq!(found[0].at, tasks::parse_utc("2026-12-09T19:43:08Z"));
+        assert!(found[0].title.as_deref().unwrap().ends_with("horadric: probe"));
+        assert_eq!(
+            found[0].url.as_deref(),
+            Some("https://claude.ai/code/session_01EXAMPLE")
+        );
+    }
+
+    #[test]
+    fn a_run_log_is_text_beside_a_count() {
+        assert_eq!(
+            tool_input(RUN_LOG),
+            Some(run_log("cse_01EXAMPLE"))
+        );
+        let result = tool_result(RUN_LOG).unwrap();
+        assert_eq!(result["session_id"], "cse_01EXAMPLE");
+        assert!(result["next_cursor"].is_null());
+        let said = tool_text(RUN_LOG).unwrap();
+        assert!(said.contains("env[info]: Cloning repository acme/widgets"));
+        assert!(said.ends_with("ok"));
     }
 
     #[test]
