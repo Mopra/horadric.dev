@@ -4,6 +4,11 @@
 //! Every command that asks the cloud costs a whole model turn, since a
 //! headless `claude` carries the call. So each one says what it cost, and
 //! `look`, which asks only git, is the one to run often.
+//!
+//! A send writes the quest down as being sent before it asks the cloud,
+//! so a quest whose answer was lost is never sent a second time. Such a
+//! quest waits for `adopt` or `unsend`, which only a person can choose
+//! between.
 
 use std::path::{Path, PathBuf};
 
@@ -26,20 +31,20 @@ usage: horadric cloud list              The cloud triggers Horadric made, with t
        horadric cloud runs \"title\"      The cloud runs of that quest
              [--log]                   with the log of the newest
        horadric cloud stop \"title\"      Stop that quest's trigger from firing
+       horadric cloud adopt \"title\" <trig id>
+                                        A quest left as sending did reach the cloud:
+                                        that trigger is its own
+       horadric cloud unsend \"title\"    It did not: open the quest again
        horadric cloud probe             Send a run that changes nothing, to see that
                                         the cloud reaches this repository
        horadric quest add \"title\" --cloud
                                         Add a quest marked to run in the cloud
-       Every command but look asks the cloud through a headless claude, which costs
-       a model turn. --raw prints what it answered.";
+       Every command but look, adopt and unsend asks the cloud through a headless
+       claude, which costs a model turn. --raw prints what it answered.";
 
 /// What every trigger of Horadric's is named by, so the human can tell
 /// them apart in the web list, the one place they can be deleted.
 const NAME: &str = "horadric: ";
-
-/// How far ahead a quest sent now is set to fire: the cloud refuses a
-/// time that has passed by the time the call arrives.
-const AHEAD: u64 = 120;
 
 /// What the probe asks of the cloud: nothing that leaves a trace.
 const PROBE: &str = "Reply with the single word ok. Do not change, create, commit or push any \
@@ -69,6 +74,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
             runs(&ask?, &place(&cwd), &title(&rest, "runs")?, log)
         }
         Some("stop") => stop(&ask?, &place(&cwd), &title(&args[1..], "stop")?),
+        Some("adopt") => {
+            let (id, words) = match args[1..].split_last() {
+                Some((id, words)) if id.starts_with("trig_") => (id, words),
+                _ => return Err("say which: horadric cloud adopt \"title\" <trig id>".into()),
+            };
+            adopt(&log_of(&cwd)?, &title(words, "adopt")?, id)
+        }
+        Some("unsend") => unsend(&log_of(&cwd)?, &title(&args[1..], "unsend")?),
         Some("probe") => {
             let (env, rest) = value(&args[1..], "--env")?;
             no_more(&rest)?;
@@ -194,6 +207,75 @@ fn quest<'a>(log: &'a [Task], title: &str) -> Option<&'a Task> {
     })
 }
 
+/// What a person does about a quest left as being sent: nothing here can
+/// tell whether the cloud has it, and a guess either way costs a second
+/// run or a lost one.
+fn by_hand(title: &str) -> String {
+    format!(
+        "  Look for a trigger named \"{NAME}{title}\": horadric cloud list\n  \
+         It is there:  horadric cloud adopt \"{title}\" <trig id>\n  \
+         It is not:    horadric cloud unsend \"{title}\""
+    )
+}
+
+/// The quest a send names. Of several with that title the one marked for
+/// the cloud, since the title alone once picked the wrong one.
+fn to_send<'a>(log: &'a [Task], title: &str) -> Result<&'a Task, String> {
+    let mut named: Vec<&Task> = log.iter().filter(|t| t.title == title).collect();
+    if named.is_empty() {
+        named = log
+            .iter()
+            .filter(|t| t.title.eq_ignore_ascii_case(title))
+            .collect();
+        if named.len() > 1 {
+            named.clear();
+        }
+    }
+    if named.is_empty() {
+        return Err(format!("no quest \"{title}\" in the log"));
+    }
+    if let Some(wanted) = named.iter().find(|t| cloud::wanted(t)) {
+        return Ok(wanted);
+    }
+    let open: Vec<&Task> = named
+        .iter()
+        .copied()
+        .filter(|t| t.mark == Mark::Open)
+        .collect();
+    let title = &named[0].title;
+    match open.as_slice() {
+        [one] => Ok(one),
+        [] if named.iter().any(|t| cloud::sending(t)) => Err(format!(
+            "\"{title}\" is being sent already, or was and no answer came.\n{}",
+            by_hand(title)
+        )),
+        [] => Err(format!(
+            "\"{title}\" is not open, and only an open quest is sent"
+        )),
+        many => Err(format!(
+            "{} open quests are titled \"{title}\" and none has the line `{}`. Give one \
+             the line, or another title.",
+            many.len(),
+            cloud::MARK
+        )),
+    }
+}
+
+/// The quest left as being sent that a command names.
+fn left_sending(project: &Path, title: &str) -> Result<String, String> {
+    let log = tasks::parse(&file::read(project));
+    let sending: Vec<&Task> = log.iter().filter(|t| cloud::sending(t)).collect();
+    let found = sending.iter().find(|t| t.title == title).or_else(|| {
+        let mut alike = sending
+            .iter()
+            .filter(|t| t.title.eq_ignore_ascii_case(title));
+        alike.next().filter(|_| alike.next().is_none())
+    });
+    found
+        .map(|t| t.title.clone())
+        .ok_or_else(|| format!("no quest \"{title}\" is left as being sent"))
+}
+
 fn at(time: Option<u64>) -> String {
     time.map_or_else(|| "never".to_string(), tasks::utc)
 }
@@ -237,6 +319,32 @@ fn list(ask: &Ask, project: &Path, all: bool) -> Result<(), String> {
             n => println!("No cloud triggers of Horadric's. {n} others: horadric cloud list --all"),
         }
     }
+    // The list is what settles a quest left as being sent, so it says so.
+    let now = unix_now();
+    let log = tasks::parse(&file::read(project));
+    for task in log.iter().filter(|t| cloud::stuck(t, now)) {
+        let name = format!("{NAME}{}", task.title);
+        let there: Vec<&Trigger> = triggers.iter().filter(|t| t.name == name).collect();
+        println!();
+        println!(
+            "Stuck: \"{}\" was being sent and no answer was written down.",
+            task.title
+        );
+        match there.as_slice() {
+            [] => println!(
+                "  No trigger is named \"{name}\", so it was not made: horadric cloud unsend \"{}\"",
+                task.title
+            ),
+            found => {
+                for t in found {
+                    println!(
+                        "  {} has that name: horadric cloud adopt \"{}\" {}",
+                        t.id, task.title, t.id
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -262,75 +370,215 @@ fn environment(
     })
 }
 
-fn send(ask: &Ask, project: &Path, title: &str, env: Option<String>) -> Result<(), String> {
-    let log = tasks::parse(&file::read(project));
-    let task = quest(&log, title).ok_or_else(|| format!("no quest \"{title}\" in the log"))?;
-    if task.mark != Mark::Open {
-        return Err(format!(
-            "\"{}\" is not open, and only an open quest is sent",
-            task.title
-        ));
+/// Writes the quest down as being sent, before the cloud is asked. Under
+/// the log's lock, so of two senders one finds the quest taken, and the
+/// count of those out and the branches held are read there too. An error
+/// says nothing was sent.
+fn claim(project: &Path, title: &str, branch: &str, unmarked: bool) -> Result<(), String> {
+    let now = unix_now();
+    let mut refused = None;
+    let wrote = file::update(project, |text| {
+        let log = tasks::parse(text);
+        if cloud::out(&log) >= cloud::MOST {
+            refused = Some(cloud::Unready::Full.why());
+            return None;
+        }
+        if cloud::claimed(&log).iter().any(|b| b == branch) {
+            refused = Some(format!(
+                "Another quest's work already comes back on {branch}. Give this one a title \
+                 that shortens to other words."
+            ));
+            return None;
+        }
+        if !unmarked {
+            let line = cloud::line_of(text, title, cloud::wanted)?;
+            return cloud::sending_line(text, line, title, branch, now);
+        }
+        // Sent by name without the mark: the command is the human's word
+        // that it is for the cloud, and the mark is taken off again if
+        // nothing comes of it.
+        let line = log
+            .iter()
+            .find(|t| t.title == title && t.mark == Mark::Open && !cloud::marked(t))?
+            .line;
+        let marked = tasks::insert_note(text, line + 1, cloud::MARK);
+        cloud::sending_line(&marked, line, title, branch, now)
+    });
+    if let Some(why) = refused {
+        return Err(why);
     }
-    let facts = helper::facts(Some(&ask.exe), project);
-    cloud::ready(&facts).map_err(|why| why.why())?;
+    // Believed only when the file itself says so: no create is made for
+    // a quest that is not written down as being sent.
+    let there = cloud::line_of(&file::read(project), title, cloud::sending).is_some();
+    match wrote {
+        Ok(true) if there => Ok(()),
+        Ok(_) => Err(format!(
+            "\"{title}\" could not be written down as being sent: the log changed. Nothing \
+             was sent."
+        )),
+        Err(e) => Err(format!(
+            "{}: {e}. Nothing was sent.",
+            file::file(project).display()
+        )),
+    }
+}
+
+/// Opens a quest again whose create certainly did not happen. False when
+/// the log could not be put back.
+fn release(project: &Path, title: &str, unmarked: bool) -> bool {
+    let wrote = file::update(project, |text| {
+        let line = cloud::line_of(text, title, cloud::sending)?;
+        let open = cloud::unsent(text, line, title)?;
+        match unmarked {
+            true => cloud::take_back(&open, line, title),
+            false => Some(open),
+        }
+    });
+    matches!(wrote, Ok(true))
+}
+
+/// Asks the cloud for the trigger of a quest that is written down as
+/// being sent. The error says why not, and whether it is certain that
+/// nothing was made.
+fn create_for(
+    ask: &Ask,
+    project: &Path,
+    task: &Task,
+    branch: &str,
+    env: Option<String>,
+) -> Result<(Trigger, u64), (String, bool)> {
+    let unmade = |why: String| (why, true);
+    let mut facts = helper::facts(Some(&ask.exe), project);
+    // This quest is among those out since it was written down.
+    facts.out = facts.out.saturating_sub(1);
+    cloud::ready(&facts).map_err(|why| unmade(why.why()))?;
     let repo = facts.repo.unwrap_or_default();
-    let branch = cloud::branch(&task.title);
-    if cloud::claimed(&log).contains(&branch) {
-        return Err(format!(
-            "Another quest's work already comes back on {branch}. Give this one a title \
-             that shortens to other words."
-        ));
-    }
     // A branch that is there already would read as this quest's work.
     let known = Sent {
         id: String::new(),
         at: 0,
-        branch: branch.clone(),
+        branch: branch.to_string(),
     };
-    if cloud::landed(&known, &helper::heads(project)?) {
-        return Err(format!(
+    if cloud::landed(&known, &helper::heads(project).map_err(unmade)?) {
+        return Err(unmade(format!(
             "{branch} is on GitHub already. Delete it there, or give the quest another title."
-        ));
+        )));
     }
-    let now = unix_now();
     let spec = Spec {
         name: format!("{NAME}{}", task.title),
-        when: When::Once(now + AHEAD),
-        prompt: cloud::prompt(task, &branch),
-        environment: environment(ask, project, env, &repo)?,
+        // The helper sets the time itself, right before it asks.
+        when: When::Once(unix_now() + helper::AHEAD),
+        prompt: cloud::prompt(task, branch),
+        environment: environment(ask, project, env, &repo).map_err(unmade)?,
         repo,
         model: helper::model(task.model()).to_string(),
     };
-    let trigger = ask.told("create", helper::create(ask.cli(), project, &spec))?;
+    let answer = helper::create_soon(ask.cli(), project, &spec);
+    let sure = answer.as_ref().err().is_some_and(|f| f.unmade);
+    ask.told("create", answer).map_err(|why| (why, sure))
+}
+
+fn send(ask: &Ask, project: &Path, title: &str, env: Option<String>) -> Result<(), String> {
+    let log = tasks::parse(&file::read(project));
+    let task = to_send(&log, title)?;
+    let title = task.title.clone();
+    let branch = cloud::branch(&title);
+    let unmarked = !cloud::marked(task);
+    claim(project, &title, &branch, unmarked)?;
+    let (trigger, fires) = match create_for(ask, project, task, &branch, env) {
+        Ok(made) => made,
+        Err((why, true)) => {
+            let back = release(project, &title, unmarked);
+            tell_app(project);
+            return Err(match back {
+                true => why,
+                false => format!(
+                    "{why}\nNothing was sent, but the log could not be put back. Do it with: \
+                     horadric cloud unsend \"{title}\""
+                ),
+            });
+        }
+        Err((why, false)) => {
+            tell_app(project);
+            return Err(format!(
+                "{why}\nThe cloud may have taken \"{title}\" all the same, so it is left as \
+                 being sent and is not sent again.\n{}",
+                by_hand(&title)
+            ));
+        }
+    };
     let sent = Sent {
         id: trigger.id.clone(),
-        at: now,
+        at: unix_now(),
         branch: branch.clone(),
     };
-    let title = task.title.clone();
-    let mut written = false;
     let wrote = file::update(project, |text| {
-        // The log may have moved while the cloud was asked.
-        let line = tasks::parse(text)
-            .into_iter()
-            .find(|t| t.title == title && t.mark == Mark::Open)?
-            .line;
-        let new = cloud::send_line(text, line, &title, &sent)?;
-        written = true;
-        Some(new)
+        let line = cloud::line_of(text, &title, cloud::sending)?;
+        cloud::send_line(text, line, &title, &sent)
     });
-    if !matches!(wrote, Ok(true)) || !written {
+    tell_app(project);
+    if !matches!(wrote, Ok(true)) {
         return Err(format!(
             "The cloud took the quest as {}, but the log could not be marked: the quest is \
-             no longer open there. Stop it with: horadric cloud stop {}",
-            trigger.id, trigger.id
+             no longer written down as being sent there. Mark it with: horadric cloud adopt \
+             \"{title}\" {}, or stop the trigger with: horadric cloud stop {}",
+            trigger.id, trigger.id, trigger.id
         ));
     }
-    tell_app(project);
     println!("Sent \"{title}\" to the cloud as {}.", trigger.id);
-    println!("It fires at {} and answers on {branch}.", tasks::utc(now + AHEAD));
+    println!("It fires at {} and answers on {branch}.", tasks::utc(fires));
     println!("{}", cloud::link(&trigger.id));
     Ok(())
+}
+
+/// Writes down that a quest left as being sent is the trigger `id`, which
+/// a person found in the cloud's list.
+fn adopt(project: &Path, title: &str, id: &str) -> Result<(), String> {
+    let plain = id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !plain {
+        return Err(format!("`{id}` is no trigger id"));
+    }
+    let title = left_sending(project, title)?;
+    let wrote = file::update(project, |text| {
+        let line = cloud::line_of(text, &title, cloud::sending)?;
+        let task = tasks::parse(text).into_iter().find(|t| t.line == line)?;
+        let was = cloud::sent_of(&task)?;
+        let sent = Sent {
+            id: id.to_string(),
+            ..was
+        };
+        cloud::send_line(text, line, &title, &sent)
+    });
+    match wrote {
+        Ok(true) => {
+            tell_app(project);
+            println!("\"{title}\" is out in the cloud as {id}.");
+            Ok(())
+        }
+        Ok(false) => Err(format!("\"{title}\" is no longer left as being sent")),
+        Err(e) => Err(format!("{}: {e}", file::file(project).display())),
+    }
+}
+
+/// Opens a quest left as being sent, on a person's word that the cloud
+/// has no trigger for it.
+fn unsend(project: &Path, title: &str) -> Result<(), String> {
+    let title = left_sending(project, title)?;
+    let wrote = file::update(project, |text| {
+        let line = cloud::line_of(text, &title, cloud::sending)?;
+        cloud::unsent(text, line, &title)
+    });
+    match wrote {
+        Ok(true) => {
+            tell_app(project);
+            println!("\"{title}\" is open again, and will be sent when its turn comes.");
+            Ok(())
+        }
+        Ok(false) => Err(format!("\"{title}\" is no longer left as being sent")),
+        Err(e) => Err(format!("{}: {e}", file::file(project).display())),
+    }
 }
 
 fn look(project: &Path) -> Result<(), String> {
@@ -344,6 +592,21 @@ fn look(project: &Path) -> Result<(), String> {
     let mut changed = false;
     for (task, sent) in &out {
         if !cloud::landed(sent, &heads) {
+            // Being sent, it has no trigger to ask about. Its branch
+            // would still say that the cloud took it.
+            if cloud::stuck(task, now) {
+                println!(
+                    "Stuck: \"{}\" was being sent and no answer was written down, so the \
+                     cloud may have it or not, and it is not sent again.\n{}",
+                    task.title,
+                    by_hand(&task.title)
+                );
+                continue;
+            }
+            if cloud::sending(task) {
+                println!("Being sent: \"{}\"", task.title);
+                continue;
+            }
             let hours = now.saturating_sub(sent.at) / 3600;
             let quiet = match now.saturating_sub(sent.at) > cloud::QUIET {
                 true => format!(", {hours} hours now: horadric cloud runs \"{}\"", task.title),
@@ -457,16 +720,16 @@ fn probe(ask: &Ask, project: &Path, env: Option<String>) -> Result<(), String> {
     let repo = facts
         .repo
         .ok_or_else(|| cloud::Unready::NoGitHub.why())?;
-    let at = unix_now() + AHEAD;
     let spec = Spec {
         name: format!("{NAME}probe"),
-        when: When::Once(at),
+        // The helper sets the time itself, right before it asks.
+        when: When::Once(unix_now() + helper::AHEAD),
         prompt: PROBE.to_string(),
         environment: environment(ask, project, env, &repo)?,
         repo,
         model: helper::model(None).to_string(),
     };
-    let trigger = ask.told("create", helper::create(ask.cli(), project, &spec))?;
+    let (trigger, at) = ask.told("create", helper::create_soon(ask.cli(), project, &spec))?;
     println!("The probe is {} and fires at {}.", trigger.id, tasks::utc(at));
     println!("Then: horadric cloud runs {} --log", trigger.id);
     println!("{}", cloud::link(&trigger.id));
