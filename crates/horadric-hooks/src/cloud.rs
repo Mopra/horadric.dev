@@ -13,7 +13,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use horadric_core::cloud::{self, Facts, Run, Spec, Trigger, When};
+use horadric_core::cloud::{self, Facts, Listed, Run, Spec, Trigger, When};
 use horadric_core::{handoff, tasks};
 use serde_json::{json, Value};
 
@@ -360,10 +360,20 @@ fn cut(text: &str) -> String {
     }
 }
 
-/// Every trigger of the account.
+/// The triggers of the account's first page. [`list_all`] says whether
+/// that is all of them.
 pub fn list(cli: Cli, project: &Path) -> Result<(Vec<Trigger>, Reply), Failed> {
     let (result, reply) = call(cli, project, &cloud::call("list", None, None))?;
     Ok((cloud::triggers(&result), reply))
+}
+
+/// The triggers of the account as one list call gives them, and whether
+/// that is all of them. One call and no more: how the cloud takes a next
+/// page is not known, and a guessed argument would be a call that was not
+/// asked for.
+pub fn list_all(cli: Cli, project: &Path) -> Result<(Listed, Reply), Failed> {
+    let (result, reply) = call(cli, project, &cloud::call("list", None, None))?;
+    Ok((cloud::listed(&result), reply))
 }
 
 /// Makes the trigger for `spec`. A model carried the body, so the run is
@@ -640,6 +650,7 @@ mod tests {
             ended: None,
             last_fired: None,
             next_run: None,
+            created: None,
             repo: Some(repo.into()),
             model: None,
             prompt: None,

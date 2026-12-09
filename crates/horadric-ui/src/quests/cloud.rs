@@ -1708,6 +1708,7 @@ mod tests {
             ended: None,
             last_fired: None,
             next_run: None,
+            created: None,
             repo: None,
             model: None,
             prompt: None,

@@ -73,6 +73,10 @@ pub const SENDING: &str = "sending";
 /// than a create takes, so by then its answer was lost.
 pub const STUCK: u64 = 10 * 60;
 
+/// What every trigger of Horadric's is named by, so the human can tell
+/// them apart in the web list, the one place they can be deleted.
+pub const PREFIX: &str = "horadric: ";
+
 /// When a trigger fires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum When {
@@ -108,6 +112,9 @@ pub struct Trigger {
     pub ended: Option<String>,
     pub last_fired: Option<u64>,
     pub next_run: Option<u64>,
+    /// When the cloud made it, where the answer says.
+    pub created: Option<u64>,
+    /// The repository it clones, the first its sources name.
     pub repo: Option<String>,
     pub model: Option<String>,
     pub prompt: Option<String>,
@@ -717,11 +724,55 @@ fn trigger(v: &Value) -> Option<Trigger> {
         ended: text(&v["ended_reason"]),
         last_fired: time(&v["last_fired_at"]),
         next_run: time(&v["next_run_at"]),
-        repo: text(&context["sources"][0]["git_repository"]["url"]),
+        created: time(&v["created_at"]),
+        repo: context["sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|source| text(&source["git_repository"]["url"])),
         model: text(&context["model"]),
         prompt: text(&ccr["events"][0]["data"]["message"]["content"]),
         environment: text(&ccr["environment_id"]),
     })
+}
+
+/// What a list call answered: the triggers of one page, and whether that
+/// page is all there is.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Listed {
+    pub triggers: Vec<Trigger>,
+    /// False when the cloud says it has more, or does not say. Then a
+    /// trigger that is not among these may still be there, and nothing
+    /// may be concluded from its absence.
+    pub whole: bool,
+}
+
+/// The triggers of a list answer, and whether the cloud says that these
+/// are all. How the next page is asked for is not known, so it is not.
+pub fn listed(result: &Value) -> Listed {
+    Listed {
+        triggers: triggers(result),
+        whole: result["has_more"].as_bool() == Some(false),
+    }
+}
+
+/// Whether two URLs name the same repository on GitHub, however each is
+/// written: in any case, with `.git` or a slash at the end, over https or
+/// ssh. False when either is not on GitHub.
+pub fn same_repo(a: &str, b: &str) -> bool {
+    match (github_url(a), github_url(b)) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+        _ => false,
+    }
+}
+
+/// Whether a trigger is Horadric's own for the project whose repository
+/// is `repo`: named as Horadric names them, and cloning that repository.
+/// The name alone is the same for every project of the account, and by it
+/// one project could have stopped another's. A trigger that names no
+/// repository is never ours.
+pub fn ours(t: &Trigger, repo: &str) -> bool {
+    t.name.starts_with(PREFIX) && t.repo.as_deref().is_some_and(|r| same_repo(r, repo))
 }
 
 /// The runs in a `list_runs` result, newest first as the cloud lists
@@ -1246,6 +1297,75 @@ mod tests {
         assert!(daily.enabled);
         assert_eq!(daily.ended, None);
         assert_eq!(daily.next_run, tasks::parse_utc("2026-12-10T07:00Z"));
+    }
+
+    #[test]
+    fn a_list_says_whether_it_is_whole() {
+        let all = listed(&tool_result(LIST).unwrap());
+        assert!(all.whole);
+        assert_eq!(all.triggers.len(), 2);
+        assert_eq!(
+            all.triggers[0].created,
+            tasks::parse_utc("2026-05-02T06:31:19Z")
+        );
+        let one = json!({"id": "trig_1", "name": "One"});
+        let more = listed(&json!({"data": [one.clone()], "has_more": true}));
+        assert!(!more.whole);
+        assert_eq!(more.triggers.len(), 1);
+        // A flag that is missing or does not read is no promise.
+        assert!(!listed(&json!({"data": [one.clone()]})).whole);
+        assert!(!listed(&json!({"data": [one.clone()], "has_more": "false"})).whole);
+        assert!(!listed(&json!([one])).whole);
+        assert!(listed(&json!({"data": [], "has_more": false})).whole);
+    }
+
+    #[test]
+    fn a_repository_is_the_same_however_it_is_written() {
+        let plain = "https://github.com/acme/widgets";
+        for other in [
+            "https://github.com/acme/widgets",
+            "https://GitHub.com/Acme/Widgets.git",
+            "https://github.com/acme/widgets/",
+            "git@github.com:acme/widgets.git",
+            "ssh://git@github.com/ACME/widgets",
+        ] {
+            assert!(same_repo(plain, other), "{other}");
+            assert!(same_repo(other, plain), "{other}");
+        }
+        for other in [
+            "https://github.com/acme/widgets-2",
+            "https://github.com/globex/widgets",
+            "https://git.example/acme/widgets",
+            "",
+        ] {
+            assert!(!same_repo(plain, other), "{other}");
+        }
+        // Two that are not on GitHub are not known to be one.
+        assert!(!same_repo("C:/repos/widgets", "C:/repos/widgets"));
+    }
+
+    /// A trigger as a list gives it, with the repository as its second
+    /// source where it has one.
+    fn listed_one(id: &str, name: &str, repo: Option<&str>) -> Trigger {
+        let mut v = json!({"id": id, "name": name});
+        if let Some(repo) = repo {
+            v["job_config"]["ccr"]["session_context"]["sources"] =
+                json!([{"other": {}}, {"git_repository": {"url": repo}}]);
+        }
+        triggers(&v).remove(0)
+    }
+
+    #[test]
+    fn a_trigger_is_ours_by_its_name_and_its_repository() {
+        let here = "https://github.com/acme/widgets";
+        let name = "horadric: Daily check";
+        let ssh = listed_one("trig_1", name, Some("git@github.com:Acme/widgets.git"));
+        assert!(ours(&ssh, here));
+        // Another project's trigger of the same name.
+        let other = listed_one("trig_1", name, Some("https://github.com/acme/gears"));
+        assert!(!ours(&other, here));
+        assert!(!ours(&listed_one("trig_1", "Daily check", Some(here)), here));
+        assert!(!ours(&listed_one("trig_1", name, None), here));
     }
 
     #[test]
