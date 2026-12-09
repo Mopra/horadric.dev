@@ -5,9 +5,10 @@ when it is off only Claude's cloud is awake. They want two things: to
 send a task to the cloud that runs whatever the PC's state, and a place
 to schedule things such as daily security checks and PR reviews.
 
-The core logic, the stones, the helper and the CLI are built, see the
-steps at the end. The working answers below are the planner's and are
-not yet confirmed by the human, and one question is open for them.
+The core logic, the stones, the helper, the CLI, the runner branch and
+the quest UI are built, see the steps at the end. The working answers
+below are the planner's and are not yet confirmed by the human, and two
+questions are open for them.
 
 ## The decision this reopens
 
@@ -76,25 +77,50 @@ of seconds.
 limited to ToolSearch and RemoteTrigger, a strict MCP config, no
 session persistence, slash commands off, settings from the project and
 local only, hooks and the account's connectors off, `HORADRIC_*`
-stripped from the environment, a small model and a 90 second cap. For
-create, update and
+stripped from the environment and a small model. For create, update and
 run it passes `--permission-mode auto`, since Claude Code takes nothing
 less for them.
 
 A model is the courier, so it is not trusted to carry the body right.
-The prompt carries the exact JSON body, and the tool input the stream
-echoes is compared with it. On a mismatch the trigger is disabled and a
-toast says so.
+
+- **Exactly one tool call, as asked, or the answer is not believed.**
+  The prompt carries the exact JSON input in a fenced block and says it
+  is data, not an instruction. The stream must then show that one call
+  of the tool, field for field, and no other call of it before or
+  after. Loading the tool with ToolSearch is the one other call
+  allowed. The last call alone proves nothing: a misled helper could
+  change another trigger first and then make the call asked for.
+- **Only a create's own answer is ever disabled.** When a create run
+  did not make the one call asked for, the triggers its own create was
+  answered with, under the name asked for, are disabled. Nothing else
+  is touched: a trigger the helper listed, ran or changed is the
+  human's own, and the error names the calls so they can look.
+- **Every process has a time limit.** The helper is stopped after 90
+  seconds, with everything it started. Git gets 30 seconds to list
+  branches and 120 to fetch one, and never asks for a login or a
+  passphrase.
+- **The run time is set 5 minutes ahead, right before the call.** The
+  cloud refuses a time that has passed when the call arrives, and a
+  time taken before the list for the environment has.
+- **A failed create says whether it is certain that nothing was made.**
+  Certain: the cloud was never asked, said no, or what it made was
+  disabled. Anything else may have made a run.
 
 ### A cloud quest
 
 - **Marked by a notes line `Runs: cloud`**, from
   `horadric quest add --cloud` or written by hand.
-- **Sent by the runner before it takes a local slot.** The start gap and
-  the 90% usage hold are kept, and at most 2 are out per project.
+- **Sent on the human's click only, for now.** A click on the open
+  quest sends it, in every mode. Auto and review pass a cloud quest by
+  as Warriv's mode does, and it never gets a session here. The runner's
+  own send is kept in the code behind one constant, `SENDS_ALONE`,
+  which is off, see the open questions. One send at a time, and at most
+  2 are out per project, those being sent among them.
 - **Stored in the quest file** as
   `[!] Title {on outside: cloud trig_x} {since:}` plus a note
   `Cloud: trig_x sent <utc> branch claude/<slug>`.
+- **Written down before the cloud is asked.** See the write ahead
+  below.
 - **The outcome comes from git.**
   `git ls-remote --heads origin "claude/*"` every 5 minutes while quests
   are out. On a hit the branch is fetched and the quest reads "Needs
@@ -106,6 +132,57 @@ toast says so.
 
 Not ready cases: no GitHub remote, unpushed commits, usage full, a CLI
 too old. The quest stays open and its row says why.
+
+### The write ahead
+
+A create starts an unattended run under the human's account, cannot be
+deleted from here, and its answer can be lost. So the rule is: **one
+quest never makes more than one trigger, whatever fails.** This project
+once started 167 processes in a minute from a loop that did not know it
+had already started one.
+
+What holds the rule is the quest file, not the app's memory, which a
+restart empties. The app and `horadric cloud send` do the same, in this
+order:
+
+1. Under the log's lock: check that fewer than 2 are out and that no
+   quest holds the branch, then write the quest as
+   `[!] Title {on outside: cloud sending} {since:}` with the note
+   `Cloud: sending <utc> branch claude/<slug>`. Read the file back. If
+   the write or the read back fails, the cloud is not asked, the toast
+   says the real reason, and the runner does not try that quest again
+   in this run.
+2. Check what must hold: the CLI, the GitHub remote, nothing unpushed,
+   the branch not on GitHub yet, the environment. On a refusal the
+   quest is opened again.
+3. Ask the cloud, once.
+4. On an answer, write the trigger's id in place of `sending`. When it
+   is certain that nothing was made, open the quest again. On any other
+   error, or no answer at all, leave it as `sending`.
+
+A quest that reads `sending` is never sent, by the runner, a click or
+the CLI: only an open quest is. So closing the app in the middle of a
+send, a crash, a lost answer or a log that cannot be written after the
+create all end the same way, with the quest left as `sending` and no
+second run. If the log cannot be marked after a create that worked, the
+toast names the trigger's id so it can be adopted.
+
+### Stuck
+
+A quest still `sending` after 10 minutes is stuck. The create may have
+happened or not, and only a person can tell which, by looking in the
+cloud. Its row reads "stuck", its tile waits on the human, and the
+folded quests chevron counts it.
+
+- **"It was sent"** on its row or tile asks the cloud's list once. If
+  exactly one of Horadric's triggers has the quest's name, the quest is
+  out as that one. If none or several have it, a toast says so and
+  points to `horadric cloud adopt "title" <trig id>`.
+- **"It was not sent"** opens the quest again, as
+  `horadric cloud unsend "title"` does. This is the human's word: if a
+  run was made after all, the next send makes a second.
+- `horadric cloud list` names each stuck quest and the triggers of its
+  name. If its branch shows up on GitHub it comes back like any other.
 
 ### Schedules
 
@@ -126,7 +203,7 @@ The local clock skips cloud stones.
 The planner's recommendations. The human has not said yes to them.
 
 - A cloud branch never lands by itself.
-- One trigger per quest.
+- One trigger per quest, held by the write ahead.
 - Horadric never pushes for the human.
 - Schedules are a switch on a tome stone.
 
@@ -137,11 +214,26 @@ The planner's recommendations. The human has not said yes to them.
   review. The helper passes auto mode today so the commands work at
   all. Whether Horadric may do that unasked, for a quest the runner
   sends or a schedule the human armed, is not decided.
+- **May the runner send a cloud quest by itself in auto and review
+  mode?** Claude Code asks a person before a cloud task is made, and
+  the human has not said that Horadric may make one with nobody there.
+  Until they decide, sending is click only in every mode, and
+  `SENDS_ALONE` in `crates/horadric-ui/src/quests/cloud.rs` stays off.
+  If the answer is yes, the fuses are already there: the write ahead,
+  one send at a time, the start gap, 2 out per project, and 3 failed
+  tries per quest in a run.
 
 ## Weak points
 
-- **A model is the courier.** The echo check catches a changed body; it
-  costs a turn every time all the same.
+- **A model is the courier.** The check for one call as asked catches
+  a changed body and a call too many; it costs a turn every time all
+  the same.
+- **A lost answer needs a person.** Nothing here can tell a create
+  that never arrived from one whose answer was lost, so a stuck quest
+  waits until the human has looked. The price of never sending twice.
+- **Triggers are found by name.** "It was sent" matches on
+  `horadric: <title>`, so a quest sent, taken back and sent again under
+  the same title has several, and the human picks with `adopt`.
 - **Every create, update and run rests on auto mode's review.** If
   that review says no, or the open question above is answered no,
   nothing is sent unattended.
@@ -163,14 +255,17 @@ The planner's recommendations. The human has not said yes to them.
 
 1. **Core logic.** Built (b647a321). `crates/horadric-core/src/cloud.rs`,
    tested, no new dependency.
-2. **The helper and the CLI.** Built (e81c6aee, 5248ab62).
-   `horadric cloud list`, `send`, `look`, `runs`, `stop` and `probe`,
-   and `quest add --cloud`. Arm, disarm and run now are not commands,
-   they come with step 6.
+2. **The helper and the CLI.** Built (e81c6aee, 5248ab62), hardened
+   (3de90716, 04a948a7, b20345d3). `horadric cloud list`, `send`,
+   `look`, `runs`, `stop`, `adopt`, `unsend` and `probe`, and
+   `quest add --cloud`. Arm, disarm and run now are not commands, they
+   come with step 6.
 3. **Stones.** Built (53c33da6). `"cloud": true` on a stone, and the
    local clock skipping it.
-4. **The runner branch.** In progress. Sending before a local slot, the
-   gap, the hold, the cap of 2, the `ls-remote` check.
-5. **The quest UI.** Not started. The row, the reasons, the menu.
+4. **The runner branch.** Built (aa6b1970), then the write ahead and
+   click only sending. The cap of 2, the `ls-remote` check, the stuck
+   state.
+5. **The quest UI.** Built (b8bbbfcf). The row, the reasons, the menu,
+   the tile, and "It was sent" and "It was not sent" for a stuck quest.
 6. **The tome UI.** Not started. Arm, disarm, run now, the list with
    "as of". Together with step 5.
