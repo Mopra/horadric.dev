@@ -16,6 +16,7 @@ use horadric_core::{Registry, Usage};
 
 use crate::board::{Board, Ink};
 
+pub(crate) mod cloud;
 pub(crate) mod runner;
 pub(crate) mod warriv;
 

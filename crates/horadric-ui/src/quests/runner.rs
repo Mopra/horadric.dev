@@ -38,6 +38,7 @@ use horadric_core::worktree::{self, Worktree};
 use horadric_core::{fleet, merge, pack, ship, ssh, Agent, Phase, SavedState, Setting};
 use horadric_hooks::tasks as file;
 
+use super::cloud::{self, Cloud};
 use super::warriv::{self, Warriv};
 use super::{unix_now, Host, SessionSpec, Toast, Workplace};
 use crate::board::{self, Board, RowState};
@@ -142,6 +143,8 @@ pub(crate) struct State {
     busy: bool,
     /// Each project's Warriv, and what it told quests' sessions.
     pub(crate) warriv: warriv::State,
+    /// The quests sent to the cloud, and the looks for their branches.
+    pub(crate) cloud: cloud::State,
     /// Since when each started item's session has been gone, by project
     /// and title.
     gone_since: HashMap<(String, String), Instant>,
@@ -1060,6 +1063,11 @@ pub(crate) trait Runner: Host {
             .into_iter()
             .find(|t| t.line == line && t.title == title && t.mark == Mark::Open)
             .ok_or("the list changed, so that item is not there to take")?;
+        // Whoever asks, and in any mode: the cloud's quest gets no session
+        // here, or its work would be done twice.
+        if cloud::runs_there(&task) {
+            return Err("it is marked to run in the cloud".into());
+        }
         let id = self.unique_id(&tasks::slug(title));
         let taken = file::update(&dir, |text| tasks::take(text, line, title, &id))
             .map_err(|e| format!("cannot write {}: {e}", file::file(&dir).display()))?;
@@ -1196,6 +1204,10 @@ pub(crate) trait Runner: Host {
             return;
         };
         let result = match self.row_state(&task) {
+            RowState::Open if cloud::runs_there(&task) => {
+                self.cloud_clicked(key, &task);
+                Ok(())
+            }
             RowState::Open => self.take_task(key, line, title, true).map(drop),
             RowState::Gone => self.start_again(key, line, title, true),
             RowState::Blocked | RowState::Waits if self.held_session(&task).is_none() => {
@@ -1217,6 +1229,14 @@ pub(crate) trait Runner: Host {
         title: &str,
         show: bool,
     ) -> Result<(), String> {
+        // Before the line is opened: a quest that is out has no session,
+        // and opening it would lose what the log keeps of the send.
+        let clouds = self
+            .project_dir(key)
+            .is_some_and(|dir| cloud::marked_at(&dir, line, title));
+        if clouds {
+            return Err("it is marked to run in the cloud".into());
+        }
         self.set_task(key, line, title, Mark::Open);
         self.take_task(key, line, title, show).map(drop)
     }
@@ -1620,6 +1640,8 @@ pub(crate) trait Runner: Host {
             return;
         }
         self.tasks_mut().busy = true;
+        // Before the lists are copied, since what was heard changes them.
+        self.cloud_heard();
         let leave = self.dev_leaves_to_installed();
         let boards: Vec<(String, Board)> = self
             .boards()
@@ -1707,6 +1729,7 @@ pub(crate) trait Runner: Host {
             ));
         }
         self.announce_tasks(said);
+        self.cloud_look(&boards, held.is_none() && paced.is_none());
         self.deliver_tells();
         self.deliver_drift();
         self.tasks_mut().busy = false;
@@ -2025,8 +2048,21 @@ pub(crate) trait Runner: Host {
     /// is in hand, or wakes the blocked one whose wait is over.
     fn start_next(&mut self, key: &str, b: &Board) {
         let now = unix_now();
+        let gap = self
+            .tasks()
+            .started
+            .get(key)
+            .is_some_and(|at| at.elapsed() < START_GAP);
+        // The cloud first: it takes none of the places sessions here
+        // have, but it is a start, and the gap is kept around it.
+        if !gap && self.cloud_next(key, b) {
+            self.tasks_mut()
+                .started
+                .insert(key.to_string(), Instant::now());
+            return;
+        }
         let next = tasks::next(
-            &b.tasks,
+            &cloud::local(&b.tasks),
             b.mode,
             b.parallel,
             self.drives().contains_key(key),
@@ -2036,12 +2072,7 @@ pub(crate) trait Runner: Host {
         let (Next::Start(i) | Next::Resume(i)) = next else {
             return;
         };
-        if self
-            .tasks()
-            .started
-            .get(key)
-            .is_some_and(|at| at.elapsed() < START_GAP)
-        {
+        if gap {
             return;
         }
         let t = &b.tasks[i];
