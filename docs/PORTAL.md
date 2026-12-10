@@ -1489,98 +1489,232 @@ teams changes nothing.
 
 Added after 0.45.1 (docs/plan/bot.md). A node that is always on takes
 tasks while its human is away: a controller, a PC brother or a phone,
-sends what to do, the node starts a session for it on a branch of its
-own and says how it went. What is decided is in
-`horadric-core/src/bot.rs`, with the message shapes as serde types.
+sends what to do, the node starts a session for it and says how it
+went. A task is anything its human would do, not only code. What is
+decided is in `horadric-core/src/bot.rs`, with the message shapes as
+serde types.
+
+Two kinds of task, told apart by whether `task` names a project:
+
+- **A repo task** names a project. It works in a worktree of it on a
+  branch of its own, `bot/<slug>`, and is delivered as that branch on
+  the remote.
+- **A home task** names none. It runs in the bot's home, a folder the
+  node knows, and is delivered as the files its session wrote under
+  `out/<slug>/` there. Nothing of it is pushed. A page shows its
+  project as "Me".
+
+A task is a conversation, not one shot. Each turn of its session ends
+in a delivery and the task is `done`, yet while its session lives the
+human can say more with `task_say`: the task is `working` again and the
+turn that follows is delivered like the first.
 
 Still `v` 3. A machine that does not know a message ignores it and
 answers nothing, so a controller must not send `task` blind:
 
 - The hello answer of a node that takes tasks gains `"bot":1`. A
-  controller sends `task` and `bot_hold` only to a machine whose hello
-  said so, and offers nothing of the bot for any other.
+  controller sends `task`, `task_say`, `task_stop` and `bot_hold` only
+  to a machine whose hello said so, and offers nothing of the bot for
+  any other.
 
-Controller to node, both needing control as `start` does: on a link
-without it they answer `{"t":"error","text":"view only","for":"<t>"}`
-and do nothing.
+### Controller to node
 
-- `{"t":"task","intent","project","prompt","model"?}`. `intent` is an id
-  the sender makes up once per human action, 1 to 64 characters, and
-  sends again unchanged when it resends: the node answers an intent it
-  already took with the answer it has for it now and starts nothing, so
-  one press never becomes two sessions. `project` is a path from the
-  node's `projects` or `folders`, as `start` takes. `prompt` is the
-  human's words, at most 16,000 characters. `model` is optional, as the
-  agent names its models.
-- The node answers `{"t":"tasked","intent","id","branch"}`. `id` is the
-  session's id, `""` while the task has none yet (it is queued), and
-  `branch` the branch its work is on. Or
-  `{"t":"error","for":"task","intent","text"}` with the reason: the bot
-  is on hold, it is full, the project is not one the node offers, or the
-  task says nothing.
-- `{"t":"bot_hold","on":true|false}`. On, the node takes no new task
-  and starts none that waits; tasks at work go on and the queue is
-  kept. Off frees it, and frees a usage hold too (below). Nothing but
-  this message frees the bot.
+All four need control as `start` does: on a link without it they answer
+`{"t":"error","text":"view only","for":"<t>"}` and do nothing. One the
+node does not take is answered
+`{"t":"error","for":"<t>","intent":"<intent>","text":"<why>"}`.
 
-Node to every viewer, phone and brother, with or without control:
+`task` starts a task:
 
-- `{"t":"tasks","hold","usage","list":[{"intent","id","state","branch","reply","by","at"}]}`
-  after the hello and whenever it changes, oldest task first. `hold` is
-  true while a controller holds the bot, `usage` while a usage limit
-  does. `state` is `queued`, `starting`, `working`, `waiting` (its
-  session needs the human), `done`, `failed` or `stopped` (a controller
-  ended its session with `stop`). `reply` is what the task says back,
-  its session's last words or why it failed, at most 1000 characters.
-  `by` is who sent it, as the transport names them, and `at` when it
-  took its state, Unix seconds by the node's clock. The node keeps the
-  40 newest ended tasks.
-- A task's session is in `sessions` like any other, under the `id`
-  `tasks` gives, and is watched, typed into and stopped as any session.
+```json
+{"t":"task","intent":"7f3a9c","project":"/home/me/widgets","prompt":"Fix the login redirect","model":"opus"}
+{"t":"task","intent":"7f3a9d","prompt":"Find three dentists near home and compare them"}
+```
 
-What the node holds itself to:
+- `intent` is an id the sender makes up once per human action, 1 to 64
+  characters, and sends again unchanged when it resends: the node
+  answers an intent it already took with the answer it has for it now
+  and starts nothing, so one press never becomes two sessions.
+- `project` is a path from the node's `projects` or `folders`, as
+  `start` takes, for a repo task. Left out or `""`, it is a home task.
+- `prompt` is the human's words, at most 16,000 characters.
+- `model` is optional, as the agent names its models.
+
+The node answers `tasked`:
+
+```json
+{"t":"tasked","intent":"7f3a9c","id":"","kind":"branch","branch":"bot/fix-the-login-redirect"}
+```
+
+- `id` is the session's id, `""` while the task has none yet (it is
+  queued or starting).
+- `kind` is `branch`, `files` or `none`, as in `tasks` below.
+- `branch` is the branch a repo task's work is on, `""` for a home
+  task.
+
+Or the `error` above with the reason: the bot is on hold, it is full,
+the project is not one the node offers, the node has no home, or the
+task says nothing.
+
+`task_say` says more to a task whose turn ended:
+
+```json
+{"t":"task_say","intent":"7f3a9c","text":"Also fix the logout"}
+```
+
+- `intent` is the task's own, not a new one. `text` is at most 16,000
+  characters.
+- Taken, it is answered `tasked` and the task is `working`: the node
+  gives the text to the task's session as its human's next words.
+- Refused with `error` when no task has the intent, while the task is
+  not `done` or `failed` (so the same words sent twice are said once),
+  once its session is gone (its entry says `"ended":true`), while the
+  bot is on hold, and while 2 other tasks are at work.
+- A `waiting` task is not answered with this: what its session asks is
+  answered in the session, as for any session.
+
+`task_stop` stops a task:
+
+```json
+{"t":"task_stop","intent":"7f3a9c"}
+```
+
+- Answered `tasked`, or `error` when no task has the intent.
+- A `queued` task never starts and is kept as `stopped`, so a late
+  resend of its `task` does not start it after all.
+- A task at work has its session ended, as `stop` ends one, and becomes
+  `stopped`. One that was `starting` is ended as soon as it has a
+  session.
+- A `done` or `failed` task with a session has it ended: it keeps its
+  state and what it delivered, and turns `"ended":true`.
+
+`bot_hold` holds and frees the bot:
+
+```json
+{"t":"bot_hold","on":true}
+```
+
+- On, the node takes no new task, no `task_say`, and starts none that
+  waits; tasks at work go on and the queue is kept.
+- Off frees it, and frees a usage hold too (below). Nothing but this
+  message frees the bot. It has no answer but the `tasks` that follows.
+
+### Node to every viewer
+
+To phone and brother, with or without control, after the hello and
+whenever it changes, oldest task first:
+
+```json
+{"t":"tasks","hold":false,"usage":false,"list":[
+  {"intent":"7f3a9c","id":"0b6e","state":"done","project":"/home/me/widgets",
+   "title":"Fix the login redirect","branch":"bot/fix-the-login-redirect",
+   "kind":"branch","files":[],"reply":"I fixed it.","reply_cut":false,
+   "turn":1,"by":"phone-1","at":1800000000,"ended":false},
+  {"intent":"7f3a9d","id":"41c2","state":"done","project":"",
+   "title":"Find three dentists near home and compare them","branch":"",
+   "kind":"files","files":[{"name":"dentists.md","size":2140}],
+   "reply":"Three compared, see dentists.md.","reply_cut":false,
+   "turn":2,"by":"pc","at":1800000300,"ended":false}]}
+```
+
+- `hold` is true while a controller holds the bot, `usage` while a
+  usage limit does.
+- `id` is the session's id, `""` before it has one.
+- `state` is `queued`, `starting`, `working`, `waiting` (its session is
+  blocked on the human: a permission prompt, a question card, a usage
+  limit), `done` (its turn ended and its work is delivered), `failed`
+  or `stopped`.
+- `project` is the task's project, `""` for a home task ("Me").
+- `title` is the prompt's first line with words in it, at most 60
+  characters.
+- `kind` says how the work reached the human: `branch` (it is on
+  `branch` on the remote once the task is `done`), `files` (they are in
+  `files`), or `none` once a turn ended with no commits or no files, so
+  the reply is all there is.
+- `branch` is `""` unless `kind` is `branch`.
+- `files` is what the home task's `out/<slug>/` held when its last turn
+  ended, at most 50, by name. `name` is the path below that folder with
+  forward slashes, `size` in bytes.
+- `reply` is the session's last reply, or why the task failed. The node
+  keeps at most 16 KB of it (16,384 bytes, cut on a whole character),
+  and `reply_cut` is true when that is not the whole. One `tasks`
+  message carries at most 256 KB of replies: the newest tasks have
+  theirs as kept and each older one that no longer fits has 1000 bytes
+  with `reply_cut` true. The whole text is asked for with
+  `{"t":"reply","id":"<id>"}`.
+- `turn` counts the turns of its session that ended, 0 before the
+  first. A page that saw a lower number has a new reply to show.
+- `by` is who sent it, as the transport names them, and `at` when it
+  took its state, Unix seconds by the node's clock.
+- `ended` is true once the task is over for good: its turn ended and
+  its session is gone, so `task_say` is refused. While it is false on a
+  `done` or `failed` task, a page offers the follow up.
+
+The node keeps the 40 newest tasks that are over, and every one that is
+not.
+
+A task's session is in `sessions` like any other, under the `id`
+`tasks` gives, and is watched, typed into and stopped as any session.
+Words typed into the session of a `done` task open a turn as `task_say`
+does, and it is delivered the same.
+
+### What the node holds itself to
 
 - **Written down first.** The node keeps its tasks in `bot.json` beside
   `node.json`, and writes a task there as `starting` before it launches
-  the session. A task found `starting` when the node comes up was
-  either never launched or launched and not heard of: it becomes
-  `failed` and nothing launches it again.
+  the session, and as `working` before it passes a `task_say` on. A
+  task found `starting` when the node comes up was either never
+  launched or launched and not heard of: it becomes `failed` and
+  nothing launches it again.
 - **Two at work, eight waiting.** At most 2 tasks are `starting`,
   `working` or `waiting` at once and at most 8 `queued`; one more is
   refused with `error`. The oldest queued task starts when one at work
-  ends, never on a timer.
+  ends, never on a timer. A `task_say` needs one of the 2 places too.
+- **Six open.** At most 6 tasks whose turn ended keep their session for
+  a follow up. Beyond that the node ends the oldest one's session and
+  its entry turns `"ended":true`.
 - **A usage limit holds the bot.** A session whose turn stops on a rate
   limit leaves its task `waiting` and raises `usage`: no task starts
   and none is taken until a controller sends `bot_hold` off. The node
   never guesses that a limit is over.
-- **A branch of its own.** Each task works in a worktree on a new
+- **A branch of its own.** Each repo task works in a worktree on a new
   branch `bot/<slug>`, the slug made of the prompt's first line (lower
   case ASCII words joined by hyphens, at most 40 characters), with
   `-2`, `-3` and so on after it when a task or a head of the project
   has that name already. Two tasks told the same thing never share one.
+- **A folder of its own.** Each home task writes under `out/<slug>/` in
+  the bot's home, the same slug, numbered the same way against the
+  other tasks and the folders `out` holds. The session is told to put
+  every file for its human there. When its turn ends the node lists
+  that folder, and the task is `done` with that list.
 - **The session never pushes, the node pushes one branch.** The
-  session is told to commit and not to push. After its turn the node
-  pushes exactly `refs/heads/bot/<slug>` to the same name, never
-  forced, and reads the remote's heads: the task is `done` only when
-  the remote shows that branch at the commit the session left, and
-  `failed`, saying the commits are on the node, when it does not. A
-  turn that made no commits is `done` with `branch` `""` and a `reply`
-  that says so. (The node's push is one switch, `NODE_PUSHES`; off,
-  nothing leaves the node and a `done` task's `reply` says its work is
-  only there.)
+  session is told to commit and not to push. After each turn of a repo
+  task the node pushes exactly `refs/heads/bot/<slug>` to the same
+  name, never forced, and reads the remote's heads: the task is `done`
+  only when the remote shows that branch at the commit the session
+  left, and `failed`, saying the commits are on the node, when it does
+  not. A turn that made no commits is `done` with `kind` `none`. A
+  home task pushes nothing, ever. (The node's push is one switch,
+  `NODE_PUSHES`; off, nothing leaves the node and a `done` task's
+  `reply` says its work is only there.)
 - **Never without the human**, whoever sent the task and whatever it
   says: merging a branch, anything on the default branch, tags,
-  releases, publishing, spending, deleting a ref on the remote. The
-  session's prompt ends with these rules, after the human's words and
-  outside the fenced block they stand in, and the node has no way to
-  do any of them.
+  releases, publishing, spending, deleting a ref on the remote, and
+  for a home task any change to the human's personal or work life that
+  cannot be taken back. The session's prompt ends with these rules,
+  after the human's words and outside the fenced block they stand in,
+  they hold for every turn, and the node has no way to do any of them.
 - **Word to the human.** A task that turns `waiting`, `done` or
   `failed` is pushed to the human's phones as a waiting session is,
-  where the machine holds a push subscription.
-- **An audit line** for every task taken and ended, and every hold, in
-  `bot-audit.jsonl` beside `bot.json`:
+  where the machine holds a push subscription. Each turn that ends
+  tells anew.
+- **An audit line** for every task taken and every turn ended, every
+  `task_say`, `task_stop` and hold, in `bot-audit.jsonl` beside
+  `bot.json`:
   `{"at","outcome","by","intent","prompt","session","branch","head"}`.
   `outcome` is `taken`, `done`, `failed`, `stopped`, `usage limit`,
-  `hold on` or `hold off`. `prompt` is a hash of the human's words
-  (FNV-1a, 16 hex digits), never the words, and `head` the commit the
+  `said`, `stop asked`, `hold on` or `hold off`. `by` is who sent the
+  task, and for `said`, `stop asked` and the holds who sent that.
+  `prompt` is a hash of the human's words (FNV-1a, 16 hex digits), for
+  `said` of the words said, never the words. `head` is the commit the
   remote was seen to hold, `null` when nothing was pushed.
