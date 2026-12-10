@@ -1,0 +1,64 @@
+{
+  "permissions": {
+    "defaultMode": "auto",
+    "disableBypassPermissionsMode": "disable",
+    "deny": [
+      "Read(~/.ssh/**)",
+      "Read(~/.gnupg/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.netrc)",
+      "Read(~/.git-credentials)",
+      "Read(~/.config/gh/**)",
+      "Read(~/.claude/.credentials.json)",
+      "Read(~/.password-store/**)",
+      "Read(~/**/*.kdbx)",
+      "Read(~/**/Login Data*)",
+      "Read(~/**/Cookies*)",
+      "Read(~/**/Web Data*)",
+      "Read(~/**/logins.json)",
+      "Read(~/**/key4.db)",
+      "Edit(//etc/claude-code/**)",
+      "Edit(~/.claude/settings.json)",
+      "Edit(~/.claude/settings.local.json)",
+      "Edit(~/.claude/CLAUDE.md)",
+      "Edit(~/.claude.json)",
+      "Edit(~/me/CLAUDE.md)",
+      "Bash(sudo *)",
+      "Bash(rm -rf /)",
+      "Bash(rm -rf /*)",
+      "Bash(rm -rf ~)",
+      "Bash(rm -rf ~/)",
+      "Bash(rm -rf ~/*)",
+      "Bash(rm -rf $HOME)",
+      "Bash(rm -rf $HOME/*)",
+      "Bash(git push --force*)",
+      "Bash(git push -f *)",
+      "Bash(git push * --force*)",
+      "Bash(git push * -f)",
+      "Bash(git push * -f *)",
+      "Bash(git push --mirror*)",
+      "Bash(git push origin main)",
+      "Bash(git push origin master)",
+      "Bash(git push origin HEAD:main)",
+      "Bash(git push origin HEAD:master)",
+      "Bash(git push -u origin main)",
+      "Bash(git push -u origin master)"
+    ]
+  },
+  "disableAllHooks": false,
+  "autoMemoryEnabled": false,
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__.*|Bash|Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 /etc/claude-code/line.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
