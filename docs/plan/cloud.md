@@ -309,14 +309,28 @@ The local clock skips cloud stones.
   claude.ai/code/routines as where to check, and then forgets the owed
   id or the record with no call to the cloud. Neither does anything
   while the switch off or the create it is about is still on its way.
-- **Closing a project switches nothing off.** Closing a project in
-  Horadric is not wanting its schedules gone. The close is not held up
-  by a question: a toast names what keeps running, with the count, the
-  labels and claude.ai/code/routines. What is armed, owed and unsure is
-  kept, so the project shows it again when it is opened. Until then
-  every tome's header lists the armed stones of projects that are not
-  open, each with "Switch off", which asks once and then goes the way
-  of any disarm, owed and tried again.
+- **Closing a project switches nothing off by itself.** Closing a
+  project in Horadric is not wanting its schedules gone, so the close
+  asks. Where the project has armed cloud stones, owed switch offs or
+  an arming record, the question before the close (the one that asks
+  about its running sessions, shown here even when none runs) says how
+  many schedules keep running in Claude's cloud after the close, and
+  their labels as "Armed", "Maybe armed" and "Disarmed and still on".
+  It offers to leave them running, to switch them off, or to cancel.
+  Leaving them running is the button Enter presses, and nothing is
+  switched off on any other answer. Switching off goes the way of any
+  disarm: an armed stone is disarmed and its schedule owed and tried
+  again until the cloud says it is off, an owed one is tried again,
+  and for a maybe armed one the cloud is listed to find what was made.
+  Nothing is forgotten either way: what is armed, owed and unsure is
+  kept, so the project shows it again when it is opened, and until
+  then every tome's header lists it, each armed stone with "Switch
+  off". The wording is `Left::asked` in `cloud_stones.rs`. The toast
+  that said this after the close is gone: "Close project" in the tile
+  menu is the one way a project is closed, and it always asks. A town
+  is not closed by it, only its sessions are ended. A project whose
+  tile goes with its last session is not closed either and is asked
+  nothing: its armed stones show in every tome's header.
 - **A cloud schedule keeps firing through a Warriv stop.** Stopping
   Warriv stops what runs on this PC. The cloud's schedules are the
   account's and fire until they are switched off.
@@ -376,10 +390,9 @@ The planner's recommendations. The human has not said yes to them.
   and "It was not armed" ask the cloud nothing. If the schedule is on
   after all, it fires with nothing here that says so, unless a list
   shows it as a stray.
-- **A closing project is told of by a toast, which goes by itself.**
-  A toast cannot yet stay until clicked, so what lasts is the list in
-  every tome's header. Asking before the close would be a change to
-  the project menu.
+- **Only a close by the menu asks about the cloud.** A project whose
+  tile goes with its last session leaves its schedules running with no
+  question, and what says so is the list in every tome's header.
 - **Every create, update and run rests on auto mode's review.** If
   that review says no, or the open question above is answered no,
   nothing is sent unattended.

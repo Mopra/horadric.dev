@@ -27,8 +27,10 @@
 //! - what only the human can know is taken on their word, asked once and
 //!   with no call: that they switched a schedule off themselves, or that
 //!   a stone was not armed;
-//! - closing a project switches nothing off. The human is told what keeps
-//!   running, and every tome's header lists it until they choose.
+//! - closing a project switches nothing off by itself. The human is asked
+//!   before the close, with what keeps running named, and leaving it
+//!   running is the answer Enter gives. Every tome's header lists it
+//!   until they choose.
 //!
 //! What calls the cloud runs on a thread, and what it found is heard on
 //! the errands' next tick, a second later at most.
@@ -561,31 +563,79 @@ pub(super) fn left(
     }
 }
 
+/// What the human is asked before a project that leaves something in the
+/// cloud is closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::app) struct Closing {
+    pub title: String,
+    pub text: String,
+    /// Leave running, switch off, cancel. The first is the one Enter
+    /// presses: a schedule is switched off only when the human picks it.
+    pub buttons: [String; 3],
+}
+
 impl Left {
-    /// What the human is told as the project closes, as title and text.
-    /// None when it leaves nothing in the cloud.
-    pub(super) fn told(&self, project: &str) -> Option<(String, String)> {
+    /// What the human is asked before the project closes. `ending` is the
+    /// question about its running sessions, None when none runs, so both
+    /// are one dialog and one answer. None when it leaves nothing in the
+    /// cloud.
+    pub(super) fn asked(&self, project: &str, ending: Option<&str>) -> Option<Closing> {
         let count = self.armed.len() + self.unsure.len() + self.owed.len();
-        let title = match count {
+        let (lead, them) = match count {
             0 => return None,
-            1 => format!("A cloud schedule of {project} keeps running"),
-            n => format!("{n} cloud schedules of {project} keep running"),
+            1 => (
+                format!("A cloud schedule of {project} keeps running"),
+                "it",
+            ),
+            n => (
+                format!("{n} cloud schedules of {project} keep running"),
+                "them",
+            ),
         };
-        let mut said = Vec::new();
+        let mut said: Vec<String> = ending.iter().map(|q| q.to_string()).collect();
+        said.push(format!(
+            "{lead} in Claude's cloud after the project is closed, under your Claude account, \
+             whether this PC is on or not."
+        ));
+        let mut which = Vec::new();
         if !self.armed.is_empty() {
-            said.push(format!("Armed: {}.", self.armed.join(", ")));
+            which.push(format!("Armed: {}.", self.armed.join(", ")));
         }
         if !self.unsure.is_empty() {
-            said.push(format!("Maybe armed: {}.", self.unsure.join(", ")));
+            which.push(format!("Maybe armed: {}.", self.unsure.join(", ")));
         }
         if !self.owed.is_empty() {
-            said.push(format!("Still on: {}.", self.owed.join(", ")));
+            which.push(format!(
+                "Disarmed and still on: {}.",
+                self.owed.join(", ")
+            ));
         }
-        said.push(format!(
-            "Closing the project switches nothing off. Right click any Runetome's header to \
-             switch them off, or look at {WEB}. Opened again, the project shows them."
-        ));
-        Some((title, said.join(" ")))
+        said.push(which.join("\n"));
+        let mut choice = format!(
+            "Left running, what is here stays in every Runetome's header and at {WEB}, and the \
+             project shows it when it is opened again. Switched off, each schedule shows as \
+             still on until the cloud says it is off, and is tried again if that fails."
+        );
+        if !self.unsure.is_empty() {
+            choice.push_str(
+                " For one that is maybe armed, the cloud is asked what was made, and that is \
+                 switched off.",
+            );
+        }
+        said.push(choice);
+        let verb = match ending {
+            Some(_) => "End",
+            None => "Close",
+        };
+        Some(Closing {
+            title: format!("Close {project}"),
+            text: said.join("\n\n"),
+            buttons: [
+                format!("{verb}, leave {them} running"),
+                format!("{verb} and switch {them} off"),
+                "Cancel".to_string(),
+            ],
+        })
     }
 }
 
@@ -1615,17 +1665,49 @@ impl App {
         self.redraw_tiles();
     }
 
-    /// Tells the human what the project with this key leaves in the cloud
-    /// as it closes. Nothing is switched off and nothing forgotten:
-    /// closing a project here is not wanting its schedules gone, so what
-    /// is armed, owed and unsure is kept, and shows again when the
-    /// project is opened.
-    pub(in crate::app) fn cloud_closing(&mut self, key: &str) {
+    /// What to ask before the project with this key is closed, None when
+    /// it leaves nothing in the cloud. Closing a project here is not
+    /// wanting its schedules gone, so nothing is switched off unless the
+    /// human picks that, and what is armed, owed and unsure is kept
+    /// either way.
+    pub(in crate::app) fn cloud_close_question(
+        &self,
+        key: &str,
+        ending: Option<&str>,
+    ) -> Option<Closing> {
         let state = &self.tome.cloud;
-        let left = left(key, &self.tome.errands, &state.records, &state.off);
-        if let Some((title, text)) = left.told(&project_name(key)) {
-            self.toasts.show(Kind::Waiting, &title, &text);
+        left(key, &self.tome.errands, &state.records, &state.off)
+            .asked(&project_name(key), ending)
+    }
+
+    /// Switches off what the project with this key leaves in the cloud,
+    /// the human's pick as they close it. Each goes the way it would from
+    /// its own menu: an armed stone is disarmed and its schedule owed
+    /// until the cloud says it is off, an owed one is tried again, and
+    /// for a maybe armed one the cloud is listed to find what was made.
+    /// Nothing is forgotten here, so the header lists what is still on.
+    pub(in crate::app) fn cloud_close_off(&mut self, key: &str) {
+        let here = format!("{key}\n");
+        let before = self.cloud_before();
+        (self.tome.errands).retain(|ck, a| a.trigger.is_none() || !ck.starts_with(&here));
+        self.cloud_disarmed(before);
+        let state = &mut self.tome.cloud;
+        let mut owed = Vec::new();
+        for o in state.off.iter_mut().filter(|o| o.key == key) {
+            // Asked for by the human, who is told how it went.
+            o.told = false;
+            owed.push(o.id.clone());
         }
+        let unsure: Vec<String> = (state.records.iter())
+            .filter(|r| r.key() == key)
+            .map(|r| r.label().to_string())
+            .collect();
+        self.cloud_try_off(&owed);
+        for label in unsure {
+            self.cloud_unsure_off(key, &label);
+        }
+        self.save();
+        self.redraw_tiles();
     }
 
     /// The armed cloud stones of projects with no tile, so no tome shows
@@ -2966,20 +3048,62 @@ mod tests {
         assert_eq!(p.armed, ["Daily", "Weekly"]);
         assert_eq!(p.unsure, ["Monthly"]);
         assert_eq!(p.owed, ["Old"]);
-        let (title, text) = p.told("widgets").unwrap();
-        assert_eq!(title, "4 cloud schedules of widgets keep running");
+        let end = "End all 2 running sessions in widgets?";
+        let asked = p.asked("widgets", Some(end)).unwrap();
+        assert_eq!(asked.title, "Close widgets");
         assert!(
-            text.starts_with("Armed: Daily, Weekly. Maybe armed: Monthly. Still on: Old. "),
-            "{text}"
+            asked.text.starts_with(
+                "End all 2 running sessions in widgets?\n\n4 cloud schedules of widgets keep \
+                 running in Claude's cloud after the project is closed"
+            ),
+            "{}",
+            asked.text
         );
-        assert!(text.contains("switches nothing off") && text.contains(WEB));
-        let (title, text) = left("q", &held, &[], &[]).told("gadgets").unwrap();
-        assert_eq!(title, "A cloud schedule of gadgets keeps running");
-        assert!(text.starts_with("Armed: Nightly. Closing"), "{text}");
-        // A project with nothing there closes without a word, and a key
-        // that another's begins with is not taken for it.
+        assert!(
+            asked.text.contains(
+                "\n\nArmed: Daily, Weekly.\nMaybe armed: Monthly.\nDisarmed and still on: Old.\n\n"
+            ),
+            "{}",
+            asked.text
+        );
+        assert!(asked.text.contains(WEB) && asked.text.contains("maybe armed, the cloud is asked"));
+        // Leaving them running comes first, where Enter lands.
+        assert_eq!(
+            asked.buttons,
+            [
+                "End, leave them running",
+                "End and switch them off",
+                "Cancel"
+            ]
+        );
+        // One schedule and no session to end: said of one, and nothing
+        // of a maybe armed stone it does not have.
+        let asked = left("q", &held, &[], &[]).asked("gadgets", None).unwrap();
+        assert!(
+            asked.text.starts_with(
+                "A cloud schedule of gadgets keeps running in Claude's cloud after the project \
+                 is closed"
+            ),
+            "{}",
+            asked.text
+        );
+        assert!(asked.text.contains("\n\nArmed: Nightly.\n\n"), "{}", asked.text);
+        assert!(!asked.text.contains("maybe armed"), "{}", asked.text);
+        assert_eq!(
+            asked.buttons,
+            [
+                "Close, leave it running",
+                "Close and switch it off",
+                "Cancel"
+            ]
+        );
+        // Only an owed switch off or only an arming record asks too.
+        assert!(left("q", &BTreeMap::new(), &[], &offs).asked("gadgets", None).is_some());
+        assert!(left("q", &BTreeMap::new(), &records, &[]).asked("gadgets", None).is_some());
+        // A project with nothing there closes without the question, and a
+        // key that another's begins with is not taken for it.
         assert_eq!(left("r", &held, &records, &offs), Left::default());
-        assert_eq!(Left::default().told("other"), None);
+        assert_eq!(Left::default().asked("other", Some(end)), None);
         let long = armed(&[("pp\nDaily", Some("trig_1"), 100)]);
         assert_eq!(left("p", &long, &[], &[]), Left::default());
     }

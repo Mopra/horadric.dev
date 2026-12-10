@@ -1839,7 +1839,7 @@ fn tray_menu(hwnd: HWND) {
         },
         Some(Choice::ForgetNode(name)) => far::forget_node(&name),
         Some(Choice::EndAll) => {
-            if confirm_end(None) {
+            if confirm_end(None, false).is_some() {
                 with_app(|app| app.end_all(None));
             }
         }
@@ -3162,9 +3162,16 @@ fn project_menu(key: &str) {
         _ => {}
     }
     let ending = matches!(picked, Some(START_OVER | END_ALL | CLOSE));
-    if ending && !confirm_end(Some(key)) {
-        return;
-    }
+    // A town is not closed by Close, only its sessions are ended, so it
+    // leaves nothing behind to ask about.
+    let closing = picked == Some(CLOSE) && !town::is(key);
+    let cloud_off = match ending {
+        true => match confirm_end(Some(key), closing) {
+            Some(off) => off,
+            None => return,
+        },
+        false => false,
+    };
     with_app(|app| match picked {
         Some(ADD) => {
             if let Some(dir) = app.project_dir(key) {
@@ -3189,7 +3196,14 @@ fn project_menu(key: &str) {
         Some(START_BATCH) => app.add_sessions(key, BATCH),
         Some(START_OVER) => app.start_over(key, BATCH),
         Some(END_ALL) => app.end_all(Some(key)),
-        Some(CLOSE) => app.close_project(key),
+        Some(CLOSE) => {
+            // Before the close, while the project still has its folder
+            // for the calls to be made from.
+            if cloud_off {
+                app.cloud_close_off(key);
+            }
+            app.close_project(key);
+        }
         Some(HIDE_TOWN) => app.hide_town(key, true),
         Some(SHELL) => app.open_shell(key),
         Some(i) if (REOPEN..REOPEN_END).contains(&i) => {
@@ -3865,10 +3879,35 @@ fn cast_out(id: &str) {
     crate::brothers::cast_out(id);
 }
 
-fn confirm_end(key: Option<&str>) -> bool {
+/// Asks before sessions are ended, in one project or in all of them. None
+/// when the human says no. With `closing` the project is closed as well,
+/// and what it leaves running in Claude's cloud is part of the question:
+/// then the answer says whether those schedules are switched off, which
+/// happens on that pick alone.
+fn confirm_end(key: Option<&str>, closing: bool) -> Option<bool> {
     let (live, working) = with_app(|app| app.running_in(key)).unwrap_or((0, 0));
     let project = key.map(project_name);
-    match end_question(project.as_deref(), live, working) {
+    let question = end_question(project.as_deref(), live, working);
+    let cloud = key.filter(|_| closing).and_then(|k| {
+        with_app(|app| app.cloud_close_question(k, question.as_deref())).flatten()
+    });
+    if let Some(c) = cloud {
+        let buttons: Vec<&str> = c.buttons.iter().map(String::as_str).collect();
+        let pressed = ask(&Dialog {
+            tone: Tone::Warning,
+            title: &c.title,
+            text: &c.text,
+            buttons: &buttons,
+            default: 0,
+            check: None,
+        });
+        return match pressed {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        };
+    }
+    let go = match question {
         Some(q) => {
             let title = match live {
                 1 => "End session",
@@ -3885,7 +3924,8 @@ fn confirm_end(key: Option<&str>) -> bool {
             pressed == Some(0)
         }
         None => true,
-    }
+    };
+    go.then_some(false)
 }
 
 /// What to ask before ending `live` running sessions, `working` of them mid
@@ -7623,8 +7663,6 @@ impl App {
         // they would be back with the brother's next list.
         self.far_hide_in(key);
         self.end_all(Some(key));
-        // Last, so nothing said of the sessions that ended stands over it.
-        self.cloud_closing(key);
     }
 
     /// Paints the project in another colour: its cluster, and the stage
