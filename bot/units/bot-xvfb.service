@@ -1,0 +1,12 @@
+[Unit]
+Description=The bot's display (Xvfb)
+
+[Service]
+# The cookie keeps other local users off the display: without it anyone
+# on the box could watch and type into the bot's browser.
+ExecStart=/usr/bin/Xvfb :99 -screen 0 1280x800x24 -nolisten tcp -auth %h/.config/bot-view/Xauthority
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

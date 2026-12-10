@@ -1,0 +1,36 @@
+# The wall between the bot and the other services of its machine.
+#
+# The bot is an agent that runs commands, so it must not reach the loopback
+# ports of whatever else lives on the box (a web server's admin API, another
+# service's control port). It still needs its own loopback, so the rule is:
+# from the user `bot`, to loopback or to any address of this host, only the
+# bot's own port range and DNS get through.
+#
+# Loaded by horadric-bot-wall.service. This file owns one table and nothing
+# else: the two lines below make the load replace that table alone, so no
+# other table is ever flushed.
+
+table inet horadric_bot
+delete table inet horadric_bot
+
+# Everything the bot listens on must be placed in this range.
+define bot_ports = 43100-43199
+
+table inet horadric_bot {
+	chain output {
+		type filter hook output priority filter; policy accept;
+		meta skuid != bot accept
+		oifname "lo" jump own_host
+		fib daddr type local jump own_host
+	}
+
+	chain own_host {
+		# Answers from the bot's own listeners, to whoever was let in.
+		ct state established,related accept
+		meta l4proto { tcp, udp } th dport 53 accept
+		meta l4proto { tcp, udp } th dport $bot_ports accept
+		# A reset, not a drop, so a blocked call fails at once.
+		meta l4proto tcp reject with tcp reset
+		reject
+	}
+}

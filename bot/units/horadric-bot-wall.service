@@ -1,0 +1,17 @@
+[Unit]
+Description=The wall between the Horadric bot and the machine's local services
+# Up before any user manager starts, so the bot never runs without it.
+Before=systemd-user-sessions.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Adds one table and deletes one table. It is not nftables.service and
+# never loads or flushes a whole ruleset.
+ExecStart=/usr/sbin/nft -f /etc/horadric-bot/wall.nft
+ExecReload=/usr/sbin/nft -f /etc/horadric-bot/wall.nft
+ExecStop=/usr/sbin/nft delete table inet horadric_bot
+
+[Install]
+WantedBy=multi-user.target

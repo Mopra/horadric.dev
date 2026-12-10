@@ -1,0 +1,16 @@
+# Ubuntu 24.04 keeps unprivileged user namespaces from programs that have
+# no AppArmor profile, and Chromium's sandbox is built on them. This
+# profile allows everything, like the stock `chrome` profile beside it,
+# and exists only to give the bot's Chromium a name that may use them.
+# The other way out is running the browser without its sandbox, which the
+# bot never does.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile horadric-bot-chromium /home/bot/.cache/ms-playwright/chromium-*/chrome-linux*/chrome flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides. See local/README for details.
+  include if exists <local/horadric-bot-chromium>
+}

@@ -1,0 +1,12 @@
+[Unit]
+Description=The view of the bot's display in a web page (noVNC, loopback only)
+Requires=bot-vnc.service
+After=bot-vnc.service
+
+[Service]
+ExecStart=/usr/bin/websockify --web /usr/share/novnc 127.0.0.1:43121 127.0.0.1:43120
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
