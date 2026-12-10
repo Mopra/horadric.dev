@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::bot;
 use crate::brotherhood::{gate, HEARTBEAT_SECS, VIEW_ONLY};
 use crate::folio::wire::{self, Act};
 use crate::portal::{
@@ -235,7 +236,38 @@ pub trait Serve {
     fn keeping(&mut self, _who: &str, _msg: &Value) -> Option<Job> {
         None
     }
+
+    /// The `tasks` message of a machine that takes tasks, a bot (see
+    /// `crate::bot`), and None on every other. This alone says whether
+    /// the machine is one: Some puts `"bot":1` in its hello and sends
+    /// each viewer the tasks, so a machine cannot say it is a bot and
+    /// show none, nor show tasks it would not take.
+    fn tasks(&self) -> Option<bot::Tasks> {
+        None
+    }
+    /// A controller's `task` from `by`. Answers what `tasked` says, the
+    /// same for an intent taken before, or why it is not taken.
+    fn task(&mut self, _ask: &bot::Ask, _by: &str) -> Result<bot::Tasked, String> {
+        Err(NOT_A_BOT.to_string())
+    }
+    /// A controller's `task_say` from `by`: more words for a task whose
+    /// turn ended.
+    fn task_say(&mut self, _ask: &bot::SayAsk, _by: &str) -> Result<bot::Tasked, String> {
+        Err(NOT_A_BOT.to_string())
+    }
+    /// A controller's `task_stop` from `by`.
+    fn task_stop(&mut self, _ask: &bot::StopAsk, _by: &str) -> Result<bot::Tasked, String> {
+        Err(NOT_A_BOT.to_string())
+    }
+    /// A controller's `bot_hold` from `by`. What it changed is told by
+    /// the `tasks` that follows.
+    fn bot_hold(&mut self, _on: bool, _by: &str) -> Result<(), String> {
+        Err(NOT_A_BOT.to_string())
+    }
 }
+
+/// What a machine that is not a bot answers whatever is asked of one.
+pub const NOT_A_BOT: &str = "This machine takes no tasks.";
 
 /// What a server sends: messages now, and jobs whose answers go later.
 #[derive(Default)]
@@ -355,6 +387,8 @@ struct Asked {
     handed: Vec<(String, Value)>,
     /// A brother's `keep` and `takeover`: channel, who, the message.
     keeping: Vec<(u32, String, Value)>,
+    /// What a controller sent the bot: channel, who, the message.
+    bot: Vec<(u32, String, bot::Heard)>,
 }
 
 /// Every connection one machine serves, and what was sent them.
@@ -365,6 +399,8 @@ pub struct Server {
     /// The session list last sent, so an unchanged one is not sent again.
     sent: Option<u64>,
     projects_sent: Option<u64>,
+    /// The bot's tasks last sent, None on a machine that is not one.
+    tasks_sent: Option<u64>,
     /// The sessions waiting at the last look, None before the first, so
     /// sessions already waiting when serving began push nothing.
     waiting: Option<HashSet<String>>,
@@ -617,6 +653,13 @@ impl Server {
             "keep" | "takeover" if c.kind == Kind::Brother => {
                 asked.keeping.push((ch, c.who.clone(), msg.clone()));
             }
+            // One with a field missing reads as nothing and is dropped,
+            // as any message this machine does not know.
+            "task" | "task_say" | "task_stop" | "bot_hold" => {
+                if let Some(heard) = bot::Heard::read(msg) {
+                    asked.bot.push((ch, c.who.clone(), heard));
+                }
+            }
             "entries" if c.kind == Kind::Brother => {
                 if let (false, Some(b64)) = (msg["project"].is_null(), text("b64")) {
                     asked
@@ -718,6 +761,13 @@ impl Server {
                     ch,
                     json!({"t": "error", "for": "handoff", "id": id, "text": e}),
                 );
+            }
+        }
+        // Before the lists are looked at below, so the `tasks` that
+        // follows an answer already shows what it changed.
+        for (ch, who, heard) in &asked.bot {
+            if let Some(reply) = bot_answer(serve, who, heard) {
+                out.send(*ch, reply);
             }
         }
         for (ch, who, msg) in &asked.handing {
@@ -844,6 +894,7 @@ impl Server {
         };
         let usage = if brothers { serve.usage() } else { None };
         let state = serve.state();
+        let tasks = serve.tasks().map(|t| bot::Told::Tasks(t).message());
         for &ch in hellos {
             let Some(c) = self.clients.get_mut(&ch) else {
                 continue;
@@ -860,10 +911,16 @@ impl Server {
             if c.folio > 0 {
                 hello["folio"] = json!(c.folio);
             }
+            if tasks.is_some() {
+                bot::hello(&mut hello);
+            }
             serve.hello(&mut hello);
             out.send(ch, hello);
             out.send(ch, list.clone());
             out.send(ch, projects.clone());
+            if let Some(tasks) = &tasks {
+                out.send(ch, tasks.clone());
+            }
             if c.kind == Kind::Brother {
                 if !roster.is_empty() {
                     c.roster_sent = Some(fingerprint(&Value::Array(roster.clone())));
@@ -883,6 +940,11 @@ impl Server {
         }
         self.sent = Some(fingerprint(&list));
         self.projects_sent = Some(fingerprint(&projects));
+        // Only what the others have heard too counts as sent: a change
+        // since the last look still goes to them at the next.
+        if let Some(tasks) = tasks.filter(|_| self.tasks_sent.is_none()) {
+            self.tasks_sent = Some(fingerprint(&tasks));
+        }
         // A brother just heard the state, so the heartbeat counts from
         // now; a change the others have not heard still goes to them.
         if brothers && self.told.is_none_or(|(was, _)| was == state) {
@@ -985,6 +1047,16 @@ impl Server {
                 self.lore_again(serve, out);
             }
             self.projects_sent = Some(print);
+        }
+        if let Some(tasks) = serve.tasks().filter(|_| !greeted.is_empty()) {
+            let tasks = bot::Told::Tasks(tasks).message();
+            let print = fingerprint(&tasks);
+            if self.tasks_sent != Some(print) {
+                for &ch in &greeted {
+                    out.send(ch, tasks.clone());
+                }
+                self.tasks_sent = Some(print);
+            }
         }
         let edge = self
             .waiting
@@ -1238,6 +1310,25 @@ pub fn lore_message(project: &Value, have: &Value) -> Value {
     json!({"t": "lore", "project": project, "have": have})
 }
 
+/// Carries out what a controller sent the bot and answers it: `tasked`,
+/// or an `error` naming the message and the intent it was about. A hold
+/// that was taken has no answer of its own.
+fn bot_answer(serve: &mut impl Serve, who: &str, heard: &bot::Heard) -> Option<Value> {
+    let (intent, result) = match heard {
+        bot::Heard::Task(ask) => (ask.intent.as_str(), serve.task(ask, who)),
+        bot::Heard::TaskSay(ask) => (ask.intent.as_str(), serve.task_say(ask, who)),
+        bot::Heard::TaskStop(ask) => (ask.intent.as_str(), serve.task_stop(ask, who)),
+        bot::Heard::BotHold(ask) => match serve.bot_hold(ask.on, who) {
+            Ok(()) => return None,
+            Err(why) => ("", Err(why)),
+        },
+    };
+    Some(match result {
+        Ok(tasked) => bot::Told::Tasked(tasked).message(),
+        Err(why) => bot::refused_message(heard.word(), intent, &why),
+    })
+}
+
 /// Whether the state goes to the brothers now: when it changed, and
 /// otherwise every [`HEARTBEAT_SECS`], so silence means a brother is gone.
 pub fn heartbeat_due(told: Option<(&str, Instant)>, state: &str, now: Instant) -> bool {
@@ -1282,6 +1373,39 @@ mod tests {
         acted: Vec<(String, Act)>,
         /// `s1` is paused too.
         s1_paused: bool,
+        /// The ledger of a machine that takes tasks, None on one that
+        /// does not.
+        bot: Option<bot::Ledger>,
+        /// The intents whose sessions were launched.
+        launched: Vec<String>,
+    }
+
+    impl Fake {
+        /// A machine that takes tasks, with a home.
+        fn bot() -> Fake {
+            Fake {
+                bot: Some(bot::Ledger {
+                    home: "/home/bot".into(),
+                    ..bot::Ledger::default()
+                }),
+                ..Fake::default()
+            }
+        }
+
+        /// Keeps the ledger a call of the bot's answered with, and counts
+        /// its launches.
+        fn kept<T>(
+            &mut self,
+            (ledger, answer, effects): (bot::Ledger, Result<T, bot::Refused>, Vec<bot::Effect>),
+        ) -> Result<T, String> {
+            self.bot = Some(ledger);
+            for e in effects {
+                if let bot::Effect::Launch { intent, .. } = e {
+                    self.launched.push(intent);
+                }
+            }
+            answer.map_err(bot::Refused::why)
+        }
     }
 
     impl Serve for Fake {
@@ -1432,6 +1556,30 @@ mod tests {
                     .to_vec(),
                 )
             })
+        }
+        fn tasks(&self) -> Option<bot::Tasks> {
+            self.bot.as_ref().map(bot::Ledger::tasks)
+        }
+        fn task(&mut self, ask: &bot::Ask, by: &str) -> Result<bot::Tasked, String> {
+            let ledger = self.bot.clone().ok_or(NOT_A_BOT)?;
+            self.kept(bot::take(ledger, ask, by, &[], 7))
+        }
+        fn task_say(&mut self, ask: &bot::SayAsk, by: &str) -> Result<bot::Tasked, String> {
+            let ledger = self.bot.clone().ok_or(NOT_A_BOT)?;
+            self.kept(bot::say(ledger, ask, by, 7))
+        }
+        fn task_stop(&mut self, ask: &bot::StopAsk, by: &str) -> Result<bot::Tasked, String> {
+            let ledger = self.bot.clone().ok_or(NOT_A_BOT)?;
+            self.kept(bot::halt(ledger, ask, by, 7))
+        }
+        fn bot_hold(&mut self, on: bool, by: &str) -> Result<(), String> {
+            let ledger = self.bot.clone().ok_or(NOT_A_BOT)?;
+            let event = bot::Event::Hold {
+                on,
+                by: by.to_string(),
+            };
+            self.bot = Some(bot::step(ledger, &event, 7).0);
+            Ok(())
         }
         fn keeping(&mut self, who: &str, msg: &Value) -> Option<Job> {
             self.kept.push((who.into(), msg.clone()));
@@ -2264,5 +2412,124 @@ mod tests {
             &json!({"t": "error", "id": "s1", "for": "folio_send", "text": wire::BAD_IMAGE})
         );
         assert_eq!(serve.acted.len(), 1);
+    }
+
+    /// What a controller may send a bot, one of each.
+    fn bot_messages() -> [Value; 4] {
+        [
+            json!({"t": "task", "intent": "i1", "prompt": "Find a dentist"}),
+            json!({"t": "task_say", "intent": "i1", "text": "Go on"}),
+            json!({"t": "task_stop", "intent": "i1"}),
+            json!({"t": "bot_hold", "on": true}),
+        ]
+    }
+
+    #[test]
+    fn a_view_only_link_is_refused_all_the_bot_takes() {
+        let mut serve = Fake::bot();
+        let (mut server, msgs) = greeted(&mut serve, "viewer", json!({"t": "hello", "v": 3}));
+        // It still hears that this is a bot, and its tasks.
+        assert_eq!(msgs[0]["bot"], 1);
+        assert_eq!(of(&msgs, "tasks").len(), 1);
+        let before = serve.bot.clone();
+        for (n, mut msg) in bot_messages().into_iter().enumerate() {
+            let t = msg["t"].clone();
+            msg["s"] = json!("S");
+            msg["n"] = json!(n + 1);
+            let now = server.heard(1, "viewer", &msg, 0, || unreachable!());
+            assert_eq!(now, vec![json!({"t": "error", "text": "view only", "for": t})]);
+            assert!(sent(server.answer(&mut serve, 0)).is_empty(), "{t}");
+        }
+        assert!(serve.launched.is_empty());
+        assert_eq!(serve.bot, before);
+    }
+
+    #[test]
+    fn an_intent_sent_twice_starts_one_session_and_answers_the_same() {
+        let mut serve = Fake::bot();
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        let task = json!({"t": "task", "intent": "i1", "project": "/p", "prompt": "Fix it"});
+        let first = say(&mut server, &mut serve, 1, task.clone(), 0);
+        let tasked = json!({"t": "tasked", "intent": "i1", "id": "", "kind": "branch",
+            "branch": "bot/fix-it"});
+        assert_eq!(of(&first, "tasked"), [&tasked]);
+        let again = say(&mut server, &mut serve, 2, task, 0);
+        assert_eq!(of(&again, "tasked"), [&tasked]);
+        assert_eq!(serve.launched, ["i1"]);
+        // It is taken as from whoever the transport says sent it.
+        assert_eq!(serve.bot.as_ref().unwrap().tasks[0].by, "phone");
+        // One with no prompt reads as nothing: no answer, no task.
+        let bare = json!({"t": "task", "intent": "i2"});
+        assert!(say(&mut server, &mut serve, 3, bare, 0).is_empty());
+        assert_eq!(serve.bot.as_ref().unwrap().tasks.len(), 1);
+    }
+
+    #[test]
+    fn the_bot_answers_what_is_said_stopped_and_held() {
+        let mut serve = Fake::bot();
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        let [task, more, stop, hold] = bot_messages();
+        let msgs = say(&mut server, &mut serve, 1, task, 0);
+        assert_eq!(of(&msgs, "tasked")[0]["kind"], "files");
+        // Its turn has not ended, so more words are refused by intent.
+        let msgs = say(&mut server, &mut serve, 2, more, 0);
+        assert_eq!(
+            of(&msgs, "error"),
+            [&bot::refused_message("task_say", "i1", &bot::Refused::AtWork.why())]
+        );
+        let msgs = say(&mut server, &mut serve, 3, stop, 0);
+        assert_eq!(of(&msgs, "tasked")[0]["intent"], "i1");
+        assert!(serve.bot.as_ref().unwrap().tasks[0].halt);
+        // A hold has no answer of its own: the tasks that follow say it.
+        let msgs = say(&mut server, &mut serve, 4, hold, 0);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!((&msgs[0]["t"], &msgs[0]["hold"]), (&json!("tasks"), &json!(true)));
+    }
+
+    #[test]
+    fn tasks_go_out_after_hello_and_only_when_they_change() {
+        let mut serve = Fake::bot();
+        let (mut server, msgs) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        let empty = json!({"t": "tasks", "hold": false, "usage": false, "list": []});
+        assert_eq!(of(&msgs, "tasks"), [&empty]);
+        for _ in 0..3 {
+            assert!(of(&sent(server.answer(&mut serve, 0)), "tasks").is_empty());
+        }
+        let task = json!({"t": "task", "intent": "i1", "prompt": "Find a dentist"});
+        let msgs = say(&mut server, &mut serve, 1, task, 0);
+        // The answer first, then the list that shows it.
+        let kinds: Vec<&str> = msgs.iter().filter_map(|m| m["t"].as_str()).collect();
+        assert_eq!(kinds, ["tasked", "tasks"]);
+        assert_eq!(msgs[1]["list"][0]["state"], "starting");
+        assert_eq!(msgs[1]["list"][0]["project"], "");
+        assert!(of(&sent(server.answer(&mut serve, 0)), "tasks").is_empty());
+        // A second viewer hears them at its hello, the first not again.
+        server.open(2);
+        server.heard(2, "viewer", &json!({"t": "hello", "v": 3}), 0, || "V".into());
+        let out = server.answer(&mut serve, 0);
+        let to: Vec<u32> = out
+            .msgs
+            .iter()
+            .filter(|(_, m)| m["t"] == "tasks")
+            .map(|(ch, _)| *ch)
+            .collect();
+        assert_eq!(to, [2]);
+    }
+
+    #[test]
+    fn a_machine_that_is_no_bot_says_so_and_takes_no_task() {
+        let mut serve = Fake::default();
+        let (mut server, msgs) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        assert!(msgs[0].get("bot").is_none());
+        assert!(of(&msgs, "tasks").is_empty());
+        for (n, msg) in bot_messages().into_iter().enumerate() {
+            let t = msg["t"].clone();
+            let msgs = say(&mut server, &mut serve, n as u64 + 1, msg, 0);
+            assert_eq!(msgs.len(), 1, "{t}");
+            assert_eq!(msgs[0]["t"], "error");
+            assert_eq!(msgs[0]["for"], t);
+            assert_eq!(msgs[0]["text"], NOT_A_BOT);
+        }
+        assert!(serve.launched.is_empty());
     }
 }
