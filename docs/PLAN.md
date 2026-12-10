@@ -68,6 +68,7 @@ one. The registry is an `Arc<Mutex<Registry>>`, each console's grid an
 - [Remote screen](plan/remote-screen.md): built, a remote Windows machine's desktop watched and driven in the browser pane through an SSH tunnel, each destination allowed by the human once per project; left: the human's test against a real remote.
 - [GPU light](plan/gpu-light.md): steps 1 to 7 built, steps 1 and 2 approved; left: the human's look at steps 3 to 7, measuring the UI thread cost again, and a remote desktop run.
 - [The cloud](plan/cloud.md): work that runs while the PC is off, decided 2026-12-09. A quest marked `Runs: cloud` is sent to Claude's cloud, and a tome stone with `"cloud": true` is a schedule there; both are one trigger, and a result is a `claude/` branch to review, never landed by itself. Nothing built; the working answers are not yet confirmed by the human.
+- [The bot](plan/bot.md): an always-on Horadric on the human's Linux VPS, asked for 2026-12-10. Built on the existing node: it takes tasks from the PC and the phone, pushes to the phone itself with the PC off, runs `Runs: bot` quests and stones with `"bot": true`, and delivers a `bot/` branch to review, never landed by itself. It reopens the cloud plan's premise that the PC is the only machine; cloud quests stay. The contract and `bot.rs` are in progress, nothing else is started, and five questions wait on the human.
 ## Reference
 
 Specifications of built parts that the code follows. Where one and the

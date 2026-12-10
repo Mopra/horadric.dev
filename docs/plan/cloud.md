@@ -3,7 +3,9 @@
 Decided by the human on 2026-12-09. Their PC is their only machine, so
 when it is off only Claude's cloud is awake. They want two things: to
 send a task to the cloud that runs whatever the PC's state, and a place
-to schedule things such as daily security checks and PR reviews.
+to schedule things such as daily security checks and PR reviews. Since
+2026-12-10 a bot on their VPS is planned, see [the bot](bot.md); cloud
+quests stay as they are.
 
 The core logic, the stones, the helper, the CLI, the runner branch, the
 quest UI and the tome UI are built, see the steps at the end. The human
