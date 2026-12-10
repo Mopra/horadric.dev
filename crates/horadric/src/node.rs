@@ -26,12 +26,16 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use horadric_core::bot;
 use horadric_core::node::{self as framing, Decoder, PREAMBLE};
-use horadric_core::serving::{answers, Job, Out, Running, Serve, Server, LOOK_EVERY};
+use horadric_core::serving::{
+    answers, Job, Out, Running, Serve, Server, LOOK_EVERY, NOT_A_BOT,
+};
+use horadric_core::worktree::Worktree;
 use horadric_core::{session_id, Agent, Phase, Registry, Session};
 use horadric_hooks::listener::{self, Command as Asked, NewSession, Tagged};
 use horadric_hooks::{OWNER_ENV, SESSION_ENV};
@@ -42,6 +46,7 @@ use horadric_pty::pipe::Pipe;
 use horadric_pty::wire::{job_name, pipe_name, pipe_prefix, Message, Ring};
 use serde_json::{json, Value};
 
+use crate::node_bot;
 use crate::node_state;
 use crate::node_wire as wire;
 
@@ -82,7 +87,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(2);
 /// How a node's commands are written, for a word it does not know.
 const USAGE: &str = "usage: horadric node [install | --stdio | signin [--to <name>] | signout | \
                      let-in | brothers | cast-out <name> | leave | view-only <name> [on|off] | \
-                     keeper [<name>|none] [--auto|--no-auto]]";
+                     keeper [<name>|none] [--auto|--no-auto] | bot [on|off|task]]";
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let rest = args.get(1..).unwrap_or_default();
@@ -98,6 +103,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some("leave") => control::leave_command(),
         Some("view-only") => control::view_only_command(rest),
         Some("keeper") => control::keeper_command(rest),
+        Some("bot") => bot_command(rest),
         Some(other) => Err(format!("unknown `node {other}`\n{USAGE}")),
     }
 }
@@ -145,6 +151,15 @@ struct Hosted {
 }
 
 type Shared = Arc<Mutex<Node>>;
+
+/// The bot, on a node told to be one (`horadric node bot on`). Set once
+/// as the node starts and never on any other, so whatever asks finds
+/// none there and the node takes no task.
+static BOT: OnceLock<node_bot::Bot> = OnceLock::new();
+
+fn the_bot() -> Result<&'static node_bot::Bot, String> {
+    BOT.get().ok_or_else(|| NOT_A_BOT.to_string())
+}
 
 /// A thread that panicked holding the lock leaves the state as it was,
 /// which is still better than a node that stops serving.
@@ -356,16 +371,38 @@ impl Serve for Machine {
 
     /// Ends the session's program and forgets it, as closing its tile does.
     fn stop(&mut self, id: &str) -> Result<(), String> {
-        let mut n = lock(&self.node);
-        if let Some(h) = n.hosted.remove(id) {
-            h.remote.kill();
+        end_session(&self.node, id)?;
+        // A task's session ended by its human, not by the bot.
+        if let Some(bot) = BOT.get() {
+            bot.gone(id, true);
         }
-        n.registry.remove(id).ok_or("no such session here")?;
-        n.args.remove(id);
-        n.dirty = true;
-        drop(n);
-        keeping::ended(id);
         Ok(())
+    }
+
+    fn reply(&self, id: &str) -> Option<String> {
+        session_told(&self.node, id)
+            .as_ref()
+            .and_then(node_bot::last_reply)
+    }
+
+    fn tasks(&self) -> Option<bot::Tasks> {
+        BOT.get().map(node_bot::Bot::tasks)
+    }
+
+    fn task(&mut self, ask: &bot::Ask, by: &str) -> Result<bot::Tasked, String> {
+        the_bot()?.task(ask, &self.shown(by))
+    }
+
+    fn task_say(&mut self, ask: &bot::SayAsk, by: &str) -> Result<bot::Tasked, String> {
+        the_bot()?.say(ask, &self.shown(by))
+    }
+
+    fn task_stop(&mut self, ask: &bot::StopAsk, by: &str) -> Result<bot::Tasked, String> {
+        the_bot()?.stop(ask, &self.shown(by))
+    }
+
+    fn bot_hold(&mut self, on: bool, by: &str) -> Result<(), String> {
+        the_bot()?.hold(on, &self.shown(by))
     }
 
     fn handoff(&mut self, id: &str, to: &str) -> Result<(), String> {
@@ -454,6 +491,82 @@ fn project_dirs(node: &Shared) -> Vec<String> {
         })
         .chain(n.recent.iter().cloned())
         .collect()
+}
+
+/// Ends a session's program and forgets the session, as closing its tile
+/// does.
+fn end_session(node: &Shared, id: &str) -> Result<(), String> {
+    let mut n = lock(node);
+    if let Some(h) = n.hosted.remove(id) {
+        h.remote.kill();
+    }
+    n.registry.remove(id).ok_or("no such session here")?;
+    n.args.remove(id);
+    n.dirty = true;
+    drop(n);
+    keeping::ended(id);
+    Ok(())
+}
+
+/// What is known of a session for its last reply.
+fn session_told(node: &Shared, id: &str) -> Option<node_bot::Told> {
+    let n = lock(node);
+    let s = n.registry.get(id)?;
+    Some(node_bot::Told {
+        cwd: s.cwd.clone(),
+        conversation: s.claude_session_id.clone(),
+        last_turn: s.last_turn.clone(),
+    })
+}
+
+/// This node, as the bot needs it.
+struct BotHost {
+    node: Shared,
+}
+
+impl node_bot::Host for BotHost {
+    fn start(&self, start: node_bot::Start) -> Result<String, String> {
+        let asked = NewSession {
+            name: Some(start.name),
+            cwd: start.cwd.to_string_lossy().into_owned(),
+            args: start.args,
+        };
+        start_in(&self.node, asked, start.tree)
+    }
+
+    fn type_in(&self, session: &str, bytes: &[u8]) -> bool {
+        match lock(&self.node).hosted.get(session) {
+            Some(h) => {
+                h.remote.write(bytes.to_vec());
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn end(&self, session: &str) {
+        // Gone already is as good as ended.
+        let _ = end_session(&self.node, session);
+    }
+
+    fn live(&self) -> Vec<String> {
+        lock(&self.node).hosted.keys().cloned().collect()
+    }
+
+    fn offers(&self) -> node_bot::Offers {
+        node_bot::Offers {
+            projects: project_dirs(&self.node),
+            roots: folder_roots(&self.node),
+        }
+    }
+
+    fn session(&self, id: &str) -> Option<node_bot::Told> {
+        session_told(&self.node, id)
+    }
+
+    fn flags(&self) -> bool {
+        agent_program().is_some_and(|p| wire::is_claude(&p))
+    }
 }
 
 /// Where a session may start or a project be made: home and the parents
@@ -585,6 +698,9 @@ fn serve() -> Result<(), String> {
             }
         }
     }
+    // After the hosts are attached: the bot's ledger is told at once
+    // which of its sessions lived through the restart.
+    start_bot(&node);
     let (events, heard) = mpsc::channel::<Event>();
     {
         let events = events.clone();
@@ -672,14 +788,47 @@ fn serve() -> Result<(), String> {
         if t.event.hook_event_name == "Stop" && t.event.agent_id.is_none() {
             keeping::turn_ended(&t.horadric_id, &t.event.transcript_path);
         }
+        // A task's session is the bot's to follow too, by the same hooks.
+        let bot = BOT.get().filter(|b| b.about(&t.horadric_id));
         let mut n = lock(&node);
+        let before = phase_of(&n, &t.horadric_id);
         if n.registry
             .apply(&t.horadric_id, &t.event, SystemTime::now())
         {
             n.dirty = true;
         }
+        let after = phase_of(&n, &t.horadric_id);
+        drop(n);
+        if let (Some(bot), Some(after)) = (bot, after) {
+            if let Some(heard) = node_bot::heard(&t.event, before.as_ref(), &after) {
+                bot.hear(&t.horadric_id, heard);
+            }
+        }
     }
     Err("the hook listener stopped".into())
+}
+
+fn phase_of(n: &Node, id: &str) -> Option<Phase> {
+    n.registry.get(id).map(|s| s.phase.clone())
+}
+
+/// Makes this node a bot if it was told to be one, see
+/// [`node_bot::switch`].
+fn start_bot(node: &Shared) {
+    let (Some(dir), Some(home)) = (horadric_hooks::state_dir(), horadric_hooks::home()) else {
+        return;
+    };
+    let Some(home) = node_bot::switch(&dir, &node_bot::default_home(&home)) else {
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(&home) {
+        eprintln!("horadric node: bot: cannot make its home {home}: {e}");
+    }
+    eprintln!("horadric node: this node is a bot, its home is {home}");
+    let host = BotHost {
+        node: Arc::clone(node),
+    };
+    let _ = BOT.set(node_bot::Bot::start(Box::new(host), dir, home));
 }
 
 /// Goes on SIGTERM, as systemd stops the node: a round of serving first
@@ -705,6 +854,12 @@ fn leave_on_term(node: &Shared) {
 /// Starts a session in a host of its own, as `horadric new` or a viewer's
 /// `start` asked. Answers its id.
 fn start(node: &Shared, asked: NewSession) -> Result<String, String> {
+    start_in(node, asked, None)
+}
+
+/// [`start`], for a session whose folder is the worktree `tree`, kept
+/// with it as a session's own worktree is.
+fn start_in(node: &Shared, asked: NewSession, tree: Option<Worktree>) -> Result<String, String> {
     let cwd = PathBuf::from(&asked.cwd);
     if !cwd.is_dir() {
         return Err(format!("{} is not a folder here", asked.cwd));
@@ -731,10 +886,13 @@ fn start(node: &Shared, asked: NewSession) -> Result<String, String> {
     let attached = launch(&id, cwd, asked.args.clone())?;
     {
         let mut n = lock(node);
-        let s = Session::new(&id, asked.name.unwrap_or(base), asked.cwd.clone());
+        let mut s = Session::new(&id, asked.name.unwrap_or(base), asked.cwd.clone());
+        // The project worked in is the checkout, not its worktree.
+        let project = tree.as_ref().map_or(&asked.cwd, |t| &t.main).clone();
+        s.worktree = tree;
         n.registry.add(s);
         n.args.insert(id.clone(), asked.args);
-        n.recent = node_state::with_recent(&n.recent, &asked.cwd);
+        n.recent = node_state::with_recent(&n.recent, &project);
         n.dirty = true;
     }
     hold(node, id.clone(), attached);
@@ -903,6 +1061,11 @@ fn hold(node: &Shared, id: String, attached: Attached) {
             };
         }
         n.dirty = true;
+        drop(n);
+        // A task's session that is gone hears no more.
+        if let Some(bot) = BOT.get() {
+            bot.gone(&id, false);
+        }
     });
 }
 
@@ -1313,4 +1476,117 @@ fn user_name() -> Result<String, String> {
         return Err("cannot tell who you are".into());
     }
     Ok(name)
+}
+
+/// `horadric node bot`: whether this node takes tasks, said or changed
+/// here by its human, and a task sent from this terminal.
+fn bot_command(args: &[String]) -> Result<(), String> {
+    let dir = horadric_hooks::state_dir().ok_or("cannot find the state folder")?;
+    let user_home = horadric_hooks::home().ok_or("cannot find your home directory")?;
+    let fallback = node_bot::default_home(&user_home);
+    match node_bot::command(args)? {
+        node_bot::Said::Show => {
+            match node_bot::switch(&dir, &fallback) {
+                Some(home) => println!("This node is a bot. Its home is {home}."),
+                None => println!("This node is not a bot: `horadric node bot on`."),
+            }
+            Ok(())
+        }
+        node_bot::Said::On { home } => {
+            let home = match home {
+                Some(given) => std::path::absolute(&given)
+                    .map_err(|e| format!("{given}: {e}"))?
+                    .to_string_lossy()
+                    .into_owned(),
+                None => fallback,
+            };
+            std::fs::create_dir_all(&home).map_err(|e| format!("cannot make {home}: {e}"))?;
+            node_bot::set_switch(&dir, Some(&home)).map_err(|e| e.to_string())?;
+            println!("This node is a bot from its next start. Its home is {home}.");
+            println!("  systemctl --user restart horadric");
+            Ok(())
+        }
+        node_bot::Said::Off => {
+            node_bot::set_switch(&dir, None).map_err(|e| e.to_string())?;
+            println!("This node takes no tasks from its next start. Its tasks are kept.");
+            println!("  systemctl --user restart horadric");
+            Ok(())
+        }
+        node_bot::Said::Task(task) => bot_task(&task),
+    }
+}
+
+/// How long `horadric node bot task` waits for the node's answer.
+const TASK_ANSWER: Duration = Duration::from_secs(20);
+
+/// Sends the running node a task as a controller does, over the viewers'
+/// socket, and prints its `tasked`. The human at the node's own terminal
+/// controls it, as whoever reaches it over `ssh` does.
+fn bot_task(task: &node_bot::TaskArgs) -> Result<(), String> {
+    let pipe = Pipe::connect(&socket_name())
+        .map_err(|e| format!("no node runs here (start `horadric node`): {e}"))?;
+    let pipe = Arc::new(pipe);
+    let (tx, rx) = mpsc::channel::<Value>();
+    {
+        let pipe = Arc::clone(&pipe);
+        thread::spawn(move || {
+            let mut decoder = Decoder::node();
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                decoder.push(&buf[..n]);
+                while let Ok(Some(frame)) = decoder.next_frame() {
+                    if let Ok(msg) = serde_json::from_slice::<Value>(&frame) {
+                        let _ = tx.send(msg);
+                    }
+                }
+            }
+        });
+    }
+    let say = |msg: &Value| {
+        pipe.write_all(&framing::encode(msg.to_string().as_bytes()))
+            .map_err(|e| format!("the node went away: {e}"))
+    };
+    let until = Instant::now() + TASK_ANSWER;
+    let next = || {
+        rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+            .map_err(|_| "the node did not answer".to_string())
+    };
+    say(&json!({"t": "hello", "v": 3, "kind": "brother", "name": "terminal"}))?;
+    let hello = loop {
+        let msg = next()?;
+        if msg["t"] == "hello" {
+            break msg;
+        }
+    };
+    if hello[bot::HELLO].is_null() {
+        return Err(
+            "this node is not a bot: `horadric node bot on`, then restart it \
+             (`systemctl --user restart horadric`)"
+                .into(),
+        );
+    }
+    // Made once for this run of the command, which is one press.
+    let intent = task.intent.clone().unwrap_or_else(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        format!("t{nanos:x}")
+    });
+    let mut msg = node_bot::task_message(task, &intent);
+    msg["s"] = hello["s"].clone();
+    msg["n"] = json!(1);
+    say(&msg)?;
+    loop {
+        let msg = next()?;
+        if msg["t"] == "tasked" && msg["intent"] == intent.as_str() {
+            println!("{msg}");
+            return Ok(());
+        }
+        if msg["t"] == "error" && msg["for"] == "task" {
+            return Err(msg["text"].as_str().unwrap_or("refused").to_string());
+        }
+    }
 }

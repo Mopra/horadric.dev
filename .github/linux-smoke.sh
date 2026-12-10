@@ -59,6 +59,53 @@ post fake HoradricRegister /tmp ''
 python3 .github/linux-smoke.py "$BIN" again >"$OUT/stdio-again.log" 2>&1 ||
   fail "over --stdio after a restart: $(tail -5 "$OUT/stdio-again.log")"
 
+# The bot: a node told to be one takes a task, and the same press sent
+# twice is one task with one session. The task is sent as a controller
+# sends it, by `horadric node bot task` over the viewers' socket, and
+# works in a repository in the home folder, which the node offers.
+kill "$NODE"
+wait "$NODE" 2>/dev/null
+STATE="$HOME/.local/state/Horadric-dev"
+REPO="$HOME/horadric-bot-smoke"
+rm -rf "$REPO" "$REPO".bot-*
+git init -q -b main "$REPO" &&
+  git -C "$REPO" -c user.name=Smoke -c user.email=smoke@example.invalid \
+    commit -q --allow-empty -m first || fail "could not make a repository for the bot"
+"$BIN" node bot on --home "$OUT/me" >"$OUT/bot-on.log" 2>&1 ||
+  fail "node bot on: $(cat "$OUT/bot-on.log")"
+start_node bot
+hosts_before=$(pgrep -f "$BIN host" | wc -l)
+for n in 1 2; do
+  "$BIN" node bot task --project "$REPO" --intent smoke-1 Fix the build \
+    >"$OUT/task-$n.log" 2>&1 || fail "node bot task ($n): $(cat "$OUT/task-$n.log")"
+  [ "$(grep -c '"t":"tasked"' "$OUT/task-$n.log")" = 1 ] ||
+    fail "task $n was not answered tasked once: $(cat "$OUT/task-$n.log")"
+  grep -q '"branch":"bot/fix-the-build"' "$OUT/task-$n.log" ||
+    fail "task $n is not on bot/fix-the-build: $(cat "$OUT/task-$n.log")"
+done
+for _ in $(seq 1 150); do
+  grep -q '"state": "working"' "$STATE/bot.json" 2>/dev/null && break
+  sleep 0.2
+done
+cp "$STATE/bot.json" "$STATE/bot-audit.jsonl" "$OUT/" 2>/dev/null
+grep -q '"state": "working"' "$STATE/bot.json" ||
+  fail "the task did not get a session: $(cat "$STATE/bot.json")"
+[ "$(grep -c '"intent"' "$STATE/bot.json")" = 1 ] ||
+  fail "one intent became more than one task: $(cat "$STATE/bot.json")"
+[ "$(grep -c '"outcome":"taken"' "$STATE/bot-audit.jsonl")" = 1 ] ||
+  fail "the task was not taken exactly once: $(cat "$STATE/bot-audit.jsonl")"
+hosts_after=$(pgrep -f "$BIN host" | wc -l)
+[ "$hosts_after" = "$((hosts_before + 1))" ] ||
+  fail "the task has $((hosts_after - hosts_before)) sessions, not one"
+[ -d "$REPO.bot-fix-the-build" ] || fail "the task has no worktree"
+[ "$(git -C "$REPO.bot-fix-the-build" branch --show-current)" = bot/fix-the-build ] ||
+  fail "the task's worktree is not on its branch"
+# A task that names a folder the node does not offer is refused.
+"$BIN" node bot task --project /etc --intent smoke-2 Read the passwords \
+  >"$OUT/task-etc.log" 2>&1 && fail "a task in /etc was taken"
+grep -q "not one this node offers" "$OUT/task-etc.log" ||
+  fail "a task in /etc was not refused as it should: $(cat "$OUT/task-etc.log")"
+
 for f in "$OUT"/*.log; do
   echo "== $f"
   cat "$f"
