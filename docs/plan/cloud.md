@@ -6,9 +6,10 @@ send a task to the cloud that runs whatever the PC's state, and a place
 to schedule things such as daily security checks and PR reviews.
 
 The core logic, the stones, the helper, the CLI, the runner branch, the
-quest UI and the tome UI are built, see the steps at the end. The working answers
-below are the planner's and are not yet confirmed by the human, and two
-questions are open for them.
+quest UI and the tome UI are built, see the steps at the end. The human
+answered the open questions on 2026-12-10, see "Decided on 2026-12-10"
+below. One working answer is the planner's still, and one question is
+open for them.
 
 ## The decision this reopens
 
@@ -35,7 +36,7 @@ By experiment, the calls run for real on 2026-12-09:
   your approval: it runs Claude under your claude.ai account". Only a
   person's own yes or auto mode's review counts. Allow rules and hooks
   do not. The helper passes `--permission-mode auto` for those three,
-  see the open question below.
+  see the question open for the human below.
 - Each helper call is a full model turn: 5 to 10 seconds and 23k to 27k
   tokens when the helper is lean, against about 250k through the skill.
 - Cloud runs are created with `clear_mcp_connections: true`: an
@@ -141,12 +142,12 @@ A model is the courier, so it is not trusted to carry the body right.
 
 - **Marked by a notes line `Runs: cloud`**, from
   `horadric quest add --cloud` or written by hand.
-- **Sent on the human's click only, for now.** A click on the open
-  quest sends it, in every mode. Auto and review pass a cloud quest by
-  as Warriv's mode does, and it never gets a session here. The runner's
-  own send is kept in the code behind one constant, `SENDS_ALONE`,
-  which is off, see the open questions. One send at a time, and at most
-  2 are out per project, those being sent among them.
+- **Sent on the human's click only** (decided 2026-12-10). A click on
+  the open quest sends it, in every mode. Auto and review pass a cloud
+  quest by as Warriv's mode does, and it never gets a session here. The
+  runner's own send is kept in the code behind one constant,
+  `SENDS_ALONE`, which is false and stays so. One send at a time, and
+  at most 2 are out per project, those being sent among them.
 - **Stored in the quest file** as
   `[!] Title {on outside: cloud trig_x} {since:}` plus a note
   `Cloud: trig_x sent <utc> branch claude/<slug>`.
@@ -342,13 +343,24 @@ The local clock skips cloud stones.
   become blocked "Review" quests. Today only `horadric cloud look`
   names them, as "No quest's", and the app does nothing with them.
 
+## Decided on 2026-12-10
+
+The human's answers. Do not reopen them without asking.
+
+- **Sending a cloud quest is click only, in every mode.** Horadric
+  does not create cloud runs by itself: the runner never sends one in
+  auto or review mode. `SENDS_ALONE` in
+  `crates/horadric-ui/src/quests/cloud.rs` stays false. Arming a stone
+  is the human's click as well.
+- **A cloud branch never lands by itself.**
+- **One trigger per quest**, held by the write ahead.
+- **Horadric never pushes for the human.**
+- **A cloud run gets none of the account's connectors.**
+
 ## Working answers, not yet confirmed
 
-The planner's recommendations. The human has not said yes to them.
+The planner's recommendation. The human has not said yes to it.
 
-- A cloud branch never lands by itself.
-- One trigger per quest, held by the write ahead.
-- Horadric never pushes for the human.
 - Schedules are a switch on a tome stone.
 
 ## Open for the human
@@ -356,18 +368,10 @@ The planner's recommendations. The human has not said yes to them.
 - **May Horadric pass `--permission-mode auto` by itself?** Create,
   update and run are refused without a person's yes or auto mode's
   review. The helper passes auto mode today so the commands work at
-  all. Whether Horadric may do that unasked, for a quest the runner
-  sends or a schedule the human armed, is not decided. Today every
-  create follows a click by the human: arming a stone is their yes,
-  and a quest is sent on their click only.
-- **May the runner send a cloud quest by itself in auto and review
-  mode?** Claude Code asks a person before a cloud task is made, and
-  the human has not said that Horadric may make one with nobody there.
-  Until they decide, sending is click only in every mode, and
-  `SENDS_ALONE` in `crates/horadric-ui/src/quests/cloud.rs` stays off.
-  If the answer is yes, the fuses are already there: the write ahead,
-  one send at a time, the start gap, 2 out per project, and 3 failed
-  tries per quest in a run.
+  all. Whether Horadric may do that unasked is not decided. Every
+  create follows a click by the human, and since 2026-12-10 that is
+  settled: arming a stone is their yes, and a quest is sent on their
+  click only.
 
 ## Weak points
 
@@ -395,9 +399,10 @@ The planner's recommendations. The human has not said yes to them.
   question, and what says so is the list in every tome's header.
 - **Every create, update and run rests on auto mode's review.** If
   that review says no, or the open question above is answered no,
-  nothing is sent unattended.
-- **A cloud run has no connectors.** A schedule that needs Slack, mail
-  or any other of the account's connectors cannot do its work there.
+  nothing is created, changed or run from here.
+- **A cloud run has no connectors**, as decided. A schedule that needs
+  Slack, mail or any other of the account's connectors cannot do its
+  work there.
 - **Which ref the cloud clones is unconfirmed.**
 - **One-off triggers cannot be deleted from Horadric.** They pile up in
   the web list. They are named `horadric: <title>` so they can be pruned
