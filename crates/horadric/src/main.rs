@@ -16,6 +16,8 @@ mod applog;
 #[cfg(windows)]
 mod backup;
 #[cfg(windows)]
+mod bot_cli;
+#[cfg(windows)]
 mod cloud;
 mod code;
 mod console;
@@ -99,6 +101,10 @@ Usage:
   horadric cloud list|send TITLE|look|runs TITLE|stop TITLE
                                Quests sent to Claude's cloud, which run whatever state
                                this machine is in. `horadric cloud` lists every command
+  horadric bot task PROMPT [--project P] [--on MACHINE]|list|say TASK TEXT|stop TASK|hold on|off
+                               Give the bot, an always-on node joined to this PC, a task
+                               through the running Horadric; list its tasks; say more to
+                               one, stop one (TASK is its intent or title); hold or free it
   horadric context [off NAME|on NAME|--all]
                                What every session of this project carries before it
                                works (connectors, plugins, skills) and what it costs a
@@ -260,6 +266,8 @@ fn main() -> ExitCode {
         Some("quest" | "task") => task::run(&args[1..]),
         #[cfg(windows)]
         Some("cloud") => cloud::run(&args[1..]),
+        #[cfg(windows)]
+        Some("bot") => bot_cli::run(&args[1..]),
         #[cfg(not(target_os = "linux"))]
         Some("projects") => task::projects(),
         #[cfg(not(target_os = "linux"))]

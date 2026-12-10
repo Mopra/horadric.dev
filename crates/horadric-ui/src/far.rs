@@ -40,6 +40,9 @@ use crate::menu::Item;
 use crate::project::project_key;
 use crate::sharing::Lores;
 
+#[path = "bot_view.rs"]
+mod bot_view;
+
 /// How often the phone and node lists are read and out of reach tiles are aged.
 const CHECK_EVERY: Duration = Duration::from_secs(2);
 
@@ -92,6 +95,13 @@ struct Peer {
     /// A relay brother said its lore changed: this PC says again what it
     /// holds, at the next check.
     lore_due: bool,
+    /// Its hello said it takes tasks.
+    bot: bool,
+    /// A bot's tasks as last told, kept while its link is down so their
+    /// tiles stay.
+    tasks: afar::Tasks,
+    /// Tasks it was sent and has not answered.
+    asks: afar::Asks,
 }
 
 pub(super) struct Far {
@@ -133,6 +143,8 @@ pub(super) struct Far {
     standby: HashMap<String, Via>,
     /// What is asked of brothers about their files and changes.
     pub(super) files: super::far_files::FarFiles,
+    /// What the bots among the brothers need kept.
+    bot: bot_view::Bots,
 }
 
 fn debug_far(what: &str) {
@@ -189,6 +201,7 @@ impl Far {
             relay_dirs: Vec::new(),
             standby: HashMap::new(),
             files: Default::default(),
+            bot: Default::default(),
         }
     }
 }
@@ -227,6 +240,7 @@ impl App {
         for key in keys {
             self.far_glance(&key);
         }
+        self.bot_tick();
         if self.far_lines() {
             self.reconcile(true);
         }
@@ -614,6 +628,9 @@ impl App {
             list: Vec::new(),
             lore: HashMap::new(),
             lore_due: false,
+            bot: false,
+            tasks: afar::Tasks::default(),
+            asks: afar::Asks::default(),
         });
         p.name = name;
         // A node reached over `ssh` that is this brother too waits, ready,
@@ -688,6 +705,9 @@ impl App {
                 list: Vec::new(),
                 lore: HashMap::new(),
                 lore_due: false,
+                bot: false,
+                tasks: afar::Tasks::default(),
+                asks: afar::Asks::default(),
             });
         p.via = Some(via);
         p.client = client.unwrap_or_default();
@@ -821,6 +841,9 @@ impl App {
         if let Some(changed) = self.far_files_heard(&name, msg) {
             return changed;
         }
+        if let Some(changed) = self.bot_heard(&name, msg) {
+            return changed;
+        }
         match afar::hear(msg) {
             Heard::Hello { control, v, .. } => {
                 if v < afar::VERSION {
@@ -836,6 +859,9 @@ impl App {
                 p.client.heard_hello(msg);
                 p.control = control;
                 p.heard.linked = true;
+                p.bot = afar::is_bot(msg);
+                // Tasks sent on a link that dropped go again, as they went.
+                self.bot_linked(&name);
                 // Panes open before the link dropped take their streams
                 // again, from a replay.
                 let attach: Vec<Value> = self
@@ -1009,6 +1035,8 @@ impl App {
     /// lists. A session new here whose tile went elsewhere a moment before
     /// or after (a handoff) takes that tile's place.
     fn far_sessions(&mut self, name: &str, list: &[afar::Entry]) -> bool {
+        // A bot's tasks are tiles among its sessions.
+        let list = &self.bot_tiles(name, list);
         // What the roster says another owns now is shown there alone.
         let (roster, held) = horadric_hooks::state_dir()
             .map(|d| {
@@ -1289,6 +1317,9 @@ impl App {
                 list: list.clone(),
                 lore: HashMap::new(),
                 lore_due: false,
+                bot: false,
+                tasks: afar::Tasks::default(),
+                asks: afar::Asks::default(),
             },
         );
         let listed = self.far_sessions(key, &list);
@@ -1344,6 +1375,9 @@ impl App {
     /// asked for the first time; a paused one is resumed there first.
     /// False when the session is not a brother's.
     pub(super) fn far_reveal(&mut self, id: &str) -> bool {
+        if self.bot_reveal(id) {
+            return true;
+        }
         let Some((name, key, paused)) = self.shared.registry.lock().ok().and_then(|r| {
             let s = r.get(id)?;
             let b = s.brother.as_ref()?;
@@ -1416,6 +1450,9 @@ impl App {
         let Some((name, project)) = afar::split_key(key) else {
             return false;
         };
+        if self.bot_adds(key) {
+            return true;
+        }
         let path = self
             .far
             .peers
@@ -1463,12 +1500,21 @@ impl App {
         {
             items.extend([Item::Separator, changes]);
         }
-        Some(items)
+        // A bot's tile has the bot's lines too, and a task's own tile a
+        // menu of its own.
+        let hide = Item::action(FAR_HIDE, "Hide here");
+        Some(match self.bot_menu(id, items.clone(), open, hide) {
+            Some(with_bot) => with_bot,
+            None => items,
+        })
     }
 
     /// Acts on a pick from [`App::far_menu`] that is its own; false for
     /// any other.
     pub(super) fn far_picked(&mut self, id: &str, picked: usize) -> bool {
+        if self.bot_picked(id, picked) {
+            return true;
+        }
         if picked == FAR_HIDE {
             self.far_hide(&[id.to_string()]);
             self.reconcile(false);
