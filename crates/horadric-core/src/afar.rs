@@ -11,9 +11,11 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::agent::Agent;
+use crate::bot;
 use crate::session::{Phase, Session, WaitReason};
 
 /// What a cluster key of a brother's project starts with. A local key is
@@ -620,6 +622,582 @@ pub fn takes_entries(over_ssh: bool, held: bool, controls: bool) -> bool {
     }
 }
 
+// The bot: a brother that takes tasks while its human is away
+// (`docs/PORTAL.md`, "Protocol v3: the bot"). What the node decides is
+// `crate::bot`; this is what a PC hears of it and says to it.
+
+/// Whether a hello answer is a bot's. Nothing of the bot is sent to or
+/// offered for a brother that did not say so: one that does not know the
+/// messages ignores them without a word.
+pub fn is_bot(hello: &Value) -> bool {
+    hello
+        .get(bot::HELLO)
+        .and_then(Value::as_u64)
+        .is_some_and(|v| v >= 1)
+}
+
+/// What a home task's project is called, since it has none.
+pub const HOME: &str = "Me";
+
+/// One task in a bot's `tasks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub intent: String,
+    /// Its session's id there, empty while it has none.
+    pub id: String,
+    pub state: bot::State,
+    /// A path there, empty for a home task.
+    pub project: String,
+    pub title: String,
+    pub branch: String,
+    pub kind: bot::Kind,
+    pub files: Vec<bot::File>,
+    pub reply: String,
+    pub reply_cut: bool,
+    pub turn: u32,
+    pub by: String,
+    /// When it took its state, Unix seconds by the bot's clock.
+    pub at: u64,
+    /// Its session is gone: nothing more can be said to it.
+    pub ended: bool,
+}
+
+/// A bot's `tasks` as last heard.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Tasks {
+    pub hold: bool,
+    pub usage: bool,
+    pub list: Vec<Task>,
+}
+
+impl Tasks {
+    /// Whether the bot takes nothing new now.
+    pub fn held(&self) -> bool {
+        self.hold || self.usage
+    }
+}
+
+/// What a bot says that is the bot's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotHeard {
+    Tasks(Tasks),
+    /// A `task`, `task_say` or `task_stop` was taken.
+    Tasked {
+        intent: String,
+        id: String,
+        kind: bot::Kind,
+        branch: String,
+    },
+    /// One of the bot's messages was not taken. `what` is its `t`, and
+    /// `intent` is missing when the link may only watch.
+    Refused {
+        what: String,
+        intent: Option<String>,
+        text: String,
+    },
+    /// The whole of a session's last reply, asked for with `reply`.
+    Reply { id: String, text: String },
+}
+
+/// The messages a bot answers a controller's with.
+const BOT_ASKS: [&str; 4] = ["task", "task_say", "task_stop", "bot_hold"];
+
+/// Reads a bot's own message, None for any other. A task a newer bot
+/// tells in a way this build does not read is left out, not guessed at.
+pub fn hear_bot(msg: &Value) -> Option<BotHeard> {
+    let text = |k: &str| msg.get(k).and_then(Value::as_str).map(str::to_string);
+    let flag = |k: &str| msg.get(k).and_then(Value::as_bool).unwrap_or(false);
+    match msg.get("t").and_then(Value::as_str)? {
+        "tasks" => Some(BotHeard::Tasks(Tasks {
+            hold: flag("hold"),
+            usage: flag("usage"),
+            list: msg
+                .get("list")
+                .and_then(Value::as_array)
+                .map(|l| l.iter().filter_map(task).collect())
+                .unwrap_or_default(),
+        })),
+        "tasked" => Some(BotHeard::Tasked {
+            intent: text("intent").filter(|i| !i.is_empty())?,
+            id: text("id").unwrap_or_default(),
+            kind: kind(msg),
+            branch: text("branch").unwrap_or_default(),
+        }),
+        "error" => {
+            let what = text("for").filter(|w| BOT_ASKS.contains(&w.as_str()))?;
+            Some(BotHeard::Refused {
+                what,
+                intent: text("intent").filter(|i| !i.is_empty()),
+                text: text("text").unwrap_or_default(),
+            })
+        }
+        "reply" => Some(BotHeard::Reply {
+            id: text("id").filter(|i| !i.is_empty())?,
+            text: text("text")?,
+        }),
+        _ => None,
+    }
+}
+
+fn kind(v: &Value) -> bot::Kind {
+    v.get("kind")
+        .cloned()
+        .and_then(|k| serde_json::from_value(k).ok())
+        .unwrap_or(bot::Kind::None)
+}
+
+fn task(v: &Value) -> Option<Task> {
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let intent = text("intent");
+    if intent.is_empty() {
+        return None;
+    }
+    Some(Task {
+        intent,
+        id: text("id"),
+        state: serde_json::from_value(v.get("state")?.clone()).ok()?,
+        project: text("project"),
+        title: text("title"),
+        branch: text("branch"),
+        kind: kind(v),
+        files: v
+            .get("files")
+            .cloned()
+            .and_then(|f| serde_json::from_value(f).ok())
+            .unwrap_or_default(),
+        reply: text("reply"),
+        reply_cut: flag("reply_cut"),
+        turn: v.get("turn").and_then(Value::as_u64).unwrap_or(0) as u32,
+        by: text("by"),
+        at: v.get("at").and_then(Value::as_u64).unwrap_or(0),
+        ended: flag("ended"),
+    })
+}
+
+/// An intent for one press of the human's: the moment and a count the
+/// caller keeps, so two presses in one millisecond still differ.
+pub fn intent(millis: u64, count: u64) -> String {
+    format!("pc-{millis:x}-{count:x}")
+}
+
+/// `task`: a home task when `project` is None or empty.
+pub fn task_message(intent: &str, project: Option<&str>, prompt: &str, model: Option<&str>) -> Value {
+    told(bot::Heard::Task(bot::Ask {
+        intent: intent.to_string(),
+        project: project.unwrap_or("").to_string(),
+        prompt: prompt.to_string(),
+        model: model.map(str::to_string).filter(|m| !m.trim().is_empty()),
+    }))
+}
+
+/// `task_say`: more words for the task of `intent`, its own intent.
+pub fn say_message(intent: &str, text: &str) -> Value {
+    told(bot::Heard::TaskSay(bot::SayAsk {
+        intent: intent.to_string(),
+        text: text.to_string(),
+    }))
+}
+
+/// `task_stop`.
+pub fn stop_message(intent: &str) -> Value {
+    told(bot::Heard::TaskStop(bot::StopAsk {
+        intent: intent.to_string(),
+    }))
+}
+
+/// `bot_hold`.
+pub fn hold_message(on: bool) -> Value {
+    told(bot::Heard::BotHold(bot::HoldAsk { on }))
+}
+
+fn told(msg: bot::Heard) -> Value {
+    serde_json::to_value(msg).unwrap_or(Value::Null)
+}
+
+/// How long a `task` not answered waits before it is sent again on a
+/// link that stayed up, in seconds. The bot answers a repeat of an intent
+/// with what it has for it and starts nothing.
+pub const ASK_AGAIN: u64 = 30;
+
+/// How long a `task` is sent again for, in seconds. One held for a bot
+/// out of reach all night would start work its human gave up on.
+pub const ASK_FOR: u64 = 600;
+
+/// A `task` sent and not answered yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Asked {
+    pub intent: String,
+    /// The message as first sent: a resend is this, unchanged.
+    pub msg: Value,
+    /// When the human pressed, Unix seconds.
+    pub at: u64,
+    /// When it was last sent.
+    pub sent: u64,
+}
+
+/// The tasks one bot was sent and has not answered: each is sent again
+/// with its intent unchanged, so one press never becomes two sessions,
+/// until `tasked`, a refusal or the task in `tasks` settles it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Asks {
+    open: Vec<Asked>,
+}
+
+impl Asks {
+    /// Keeps a `task` message until it is answered. The caller sends it.
+    pub fn ask(&mut self, msg: &Value, now: u64) {
+        let intent = msg["intent"].as_str().unwrap_or("").to_string();
+        if intent.is_empty() || self.open.iter().any(|a| a.intent == intent) {
+            return;
+        }
+        self.open.push(Asked {
+            intent,
+            msg: msg.clone(),
+            at: now,
+            sent: now,
+        });
+    }
+
+    /// The messages to send again now: all of them when the link just
+    /// came up, `relinked`, since what was sent on the last one may be
+    /// lost, else those unanswered for [`ASK_AGAIN`]. Then those given up
+    /// on, [`ASK_FOR`] after their press, which are forgotten.
+    pub fn again(&mut self, now: u64, relinked: bool) -> (Vec<Value>, Vec<Asked>) {
+        let (kept, lapsed): (Vec<Asked>, Vec<Asked>) = std::mem::take(&mut self.open)
+            .into_iter()
+            .partition(|a| now.saturating_sub(a.at) < ASK_FOR);
+        self.open = kept;
+        let mut send = Vec::new();
+        for a in &mut self.open {
+            if relinked || now.saturating_sub(a.sent) >= ASK_AGAIN {
+                a.sent = now;
+                send.push(a.msg.clone());
+            }
+        }
+        (send, lapsed)
+    }
+
+    /// The task of `intent` was answered. True when it was open.
+    pub fn settle(&mut self, intent: &str) -> bool {
+        let before = self.open.len();
+        self.open.retain(|a| a.intent != intent);
+        self.open.len() != before
+    }
+
+    /// A task the bot lists was taken, whether or not its `tasked` got
+    /// through. Gives the intents this settled.
+    pub fn listed(&mut self, tasks: &Tasks) -> Vec<String> {
+        let (taken, open): (Vec<Asked>, Vec<Asked>) = std::mem::take(&mut self.open)
+            .into_iter()
+            .partition(|a| tasks.list.iter().any(|t| t.intent == a.intent));
+        self.open = open;
+        taken.into_iter().map(|a| a.intent).collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+}
+
+/// What the tile of a task with no session of its own goes by among its
+/// bot's sessions. No session id there starts so: those are hex or a
+/// folder's name with a time.
+const TASK_TILE: &str = "bot-task:";
+
+/// The id, on the bot, of the tile of the task of `intent`.
+pub fn task_tile(intent: &str) -> String {
+    format!("{TASK_TILE}{intent}")
+}
+
+/// Whether a session id on a bot is a task's own tile, not a session.
+pub fn is_task_tile(remote: &str) -> bool {
+    remote.starts_with(TASK_TILE)
+}
+
+/// The task the tile `remote` stands for: its own tile, or its session's.
+pub fn tile_task<'a>(tasks: &'a [Task], remote: &str) -> Option<&'a Task> {
+    match remote.strip_prefix(TASK_TILE) {
+        Some(intent) => tasks.iter().find(|t| t.intent == intent),
+        None => tasks
+            .iter()
+            .rev()
+            .find(|t| !t.id.is_empty() && t.id == remote),
+    }
+}
+
+/// How long the tile of a task that is over, and has no session left to
+/// show it, stays: a bot keeps forty of them, and yesterday's are not
+/// what the human looks for among today's work.
+pub const SHOWN_FOR: u64 = 24 * 60 * 60;
+
+/// How much of a reply a tile's line shows, in characters.
+const LINE_MOST: usize = 160;
+
+/// The start of a reply, on one line.
+pub fn reply_start(reply: &str) -> String {
+    let line = reply.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= LINE_MOST {
+        return line;
+    }
+    let mut cut: String = line.chars().take(LINE_MOST - 1).collect();
+    cut.push('\u{2026}');
+    cut
+}
+
+/// What a task's tile says under its title, given what its session's own
+/// line is (empty for a task with no session listed).
+pub fn task_line(t: &Task, line: &str) -> String {
+    let said = reply_start(&t.reply);
+    let or = |word: &str| {
+        if line.is_empty() {
+            word.to_string()
+        } else {
+            line.to_string()
+        }
+    };
+    match t.state {
+        bot::State::Queued => "Queued".into(),
+        bot::State::Starting => or("Starting"),
+        bot::State::Working => or("Working"),
+        bot::State::Waiting => or("Waits for you"),
+        bot::State::Done if said.is_empty() => or("Done"),
+        bot::State::Done => said,
+        bot::State::Failed if said.is_empty() => "Failed".into(),
+        bot::State::Failed => format!("Failed: {said}"),
+        bot::State::Stopped => or("Stopped"),
+    }
+}
+
+/// How the tile of a task with no session listed stands, in the tiles'
+/// own states: working shows its runes, waiting lights, done is a turn
+/// that ended, and failed is the turn that will not go on by itself.
+/// None for one that shows no tile: its human stopped it.
+pub fn task_phase(t: &Task) -> Option<Phase> {
+    Some(match t.state {
+        bot::State::Queued => Phase::Idle,
+        bot::State::Starting | bot::State::Working => Phase::Working,
+        bot::State::Waiting => Phase::Waiting(WaitReason::Input),
+        bot::State::Done => Phase::Done,
+        bot::State::Failed => Phase::Waiting(WaitReason::Error(reply_start(&t.reply))),
+        bot::State::Stopped => return None,
+    })
+}
+
+/// A bot's sessions with its tasks worked in, as its tiles show them. A
+/// task whose session is listed is that session's tile, under the task's
+/// title with how the task stands: never a second tile. Any other gets a
+/// tile of its own ([`task_tile`]) in its project's cluster, [`HOME`] for
+/// a home task, unless it was stopped or has been over for [`SHOWN_FOR`].
+/// `name_of` gives the name of the bot's project at a path.
+pub fn with_tasks(
+    list: &[Entry],
+    tasks: &[Task],
+    name_of: &dyn Fn(&str) -> Option<String>,
+    now: u64,
+) -> Vec<Entry> {
+    let mut out: Vec<Entry> = list
+        .iter()
+        .map(|e| match tile_task(tasks, &e.id) {
+            Some(t) => Entry {
+                name: t.title.clone(),
+                line: task_line(t, &e.line),
+                ..e.clone()
+            },
+            None => e.clone(),
+        })
+        .collect();
+    for t in tasks {
+        if list.iter().any(|e| !t.id.is_empty() && e.id == t.id) {
+            continue;
+        }
+        let Some(phase) = task_phase(t) else {
+            continue;
+        };
+        if t.state.ended() && now.saturating_sub(t.at) >= SHOWN_FOR {
+            continue;
+        }
+        out.push(Entry {
+            id: task_tile(&t.intent),
+            name: t.title.clone(),
+            project: task_project(&t.project, name_of),
+            phase,
+            line: task_line(t, ""),
+            paused: false,
+            since: Some(t.at).filter(|at| *at > 0),
+            // Nothing here can be handed off or resumed: it is a tile,
+            // not a session.
+            agent: None,
+            talked: false,
+            worktree: false,
+        });
+    }
+    out
+}
+
+/// The cluster a task's own tile is in: its project's name there, the
+/// folder's name for a path the bot's `projects` does not list, and
+/// [`HOME`] for a home task.
+pub fn task_project(path: &str, name_of: &dyn Fn(&str) -> Option<String>) -> String {
+    if path.is_empty() {
+        return HOME.to_string();
+    }
+    name_of(path).unwrap_or_else(|| {
+        let folder = path.trim_end_matches(['/', '\\']);
+        let name = folder.rsplit(['/', '\\']).next().unwrap_or(folder);
+        if name.is_empty() { path } else { name }.to_string()
+    })
+}
+
+/// The task `word` names: its intent, else its title, else the one task
+/// whose title holds the word. Err says why none is named.
+pub fn find_task<'a>(list: &'a [Task], word: &str) -> Result<&'a Task, String> {
+    let word = word.trim();
+    if let Some(t) = list.iter().find(|t| t.intent == word) {
+        return Ok(t);
+    }
+    let lower = word.to_lowercase();
+    let titled: Vec<&Task> = list
+        .iter()
+        .filter(|t| t.title.to_lowercase() == lower)
+        .collect();
+    let found = if titled.is_empty() && !lower.is_empty() {
+        list.iter()
+            .filter(|t| t.title.to_lowercase().contains(&lower))
+            .collect()
+    } else {
+        titled
+    };
+    match found.as_slice() {
+        [] => Err(format!("No task is called `{word}`.")),
+        [t] => Ok(t),
+        many => Err(format!(
+            "{} tasks are called so. Say which by its intent: {}.",
+            many.len(),
+            many.iter()
+                .map(|t| t.intent.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+// What `horadric bot` asks of the running app, and what the app keeps
+// for it to read. Files in the state folder, since the app already reads
+// that folder at every check and a command line has no link of its own.
+
+/// The folder `horadric bot` leaves its wishes in, one file each, named
+/// by an id of its own with `.json`. The app answers in a file of the
+/// same id ending [`ANSWER`].
+pub const INBOX: &str = "bot-inbox";
+
+/// What an answer's file ends with, after the wish's id.
+pub const ANSWER: &str = ".answer.json";
+
+/// The file the app keeps every bot and its tasks in, as last heard.
+pub const BOARD: &str = "bot-tasks.json";
+
+/// How long a wish waits for the app before it is too old to act on, in
+/// seconds: one left while no app ran must not fire hours later.
+pub const WISH_FOR: u64 = 60;
+
+/// One thing `horadric bot` asks for. `on` names the bot, by name or
+/// key, and may be left out while there is only one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum Wish {
+    Task {
+        #[serde(default)]
+        on: Option<String>,
+        /// A project there by name or path, None for a home task.
+        #[serde(default)]
+        project: Option<String>,
+        prompt: String,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    Say {
+        #[serde(default)]
+        on: Option<String>,
+        /// The task, as [`find_task`] takes it.
+        task: String,
+        text: String,
+    },
+    Stop {
+        #[serde(default)]
+        on: Option<String>,
+        task: String,
+    },
+    Hold {
+        #[serde(default)]
+        on: Option<String>,
+        hold: bool,
+    },
+}
+
+impl Wish {
+    pub fn on(&self) -> Option<&str> {
+        match self {
+            Wish::Task { on, .. }
+            | Wish::Say { on, .. }
+            | Wish::Stop { on, .. }
+            | Wish::Hold { on, .. } => on.as_deref(),
+        }
+    }
+}
+
+/// The app's answer to a wish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Granted {
+    pub ok: bool,
+    pub text: String,
+}
+
+/// One bot on the board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardBot {
+    pub key: String,
+    pub name: String,
+    /// It answers now.
+    pub linked: bool,
+    /// This PC may give it tasks, not only watch.
+    pub control: bool,
+    pub tasks: Tasks,
+}
+
+/// The bot a wish is for among `bots`, (key, name): the one named, by
+/// key or by a name only one has, or the only one there is.
+pub fn wished_bot(bots: &[(String, String)], on: Option<&str>) -> Result<String, String> {
+    let names = || {
+        bots.iter()
+            .map(|(_, n)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match on.map(str::trim).filter(|o| !o.is_empty()) {
+        Some(on) => {
+            if let Some((key, _)) = bots.iter().find(|(k, _)| k == on) {
+                return Ok(key.clone());
+            }
+            let named: Vec<&(String, String)> = bots
+                .iter()
+                .filter(|(_, n)| n.eq_ignore_ascii_case(on))
+                .collect();
+            match named.as_slice() {
+                [(key, _)] => Ok(key.clone()),
+                [] if bots.is_empty() => Err("No bot is joined to this PC.".into()),
+                [] => Err(format!("No bot is called `{on}`. There is: {}.", names())),
+                _ => Err(format!("Several bots are called `{on}`. Say which by its key.")),
+            }
+        }
+        None => match bots {
+            [] => Err("No bot is joined to this PC.".into()),
+            [(key, _)] => Ok(key.clone()),
+            _ => Err(format!("Say which bot with --on: {}.", names())),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1136,5 +1714,352 @@ mod tests {
         assert!(shell.shell);
         assert!(session(&on("b"), &l[2], None, t0).shell);
         assert!(!session(&on("b"), &l[4], None, t0).prompted);
+    }
+
+    /// The `tasks` example of `docs/PORTAL.md`.
+    fn told_tasks() -> Value {
+        json!({"t":"tasks","hold":false,"usage":false,"list":[
+          {"intent":"7f3a9c","id":"0b6e","state":"done","project":"/home/me/widgets",
+           "title":"Fix the login redirect","branch":"bot/fix-the-login-redirect",
+           "kind":"branch","files":[],"reply":"I fixed it.","reply_cut":false,
+           "turn":1,"by":"phone-1","at":1800000000u64,"ended":false},
+          {"intent":"7f3a9d","id":"41c2","state":"done","project":"",
+           "title":"Find three dentists near home and compare them","branch":"",
+           "kind":"files","files":[{"name":"dentists.md","size":2140}],
+           "reply":"Three compared, see dentists.md.","reply_cut":false,
+           "turn":2,"by":"pc","at":1800000300u64,"ended":false}]})
+    }
+
+    fn tasks() -> Tasks {
+        match hear_bot(&told_tasks()) {
+            Some(BotHeard::Tasks(t)) => t,
+            other => panic!("not tasks: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bot_says_so_in_its_hello() {
+        assert!(is_bot(&json!({"t":"hello","v":3,"control":true,"s":"S","bot":1})));
+        assert!(!is_bot(&json!({"t":"hello","v":3,"control":true,"s":"S"})));
+        assert!(!is_bot(&json!({"t":"hello","v":3,"bot":0})));
+        assert!(!is_bot(&json!({"t":"hello","v":3,"bot":"yes"})));
+    }
+
+    #[test]
+    fn a_bots_tasks_are_heard_as_the_protocol_tells_them() {
+        let t = tasks();
+        assert!(!t.hold && !t.usage && !t.held());
+        assert_eq!(t.list.len(), 2);
+        let repo = &t.list[0];
+        assert_eq!(repo.intent, "7f3a9c");
+        assert_eq!(repo.id, "0b6e");
+        assert_eq!(repo.state, bot::State::Done);
+        assert_eq!(repo.project, "/home/me/widgets");
+        assert_eq!(repo.title, "Fix the login redirect");
+        assert_eq!(repo.branch, "bot/fix-the-login-redirect");
+        assert_eq!(repo.kind, bot::Kind::Branch);
+        assert_eq!((repo.turn, repo.at, repo.ended), (1, 1_800_000_000, false));
+        assert_eq!(repo.by, "phone-1");
+        let home = &t.list[1];
+        assert_eq!((home.project.as_str(), home.kind), ("", bot::Kind::Files));
+        assert_eq!(
+            home.files,
+            [bot::File {
+                name: "dentists.md".into(),
+                size: 2140
+            }]
+        );
+        assert_eq!(home.reply, "Three compared, see dentists.md.");
+        // What the node's own types say reads the same.
+        let node = bot::Told::Tasks(bot::Tasks {
+            hold: true,
+            usage: true,
+            list: Vec::new(),
+        });
+        assert_eq!(
+            hear_bot(&node.message()),
+            Some(BotHeard::Tasks(Tasks {
+                hold: true,
+                usage: true,
+                list: Vec::new()
+            }))
+        );
+        // A task without an intent, or in a state a newer bot made up, is
+        // left out and the rest stands.
+        let odd = json!({"t":"tasks","hold":true,"list":[
+            {"id":"a","state":"done"},
+            {"intent":"i1","state":"pondering"},
+            {"intent":"i2","state":"queued"}]});
+        let Some(BotHeard::Tasks(t)) = hear_bot(&odd) else {
+            panic!("not tasks");
+        };
+        assert!(t.held());
+        assert_eq!(t.list.len(), 1);
+        assert_eq!((t.list[0].intent.as_str(), t.list[0].state), ("i2", bot::State::Queued));
+        assert_eq!(t.list[0].kind, bot::Kind::None);
+    }
+
+    #[test]
+    fn a_bots_answers_name_the_intent_they_are_for() {
+        let tasked = json!({"t":"tasked","intent":"7f3a9c","id":"","kind":"branch",
+            "branch":"bot/fix-the-login-redirect"});
+        assert_eq!(
+            hear_bot(&tasked),
+            Some(BotHeard::Tasked {
+                intent: "7f3a9c".into(),
+                id: String::new(),
+                kind: bot::Kind::Branch,
+                branch: "bot/fix-the-login-redirect".into()
+            })
+        );
+        let refused = bot::refused_message("task", "7f3a9c", "The bot is on hold.");
+        assert_eq!(
+            hear_bot(&refused),
+            Some(BotHeard::Refused {
+                what: "task".into(),
+                intent: Some("7f3a9c".into()),
+                text: "The bot is on hold.".into()
+            })
+        );
+        assert_eq!(
+            hear_bot(&json!({"t":"error","text":"view only","for":"bot_hold"})),
+            Some(BotHeard::Refused {
+                what: "bot_hold".into(),
+                intent: None,
+                text: "view only".into()
+            })
+        );
+        // Any other error is the session client's to hear.
+        assert_eq!(hear_bot(&json!({"t":"error","id":"a","text":"paused"})), None);
+        assert_eq!(hear_bot(&json!({"t":"error","text":"view only","for":"start"})), None);
+        assert_eq!(hear_bot(&json!({"t":"tasked","id":"a"})), None);
+        assert_eq!(hear_bot(&json!({"t":"sessions","list":[]})), None);
+        assert_eq!(
+            hear_bot(&json!({"t":"reply","id":"0b6e","text":"All of it."})),
+            Some(BotHeard::Reply {
+                id: "0b6e".into(),
+                text: "All of it.".into()
+            })
+        );
+    }
+
+    #[test]
+    fn what_is_said_to_a_bot_is_as_the_protocol_says() {
+        assert_eq!(
+            task_message("7f3a9c", Some("/home/me/widgets"), "Fix the login redirect", Some("opus")),
+            json!({"t":"task","intent":"7f3a9c","project":"/home/me/widgets",
+                "prompt":"Fix the login redirect","model":"opus"})
+        );
+        // A home task names no project at all.
+        let home = "Find three dentists near home and compare them";
+        assert_eq!(
+            task_message("7f3a9d", None, home, None),
+            json!({"t":"task","intent":"7f3a9d","prompt":home})
+        );
+        assert_eq!(task_message("i", Some(""), "x", Some(" ")), json!({"t":"task","intent":"i","prompt":"x"}));
+        assert_eq!(
+            say_message("7f3a9c", "Also fix the logout"),
+            json!({"t":"task_say","intent":"7f3a9c","text":"Also fix the logout"})
+        );
+        assert_eq!(stop_message("7f3a9c"), json!({"t":"task_stop","intent":"7f3a9c"}));
+        assert_eq!(hold_message(true), json!({"t":"bot_hold","on":true}));
+        // The node reads each of them as its own.
+        assert!(matches!(
+            bot::Heard::read(&task_message("i", None, "x", None)),
+            Some(bot::Heard::Task(a)) if a.project.is_empty()
+        ));
+        assert!(bot::Heard::read(&say_message("i", "x")).is_some());
+        assert!(bot::Heard::read(&stop_message("i")).is_some());
+        assert!(bot::Heard::read(&hold_message(false)).is_some());
+        let i = intent(1_800_000_000_000, 3);
+        assert!(!i.is_empty() && i.len() <= bot::INTENT_MOST);
+        assert_ne!(i, intent(1_800_000_000_000, 4));
+    }
+
+    #[test]
+    fn a_task_is_sent_again_with_its_intent_until_it_is_answered() {
+        let mut asks = Asks::default();
+        let first = task_message("i1", None, "One", None);
+        asks.ask(&first, 100);
+        asks.ask(&task_message("i2", None, "Two", None), 100);
+        // The same press kept twice is still one.
+        asks.ask(&first, 101);
+        // Nothing to send while the link holds and the answer is young.
+        assert_eq!(asks.again(110, false), (Vec::new(), Vec::new()));
+        // The link dropped and came back: both go again, unchanged.
+        let (send, lapsed) = asks.again(112, true);
+        assert_eq!(send[0], first);
+        assert_eq!(send.len(), 2);
+        assert!(lapsed.is_empty());
+        assert!(asks.settle("i1"));
+        assert!(!asks.settle("i1"));
+        // No answer on a link that held: sent again after a while.
+        assert!(asks.again(112 + ASK_AGAIN - 1, false).0.is_empty());
+        let (send, _) = asks.again(112 + ASK_AGAIN, false);
+        assert_eq!(send.len(), 1);
+        assert_eq!(send[0]["intent"], "i2");
+        // A refusal settles it as an answer does, and it is never sent again.
+        assert!(asks.settle("i2"));
+        assert!(asks.is_empty());
+        assert!(asks.again(10_000, true).0.is_empty());
+    }
+
+    #[test]
+    fn a_task_the_bot_lists_is_answered_and_one_never_answered_is_given_up() {
+        let mut asks = Asks::default();
+        asks.ask(&task_message("7f3a9c", None, "Fix the login redirect", None), 100);
+        asks.ask(&task_message("lost", None, "Lost", None), 100);
+        // Its `tasked` was lost with the link, but the list shows it.
+        assert_eq!(asks.listed(&tasks()), ["7f3a9c"]);
+        let (send, lapsed) = asks.again(100 + ASK_FOR, true);
+        assert!(send.is_empty());
+        assert_eq!(lapsed.len(), 1);
+        assert_eq!(lapsed[0].intent, "lost");
+        assert!(asks.is_empty());
+    }
+
+    fn listed(id: &str, phase: Phase, line: &str) -> Entry {
+        Entry {
+            id: id.into(),
+            name: "widgets".into(),
+            project: "widgets".into(),
+            phase,
+            line: line.into(),
+            paused: false,
+            since: None,
+            agent: Some(Agent::Claude),
+            talked: true,
+            worktree: true,
+        }
+    }
+
+    fn names(path: &str) -> Option<String> {
+        (path == "/home/me/widgets").then(|| "widgets".to_string())
+    }
+
+    #[test]
+    fn a_task_with_a_session_is_that_sessions_tile_and_never_a_second() {
+        let t = tasks();
+        let now = 1_800_000_400;
+        let list = [
+            listed("0b6e", Phase::Idle, ""),
+            listed("other", Phase::Working, "Bash"),
+        ];
+        let shown = with_tasks(&list, &t.list, &names, now);
+        assert_eq!(shown.len(), 3);
+        // The session's tile, under the task's title, with its reply.
+        assert_eq!(shown[0].id, "0b6e");
+        assert_eq!(shown[0].name, "Fix the login redirect");
+        assert_eq!(shown[0].line, "I fixed it.");
+        assert_eq!(shown[0].phase, Phase::Idle);
+        assert_eq!(shown[0].agent, Some(Agent::Claude));
+        // A session no task is about is left as it is.
+        assert_eq!(shown[1], list[1]);
+        // The home task's session is gone: a tile of its own, under Me.
+        let home = &shown[2];
+        assert_eq!(home.id, task_tile("7f3a9d"));
+        assert!(is_task_tile(&home.id) && !is_task_tile("0b6e"));
+        assert_eq!(home.project, HOME);
+        assert_eq!(home.name, "Find three dentists near home and compare them");
+        assert_eq!(home.phase, Phase::Done);
+        assert_eq!(home.line, "Three compared, see dentists.md.");
+        assert_eq!(home.since, Some(1_800_000_300));
+        assert_eq!(home.agent, None);
+        // Each tile leads back to its task.
+        assert_eq!(tile_task(&t.list, "0b6e").map(|t| t.intent.as_str()), Some("7f3a9c"));
+        assert_eq!(tile_task(&t.list, &home.id).map(|t| t.intent.as_str()), Some("7f3a9d"));
+        assert_eq!(tile_task(&t.list, "other"), None);
+        assert_eq!(tile_task(&t.list, ""), None);
+    }
+
+    #[test]
+    fn a_tasks_tile_stands_as_the_task_does() {
+        let task = |state: bot::State, reply: &str| Task {
+            state,
+            reply: reply.into(),
+            ..tasks().list.remove(0)
+        };
+        use bot::State::*;
+        let phase = |s| task_phase(&task(s, "It broke."));
+        assert_eq!(phase(Queued), Some(Phase::Idle));
+        assert_eq!(phase(Starting), Some(Phase::Working));
+        assert_eq!(phase(Working), Some(Phase::Working));
+        assert_eq!(phase(Waiting), Some(Phase::Waiting(WaitReason::Input)));
+        assert_eq!(phase(Done), Some(Phase::Done));
+        assert_eq!(
+            phase(Failed),
+            Some(Phase::Waiting(WaitReason::Error("It broke.".into())))
+        );
+        assert_eq!(phase(Stopped), None);
+        assert_eq!(task_line(&task(Queued, ""), ""), "Queued");
+        assert_eq!(task_line(&task(Working, ""), ""), "Working");
+        // A session at work says more than the word does.
+        assert_eq!(task_line(&task(Working, "old reply"), "Bash"), "Bash");
+        assert_eq!(task_line(&task(Waiting, ""), "Allow Bash?"), "Allow Bash?");
+        assert_eq!(task_line(&task(Waiting, ""), ""), "Waits for you");
+        assert_eq!(task_line(&task(Done, "All\n\n  done   now."), "idle"), "All done now.");
+        assert_eq!(task_line(&task(Done, ""), ""), "Done");
+        assert_eq!(task_line(&task(Failed, "No route."), "x"), "Failed: No route.");
+        let long = task_line(&task(Done, &"word ".repeat(200)), "");
+        assert_eq!(long.chars().count(), LINE_MOST);
+        assert!(long.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn a_stopped_task_and_one_long_over_show_no_tile() {
+        let mut t = tasks().list;
+        t[0].id = String::new();
+        t[1].state = bot::State::Stopped;
+        let at = t[0].at;
+        let shown = with_tasks(&[], &t, &names, at + 60);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, task_tile("7f3a9c"));
+        assert_eq!(shown[0].project, "widgets");
+        assert!(with_tasks(&[], &t, &names, at + SHOWN_FOR).is_empty());
+        // One still at work is shown however long it takes.
+        t[0].state = bot::State::Working;
+        assert_eq!(with_tasks(&[], &t, &names, at + SHOWN_FOR * 3).len(), 1);
+        // A project the bot does not list goes by its folder's name.
+        assert_eq!(task_project("/srv/shop/", &names), "shop");
+        assert_eq!(task_project("C:\\work\\app", &names), "app");
+        assert_eq!(task_project("", &names), HOME);
+    }
+
+    #[test]
+    fn a_task_is_found_by_its_intent_or_its_title() {
+        let t = tasks().list;
+        let found = |w: &str| find_task(&t, w).map(|t| t.intent.clone());
+        assert_eq!(found("7f3a9d"), Ok("7f3a9d".into()));
+        assert_eq!(found("fix the login redirect"), Ok("7f3a9c".into()));
+        assert_eq!(found("dentists"), Ok("7f3a9d".into()));
+        assert!(found("nothing like it").unwrap_err().contains("No task"));
+        // A word two titles hold names neither.
+        let both = found("e").unwrap_err();
+        assert!(both.contains("7f3a9c") && both.contains("7f3a9d"));
+        assert!(found("").is_err());
+    }
+
+    #[test]
+    fn a_wish_reads_back_and_finds_its_bot() {
+        let wish = Wish::Task {
+            on: None,
+            project: Some("widgets".into()),
+            prompt: "Fix it".into(),
+            model: None,
+        };
+        let text = serde_json::to_string(&wish).unwrap();
+        assert!(text.contains("\"do\":\"task\""));
+        assert_eq!(serde_json::from_str::<Wish>(&text).unwrap(), wish);
+        let bare: Wish = serde_json::from_str(r#"{"do":"hold","hold":true}"#).unwrap();
+        assert_eq!(bare, Wish::Hold { on: None, hold: true });
+        assert_eq!(bare.on(), None);
+        let one = [("node-vps".to_string(), "vps".to_string())];
+        let two = [one[0].clone(), ("abc".to_string(), "Desk".to_string())];
+        assert_eq!(wished_bot(&one, None), Ok("node-vps".into()));
+        assert_eq!(wished_bot(&two, Some("desk")), Ok("abc".into()));
+        assert_eq!(wished_bot(&two, Some("node-vps")), Ok("node-vps".into()));
+        assert!(wished_bot(&two, None).unwrap_err().contains("--on"));
+        assert!(wished_bot(&two, Some("laptop")).unwrap_err().contains("vps, Desk"));
+        assert!(wished_bot(&[], None).unwrap_err().contains("No bot"));
     }
 }
