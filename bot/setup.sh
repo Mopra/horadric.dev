@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Sets up the base for the bot on a Linux machine (Ubuntu 24.04): the user,
-# its limits, the wall to local services, its tools, the Claude Code CLI and
-# a browser it can be watched in. See README.md beside this file.
+# Sets up the base for the bot on a Linux machine (Ubuntu 24.04): its two
+# users, their limits, the wall around their ports, the tools, the Claude
+# Code CLI and a browser it can be watched in. See README.md beside this file.
 #
 # Run as root from a copy of the whole bot/ folder:  sudo bash setup.sh
 # Safe to run twice: every step looks before it acts and says what it did.
+# It also moves a machine set up by its first version (the browser and its
+# view as the bot's own user services) to this one.
 #
 # The machine may be running other people's production, so this script
 # never upgrades or removes a package, never restarts a service it did not
@@ -14,11 +16,16 @@ set -euo pipefail
 
 BOT=bot
 BOT_HOME=/home/bot
-PORT_FIRST=43100
-PORT_LAST=43199
+NODE=botnode
+NODE_HOME=/home/botnode
 PORT_DEBUG=43110
 PORT_VNC=43120
 PORT_NOVNC=43121
+ETC=/etc/horadric-bot
+CHROMIUM=/opt/horadric-bot/chromium
+WRAPPER=/usr/local/lib/horadric-bot/claude-as-bot
+SUDOERS=/etc/sudoers.d/horadric-bot
+UNITS="bot-xvfb.service bot-browser.service bot-vnc.service bot-novnc.service"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 did()  { printf '  did   %s\n' "$*"; }
@@ -31,10 +38,10 @@ pass() { printf '  pass  %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*"; FAILED=1; }
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
-for f in units/horadric-bot-wall.nft units/horadric-bot-wall.service \
+for f in units/horadric-bot-wall.nft units/horadric-bot-wall.service units/horadric-bot.slice \
          units/bot-xvfb.service units/bot-browser.service \
          units/bot-vnc.service units/bot-novnc.service \
-         apparmor/horadric-bot-chromium; do
+         apparmor/horadric-bot-chromium sudoers/horadric-bot sudoers/claude-as-bot; do
   [ -f "$HERE/$f" ] || die "missing $HERE/$f, copy the whole bot/ folder"
 done
 # Commands for the bot run from a folder it can read.
@@ -79,78 +86,112 @@ apt_add() {
   did "installed: $(grep -E '^Inst ' <<<"$plan" | awk '{print $2}' | tr '\n' ' ')"
 }
 
-# ---------------------------------------------------------------- 1. user
-step "1. The user"
-if id "$BOT" >/dev/null 2>&1; then
-  ok "user $BOT exists"
-else
-  useradd --system --create-home --home-dir "$BOT_HOME" --shell /bin/bash --user-group "$BOT"
-  did "created system user $BOT"
-fi
+# -------------------------------------------------------------- 1. users
+step "1. The users"
+# Two users, so that what the bot runs can never command the node that
+# runs it: botnode holds the node, its keys, ledger and audit; bot runs the
+# Claude sessions and the browser and cannot read any of that.
+make_user() { # name home
+  if id "$1" >/dev/null 2>&1; then
+    ok "user $1 exists"
+  else
+    useradd --system --create-home --home-dir "$2" --shell /bin/bash --user-group "$1"
+    did "created system user $1"
+  fi
+  [ "$(getent passwd "$1" | cut -d: -f6)" = "$2" ] || die "$1 has another home than $2"
+  if [ "$(stat -c %a "$2")" != 700 ]; then
+    chmod 700 "$2"
+    did "home of $1 set to 0700"
+  fi
+  case "$(passwd -S "$1" | awk '{print $2}')" in
+    L) ok "password of $1 is locked" ;;
+    *) passwd -l "$1" >/dev/null; did "locked the password of $1" ;;
+  esac
+  [ "$(id -Gn "$1")" = "$1" ] || die "$1 is in other groups than its own: $(id -Gn "$1")"
+  ok "$1 is uid $(id -u "$1"), in no group but its own"
+}
+make_user "$BOT" "$BOT_HOME"
+make_user "$NODE" "$NODE_HOME"
 BOT_UID="$(id -u "$BOT")"
-[ "$(getent passwd "$BOT" | cut -d: -f6)" = "$BOT_HOME" ] || die "$BOT has another home than $BOT_HOME"
-if [ "$(stat -c %a "$BOT_HOME")" != 700 ]; then
-  chmod 700 "$BOT_HOME"
-  did "home set to 0700"
+NODE_UID="$(id -u "$NODE")"
+
+# The viewer is the admin user the human tunnels in as to watch the
+# browser. It is the only one besides root let through to the view's ports.
+VIEWER_FILE="$ETC/wall-viewer.nft"
+VIEWER="${HORADRIC_BOT_VIEWER:-}"
+if [ -z "$VIEWER" ] && [ -f "$VIEWER_FILE" ]; then
+  VIEWER="$(sed -n 's/^define viewer = \([a-z_][a-z0-9_-]*\)$/\1/p' "$VIEWER_FILE")"
 fi
-case "$(passwd -S "$BOT" | awk '{print $2}')" in
-  L) ok "password is locked" ;;
-  *) passwd -l "$BOT" >/dev/null; did "locked the password" ;;
-esac
-if [ "$(id -Gn "$BOT")" != "$BOT" ]; then
-  die "$BOT is in other groups than its own: $(id -Gn "$BOT")"
-fi
-ok "uid $BOT_UID, in no group but its own"
+[ -n "$VIEWER" ] || VIEWER="${SUDO_USER:-}"
+[ -n "$VIEWER" ] || die "name the admin user who watches the browser: HORADRIC_BOT_VIEWER=<user> bash setup.sh"
+id "$VIEWER" >/dev/null 2>&1 || die "the viewer $VIEWER is not a user here"
+case "$VIEWER" in root|"$BOT"|"$NODE") die "the viewer must be the admin user, not $VIEWER" ;; esac
+ok "the viewer is $VIEWER"
 
 as_bot() {
   runuser -u "$BOT" -- env HOME="$BOT_HOME" USER="$BOT" LOGNAME="$BOT" \
-    XDG_RUNTIME_DIR="/run/user/$BOT_UID" \
-    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$BOT_UID/bus" \
     PATH="$BOT_HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@"
 }
 
 # -------------------------------------------------------------- 2. limits
-step "2. Limits on everything the user runs"
-SLICE="user-$BOT_UID.slice"
-LIMITS="$(mktemp)"
-cat >"$LIMITS" <<'EOF'
+step "2. Limits"
+# Claude sessions start through sudo, which opens no login session, so they
+# stay in the cgroup of the node that started them. That makes botnode's
+# slice the budget of the node and every session; the browser and its view
+# have their own slice. Together 3.5 GB, as one bot had before. Nothing
+# should run in bot's own slice any more, so it gets little.
+SLICE_CHANGED=0
+limits() { # slice max high cpu tasks
+  local f
+  f="$(mktemp)"
+  cat >"$f" <<EOF
 # Written by the Horadric bot's setup.sh. The bot shares its machine, so
 # whatever it starts can never take the memory or the CPU from the rest.
 [Slice]
-MemoryMax=3G
-MemoryHigh=2500M
-CPUQuota=150%
-TasksMax=768
+MemoryMax=$2
+MemoryHigh=$3
+CPUQuota=$4
+TasksMax=$5
 EOF
-if put "$LIMITS" "/etc/systemd/system/$SLICE.d/limits.conf" 644 root; then
-  systemctl daemon-reload
-  did "wrote /etc/systemd/system/$SLICE.d/limits.conf"
+  if put "$f" "/etc/systemd/system/$1.d/limits.conf" 644 root; then
+    SLICE_CHANGED=1
+    did "wrote /etc/systemd/system/$1.d/limits.conf"
+  else
+    ok "limits of $1 already there"
+  fi
+  rm -f "$f"
+}
+limits "user-$NODE_UID.slice" 2560M 2304M 150% 768
+limits "user-$BOT_UID.slice" 1G 896M 100% 256
+if put "$HERE/units/horadric-bot.slice" /etc/systemd/system/horadric-bot.slice 644 root; then
+  SLICE_CHANGED=1
+  did "wrote horadric-bot.slice, the browser's budget"
 else
-  ok "limits file already there"
+  ok "horadric-bot.slice already there"
 fi
-rm -f "$LIMITS"
+[ "$SLICE_CHANGED" = 1 ] && systemctl daemon-reload
 
-if [ -e "/var/lib/systemd/linger/$BOT" ]; then
-  ok "linger is on"
+if [ -e "/var/lib/systemd/linger/$NODE" ]; then
+  ok "linger is on for $NODE"
 else
-  loginctl enable-linger "$BOT"
-  did "linger on, so its services run without a login"
+  loginctl enable-linger "$NODE"
+  did "linger on for $NODE, so the node runs without a login"
 fi
-for _ in $(seq 50); do
-  [ -S "/run/user/$BOT_UID/bus" ] && break
-  sleep 0.2
-done
-[ -S "/run/user/$BOT_UID/bus" ] || die "the user manager of $BOT did not start"
 
 # ---------------------------------------------------------------- 3. wall
-step "3. The wall to local services"
+step "3. The wall around the bot's ports"
 command -v nft >/dev/null || die "nft is not installed"
 WALL_CHANGED=0
-put "$HERE/units/horadric-bot-wall.nft" /etc/horadric-bot/wall.nft 644 root && WALL_CHANGED=1
+VF="$(mktemp)"
+printf '# Written by setup.sh: the admin user let through to the view of the browser.\ndefine viewer = %s\n' "$VIEWER" >"$VF"
+put "$VF" "$VIEWER_FILE" 644 root && WALL_CHANGED=1
+rm -f "$VF"
+put "$HERE/units/horadric-bot-wall.nft" "$ETC/wall.nft" 644 root && WALL_CHANGED=1
 if put "$HERE/units/horadric-bot-wall.service" /etc/systemd/system/horadric-bot-wall.service 644 root; then
   systemctl daemon-reload
   WALL_CHANGED=1
 fi
+nft -c -f "$ETC/wall.nft" || die "the wall's rules do not load"
 systemctl is-enabled -q horadric-bot-wall.service 2>/dev/null || systemctl enable -q horadric-bot-wall.service
 if ! systemctl is-active -q horadric-bot-wall.service; then
   systemctl start horadric-bot-wall.service
@@ -176,7 +217,7 @@ else
 fi
 
 # -------------------------------------------------------------- 5. claude
-step "5. Claude Code for $BOT"
+step "5. Claude Code for $BOT, and the one way $NODE starts it"
 if [ -x "$BOT_HOME/.local/bin/claude" ]; then
   ok "claude is installed"
 else
@@ -184,26 +225,64 @@ else
     || die "the Claude Code installer failed"
   did "installed claude with the native installer (not logged in)"
 fi
+# sudo matches the path it is given, and the CLI is a link into a versions
+# folder the bot writes. A wrapper owned by root is a path the bot cannot
+# swap, so the rule names that and nothing else.
+if put "$HERE/sudoers/claude-as-bot" "$WRAPPER" 755 root; then
+  did "installed $WRAPPER"
+else
+  ok "$WRAPPER is there"
+fi
+chmod 755 "$(dirname "$WRAPPER")"
+SU_TMP="$(mktemp)"
+install -m 440 "$HERE/sudoers/horadric-bot" "$SU_TMP"
+visudo -cqf "$SU_TMP" >/dev/null || { rm -f "$SU_TMP"; die "the sudo rule does not parse"; }
+if [ -f "$SUDOERS" ] && cmp -s "$SU_TMP" "$SUDOERS"; then
+  ok "sudo rule is there"
+else
+  # A name with a dot is skipped by sudo, so a half written file is never read.
+  install -m 440 -o root -g root "$SU_TMP" "/etc/sudoers.d/.horadric-bot.new"
+  mv -f /etc/sudoers.d/.horadric-bot.new "$SUDOERS"
+  if ! visudo -cq >/dev/null; then
+    rm -f "$SUDOERS"
+    die "sudo's whole configuration failed its check with the rule, so it was taken out again"
+  fi
+  did "wrote $SUDOERS: $NODE may run $WRAPPER as $BOT, nothing else"
+fi
+rm -f "$SU_TMP"
 
 # ------------------------------------------------------------- 6. browser
 step "6. The browser"
+# Playwright's Chromium is fetched as root into a folder owned by root. The
+# AppArmor profile that lets its sandbox use user namespaces attaches to
+# that path only, so the bot cannot put another program there.
 chrome_path() {
-  ls -d "$BOT_HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome 2>/dev/null | sort -V | tail -n 1
+  ls -d "$CHROMIUM"/chromium-*/chrome-linux*/chrome 2>/dev/null | sort -V | tail -n 1
+}
+BROWSER_CHANGED=0
+playwright() {
+  (umask 022; cd / && HOME=/root PLAYWRIGHT_BROWSERS_PATH="$CHROMIUM" npx -y playwright@latest "$@")
 }
 if [ -n "$(chrome_path)" ]; then
   ok "Chromium is at $(chrome_path)"
 else
-  runuser -l "$BOT" -c 'cd ~ && npx -y playwright@latest install --no-shell chromium' >/dev/null 2>&1 \
-    || die "Playwright could not fetch Chromium"
+  install -d -m 755 -o root -g root /opt/horadric-bot "$CHROMIUM"
+  playwright install --no-shell chromium >/dev/null 2>&1 || die "Playwright could not fetch Chromium"
   [ -n "$(chrome_path)" ] || die "Chromium is not where Playwright should have put it"
+  BROWSER_CHANGED=1
   did "fetched Chromium to $(chrome_path)"
+fi
+if [ -n "$(find /opt/horadric-bot \( ! -user root -o ! -group root -o -perm /022 \) -print -quit)" ]; then
+  chown -R root:root /opt/horadric-bot
+  chmod -R go-w /opt/horadric-bot
+  did "made /opt/horadric-bot root's alone"
 fi
 
 # Playwright knows which system libraries its Chromium needs. It is asked
 # for the list only, and the packages go through the same guard as above.
 # It also lists packages that are installed but have an update waiting;
 # apt_add skips those, so nothing that is already there is upgraded.
-DEPS_OUT="$(runuser -l "$BOT" -c 'cd ~ && npx -y playwright@latest install-deps --dry-run chromium' 2>&1 || true)"
+DEPS_OUT="$(playwright install-deps --dry-run chromium 2>&1 || true)"
 # It exits with an error when something is missing, so that says nothing.
 # Newer Playwright prints one package a line, older ones an apt command.
 DEPS="$(grep -E '^  [a-z0-9][a-z0-9+.-]*$' <<<"$DEPS_OUT" | tr -d ' ' | tr '\n' ' ' || true)"
@@ -220,25 +299,83 @@ fi
 if put "$HERE/apparmor/horadric-bot-chromium" /etc/apparmor.d/horadric-bot-chromium 644 root \
    || ! grep -q '^horadric-bot-chromium ' /sys/kernel/security/apparmor/profiles; then
   apparmor_parser -r /etc/apparmor.d/horadric-bot-chromium
+  BROWSER_CHANGED=1
   did "loaded the AppArmor profile horadric-bot-chromium"
 else
   ok "AppArmor profile is loaded"
 fi
 
-# ------------------------------------------------------- 7. user services
-step "7. The browser and its view, as services of $BOT"
+# --------------------------------------------------------------- 7. tty
+step "7. No typing into another's terminal"
+# TIOCSTI pushes keys into a terminal's input. A process the node starts
+# must never be able to type into the node's own terminal with it.
+if [ -e /proc/sys/dev/tty/legacy_tiocsti ]; then
+  TF="$(mktemp)"
+  printf '# Written by the Horadric bot setup.sh: no process may push keys into a terminal.\ndev.tty.legacy_tiocsti = 0\n' >"$TF"
+  put "$TF" /etc/sysctl.d/60-horadric-bot.conf 644 root && did "wrote /etc/sysctl.d/60-horadric-bot.conf"
+  rm -f "$TF"
+  if [ "$(cat /proc/sys/dev/tty/legacy_tiocsti)" = 1 ]; then
+    sysctl -q -w dev.tty.legacy_tiocsti=0
+    did "turned TIOCSTI off"
+  else
+    ok "TIOCSTI is off"
+  fi
+else
+  ok "this kernel has no dev.tty.legacy_tiocsti; see README.md"
+fi
+
+# ------------------------------------------------------------ 8. services
+step "8. The browser and its view, as system services run as $BOT"
+# The first version ran these as the bot's own user services, which the bot
+# could edit: move the debug port off loopback, drop the sandbox. They are
+# stopped and removed, and the bot's user manager with them.
+OLD="$BOT_HOME/.config/systemd/user"
+if ls "$OLD"/bot-*.service >/dev/null 2>&1 || ls "$OLD"/default.target.wants/bot-*.service >/dev/null 2>&1; then
+  if [ -S "/run/user/$BOT_UID/bus" ]; then
+    # shellcheck disable=SC2086
+    as_bot env XDG_RUNTIME_DIR="/run/user/$BOT_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$BOT_UID/bus" \
+      systemctl --user disable --now $UNITS >/dev/null 2>&1 || true
+  fi
+  rm -f "$OLD"/bot-*.service "$OLD"/default.target.wants/bot-*.service
+  did "stopped and removed the old user services of $BOT"
+fi
+if [ -e "/var/lib/systemd/linger/$BOT" ]; then
+  loginctl disable-linger "$BOT"
+  did "linger off for $BOT: it runs nothing of its own between sessions"
+else
+  ok "linger is off for $BOT"
+fi
+for _ in $(seq 50); do
+  pgrep -u "$BOT" -f 'systemd --user' >/dev/null || break
+  sleep 0.2
+done
+# It also kept the build in the bot's cache, where the profile then
+# attached. Without the profile that build cannot sandbox, so it goes.
+if [ -d "$BOT_HOME/.cache/ms-playwright" ]; then
+  rm -rf "$BOT_HOME/.cache/ms-playwright"
+  did "removed the old build from $BOT_HOME/.cache/ms-playwright"
+fi
+
 VIEW="$BOT_HOME/.config/bot-view"
-as_bot mkdir -p "$VIEW" "$BOT_HOME/.config/systemd/user" "$BOT_HOME/.local/share/bot-browser"
+as_bot mkdir -p "$VIEW" "$BOT_HOME/.local/share/bot-browser" "$BOT_HOME/.cache" "$BOT_HOME/.local/share/pki"
 chmod 700 "$VIEW" "$BOT_HOME/.local/share/bot-browser"
-if [ -s "$VIEW/vnc-password" ]; then
+install -d -m 755 -o root -g root "$ETC"
+VNC_CHANGED=0
+if [ -s "$ETC/vnc-password" ]; then
   ok "VNC password exists"
 else
-  # VNC reads eight characters and no more.
-  (umask 077; head -c 64 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 8 >"$VIEW/vnc-password")
-  chown "$BOT:$BOT" "$VIEW/vnc-password"
-  did "made a VNC password (in $VIEW/vnc-password, not shown)"
+  # VNC reads eight characters and no more. A new one is made rather than
+  # the old one moved, since the bot could read the old one.
+  (umask 077; head -c 64 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 8 >"$ETC/vnc-password")
+  VNC_CHANGED=1
+  did "made a VNC password (in $ETC/vnc-password, not shown)"
 fi
-chmod 600 "$VIEW/vnc-password"
+chown root:root "$ETC/vnc-password"
+chmod 600 "$ETC/vnc-password"
+if [ -e "$VIEW/vnc-password" ]; then
+  rm -f "$VIEW/vnc-password"
+  did "removed the old VNC password the bot could read"
+fi
 if [ -s "$VIEW/Xauthority" ]; then
   ok "display cookie exists"
 else
@@ -247,32 +384,33 @@ else
   did "made a display cookie"
 fi
 
-UNITS="bot-xvfb.service bot-browser.service bot-vnc.service bot-novnc.service"
 CHANGED_UNITS=""
 for u in $UNITS; do
-  if put "$HERE/units/$u" "$BOT_HOME/.config/systemd/user/$u" 644 "$BOT"; then
+  if put "$HERE/units/$u" "/etc/systemd/system/$u" 644 root; then
     CHANGED_UNITS="$CHANGED_UNITS $u"
   fi
 done
 if [ -n "$CHANGED_UNITS" ]; then
-  as_bot systemctl --user daemon-reload
+  systemctl daemon-reload
   did "installed units:$CHANGED_UNITS"
 fi
+[ "$BROWSER_CHANGED" = 1 ] && CHANGED_UNITS="$CHANGED_UNITS bot-browser.service"
+[ "$VNC_CHANGED" = 1 ] && CHANGED_UNITS="$CHANGED_UNITS bot-vnc.service"
 for u in $UNITS; do
-  as_bot systemctl --user is-enabled -q "$u" 2>/dev/null || as_bot systemctl --user enable -q "$u"
-  if ! as_bot systemctl --user is-active -q "$u"; then
-    as_bot systemctl --user start "$u"
+  systemctl is-enabled -q "$u" 2>/dev/null || systemctl enable -q "$u"
+  if ! systemctl is-active -q "$u"; then
+    systemctl start "$u"
     did "started $u"
   elif [[ " $CHANGED_UNITS " == *" $u "* ]]; then
-    as_bot systemctl --user restart "$u"
+    systemctl restart "$u"
     did "restarted $u with its new unit"
   else
     ok "$u is running"
   fi
 done
 
-# ----------------------------------------------------------------- 8. git
-step "8. Git identity"
+# ----------------------------------------------------------------- 9. git
+step "9. Git identity"
 if [ "$(as_bot git config --global --get user.name || true)" = "Horadric bot" ]; then
   ok "user.name is Horadric bot"
 else
@@ -282,29 +420,84 @@ fi
 
 # -------------------------------------------------------------- the proof
 step "Checks"
-show="$(systemctl show "$SLICE" -p MemoryMax -p MemoryHigh -p CPUQuotaPerSecUSec -p TasksMax | tr '\n' ' ')"
-if [ "$show" = "MemoryHigh=2621440000 MemoryMax=3221225472 CPUQuotaPerSecUSec=1.500000s TasksMax=768 " ] \
-   || { grep -q 'MemoryMax=3221225472' <<<"$show" && grep -q 'MemoryHigh=2621440000' <<<"$show" \
-        && grep -q 'CPUQuotaPerSecUSec=1.5' <<<"$show" && grep -q 'TasksMax=768' <<<"$show"; }; then
-  pass "limits in force: $show"
-else
-  fail "limits not in force: $show"
-fi
+check_slice() { # slice max high cpu-prefix tasks
+  local m h c t
+  m="$(systemctl show "$1" -p MemoryMax --value)"
+  h="$(systemctl show "$1" -p MemoryHigh --value)"
+  c="$(systemctl show "$1" -p CPUQuotaPerSecUSec --value)"
+  t="$(systemctl show "$1" -p TasksMax --value)"
+  if [ "$m" = "$2" ] && [ "$h" = "$3" ] && [[ "$c" == "$4"* ]] && [ "$t" = "$5" ]; then
+    pass "limits of $1: memory $m, high $h, cpu $c, tasks $t"
+  else
+    fail "limits of $1 not in force: memory $m, high $h, cpu $c, tasks $t"
+  fi
+}
+check_slice "user-$NODE_UID.slice" 2684354560 2415919104 1.5 768
+check_slice "user-$BOT_UID.slice" 1073741824 939524096 1s 256
+check_slice horadric-bot.slice 1073741824 939524096 1s 512
 
 # Every TCP port something else listens on, on loopback or on all
 # addresses, must be shut to the bot and still open to everyone else.
-probe() { timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1" 2>/dev/null; }
+reach() { # user port
+  runuser -u "$1" -- timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$2" 2>/dev/null
+}
 OTHERS="$(ss -Htln | awk '{print $4}' | grep -E '^(127\.0\.0\.1|0\.0\.0\.0|\*):' | sed 's/.*://' | sort -un \
-  | awk -v a="$PORT_FIRST" -v b="$PORT_LAST" '$1 != 53 && ($1 < a || $1 > b)')"
+  | awk '$1 != 53 && ($1 < 43100 || $1 > 43199)')"
 for port in $OTHERS; do
-  if as_bot timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null; then
+  if reach "$BOT" "$port"; then
     fail "the bot reaches 127.0.0.1:$port"
-  elif probe "$port"; then
+  elif reach root "$port"; then
     pass "127.0.0.1:$port is shut to the bot and open to others"
   else
     fail "127.0.0.1:$port does not answer root either"
   fi
 done
+
+# Who gets into the bot's range. The node's ports and the spare range have
+# no listener yet, so root holds one open on each while they are tried.
+TEST_PORTS="43109 43199"
+python3 - $TEST_PORTS <<'EOF' &
+import select, socket, sys
+socks = []
+for p in sys.argv[1:]:
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind(("127.0.0.1", int(p)))
+    except OSError:
+        continue
+    s.listen(16)
+    socks.append(s)
+while socks:
+    ready, _, _ = select.select(socks, [], [], 30)
+    if not ready:
+        break
+    for s in ready:
+        s.accept()[0].close()
+EOF
+LISTENER=$!
+sleep 1
+#            port      root bot botnode viewer nobody
+while read -r port want; do
+  got=""
+  for u in root "$BOT" "$NODE" "$VIEWER" nobody; do
+    if reach "$u" "$port"; then got="${got}y"; else got="${got}n"; fi
+  done
+  if [ "$got" = "$want" ]; then
+    pass "127.0.0.1:$port for root bot botnode $VIEWER nobody: $got"
+  else
+    fail "127.0.0.1:$port for root bot botnode $VIEWER nobody: $got, wanted $want"
+  fi
+done <<EOF
+43109 yyynn
+$PORT_DEBUG yynnn
+$PORT_VNC yynyn
+$PORT_NOVNC ynnyn
+43199 yynnn
+EOF
+kill "$LISTENER" 2>/dev/null || true
+wait "$LISTENER" 2>/dev/null || true
+
 if as_bot getent hosts example.com >/dev/null; then pass "DNS works for the bot"; else fail "DNS fails for the bot"; fi
 if as_bot curl -fsS -m 20 -o /dev/null https://example.com; then
   pass "the bot reaches the outside"
@@ -312,7 +505,47 @@ else
   fail "the bot does not reach the outside"
 fi
 
-if v="$(runuser -l "$BOT" -c 'claude --version' 2>/dev/null)"; then pass "claude $v"; else fail "claude does not run"; fi
+RULES="$(sudo -l -U "$NODE" | sed -n '/may run the following/,$p' | grep -vE 'may run the following|^$' | sed 's/^ *//')"
+if [ "$RULES" = "(bot) NOPASSWD: SETENV: $WRAPPER" ] || [ "$RULES" = "(bot) SETENV: NOPASSWD: $WRAPPER" ]; then
+  pass "$NODE may run $WRAPPER as $BOT and nothing else"
+else
+  fail "the sudo rules of $NODE are: $RULES"
+fi
+if sudo -l -U "$BOT" | grep -q 'not allowed to run sudo'; then
+  pass "$BOT may not use sudo"
+else
+  fail "$BOT has sudo rules"
+fi
+if v="$(runuser -u "$NODE" -- sudo -n -u "$BOT" "$WRAPPER" / --version 2>/dev/null)"; then
+  pass "$NODE starts claude as $BOT: $v"
+else
+  fail "$NODE cannot start claude as $BOT"
+fi
+if runuser -u "$BOT" -- ls "$NODE_HOME" >/dev/null 2>&1; then
+  fail "$BOT can read $NODE_HOME"
+else
+  pass "$BOT cannot read $NODE_HOME"
+fi
+if runuser -u "$BOT" -- cat "$ETC/vnc-password" >/dev/null 2>&1; then
+  fail "$BOT can read the VNC password"
+else
+  pass "$BOT cannot read the VNC password"
+fi
+WRITABLE=""
+for p in /etc/systemd/system/bot-*.service /etc/systemd/system/horadric-bot.slice "$WRAPPER" "$SUDOERS" \
+         /etc/apparmor.d/horadric-bot-chromium "$(chrome_path)"; do
+  runuser -u "$BOT" -- test -w "$p" && WRITABLE="$WRITABLE $p"
+done
+if [ -z "$WRITABLE" ] && [ -z "$(ls "$OLD"/bot-*.service 2>/dev/null)" ]; then
+  pass "the bot can change none of its units, its browser or its rule"
+else
+  fail "the bot can write:$WRITABLE $(ls "$OLD"/bot-*.service 2>/dev/null | tr '\n' ' ')"
+fi
+if [ ! -e /proc/sys/dev/tty/legacy_tiocsti ] || [ "$(cat /proc/sys/dev/tty/legacy_tiocsti)" = 0 ]; then
+  pass "TIOCSTI is off"
+else
+  fail "TIOCSTI is on"
+fi
 
 version=""
 for _ in $(seq 30); do
@@ -329,9 +562,11 @@ CHROME_PID="$(pgrep -u "$BOT" -o -x chrome || true)"
 if [ -n "$CHROME_PID" ]; then
   if tr '\0' ' ' <"/proc/$CHROME_PID/cmdline" | grep -q -- '--no-sandbox'; then
     fail "the browser runs without its sandbox"
+  elif [ "$(readlink "/proc/$CHROME_PID/exe")" != "$(chrome_path)" ]; then
+    fail "the browser runs from $(readlink "/proc/$CHROME_PID/exe"), not $(chrome_path)"
   elif grep -q '^horadric-bot-chromium' "/proc/$CHROME_PID/attr/current" \
        && pgrep -u "$BOT" -f -- '--type=renderer' >/dev/null; then
-    pass "the browser runs sandboxed under the AppArmor profile"
+    pass "the browser runs sandboxed under the AppArmor profile, from $CHROMIUM"
   else
     fail "the browser is not under its AppArmor profile, or has no renderer"
   fi
@@ -347,20 +582,19 @@ if [ -z "$BAD" ] && grep -q ":$PORT_VNC " <<<"$LISTEN" && grep -q ":$PORT_NOVNC 
 else
   fail "the bot's listeners are wrong: $LISTEN"
 fi
-mem="$(systemctl show "$SLICE" -p MemoryCurrent --value)"
-printf '  note  the slice of %s uses %s MB of its 3072 MB\n' "$BOT" "$((mem / 1024 / 1024))"
+mem="$(systemctl show horadric-bot.slice -p MemoryCurrent --value)"
+printf '  note  the browser and its view use %s MB of their 1024 MB\n' "$((mem / 1024 / 1024))"
 
 # -------------------------------------------------------------- what is left
 step "Left to do by hand"
 cat <<EOF
   1. Log claude in:   sudo -u $BOT -i claude   (then /login)
-  2. Watch the browser from your own machine:
-       ssh -L $PORT_NOVNC:127.0.0.1:$PORT_NOVNC <user>@<host>
+  2. Watch the browser from your own machine, as $VIEWER:
+       ssh -L $PORT_NOVNC:127.0.0.1:$PORT_NOVNC $VIEWER@<host>
        open http://localhost:$PORT_NOVNC/vnc.html
-       the password:  sudo cat $VIEW/vnc-password
-  3. Not done here: the Horadric node, Claude settings and hooks, the git
-     email and credential, any sign in. Ports $PORT_FIRST to $PORT_LAST are the bot's;
-     the node must listen inside that range.
+       the password:  sudo cat $ETC/vnc-password
+  3. Not done here: the Horadric node (as $NODE, on 43100 to 43109), Claude
+     settings and hooks, the git email and credential, any sign in.
 EOF
 
 if [ "$FAILED" = 1 ]; then

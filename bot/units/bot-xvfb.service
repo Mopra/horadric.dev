@@ -1,12 +1,26 @@
 [Unit]
 Description=The bot's display (Xvfb)
+After=horadric-bot-wall.service
 
+# A system unit owned by root that runs as bot, so the bot cannot change it.
 [Service]
+User=bot
+Group=bot
+Slice=horadric-bot.slice
 # The cookie keeps other local users off the display: without it anyone
-# on the box could watch and type into the bot's browser.
-ExecStart=/usr/bin/Xvfb :99 -screen 0 1280x800x24 -nolisten tcp -auth %h/.config/bot-view/Xauthority
+# on the box could watch and type into the bot's browser. With a private
+# /tmp the others reach the display by its abstract socket only.
+ExecStart=/usr/bin/Xvfb :99 -screen 0 1280x800x24 -nolisten tcp -auth /home/bot/.config/bot-view/Xauthority
 Restart=on-failure
 RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

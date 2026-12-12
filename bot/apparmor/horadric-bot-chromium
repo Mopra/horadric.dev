@@ -4,11 +4,15 @@
 # and exists only to give the bot's Chromium a name that may use them.
 # The other way out is running the browser without its sandbox, which the
 # bot never does.
+#
+# It attaches only to a build in a folder owned by root. Keyed on a path
+# the bot could write, it would hand user namespaces to any program the
+# bot put there.
 
 abi <abi/4.0>,
 include <tunables/global>
 
-profile horadric-bot-chromium /home/bot/.cache/ms-playwright/chromium-*/chrome-linux*/chrome flags=(unconfined) {
+profile horadric-bot-chromium /opt/horadric-bot/chromium/chromium-*/chrome-linux*/chrome flags=(unconfined) {
   userns,
 
   # Site-specific additions and overrides. See local/README for details.

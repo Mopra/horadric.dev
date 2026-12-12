@@ -1,0 +1,12 @@
+[Unit]
+Description=The Horadric bot's browser and its view
+Before=slices.target
+
+# The bot shares its machine, so its browser can never take the memory or
+# the CPU from the rest. The node and the Claude sessions it starts have
+# their own cap, on the user slice of botnode (see setup.sh).
+[Slice]
+MemoryMax=1G
+MemoryHigh=896M
+CPUQuota=100%
+TasksMax=512

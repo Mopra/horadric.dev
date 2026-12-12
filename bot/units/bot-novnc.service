@@ -4,9 +4,20 @@ Requires=bot-vnc.service
 After=bot-vnc.service
 
 [Service]
+User=bot
+Group=bot
+Slice=horadric-bot.slice
 ExecStart=/usr/bin/websockify --web /usr/share/novnc 127.0.0.1:43121 127.0.0.1:43120
 Restart=on-failure
 RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

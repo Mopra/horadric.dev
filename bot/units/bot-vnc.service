@@ -4,12 +4,27 @@ Requires=bot-xvfb.service
 After=bot-xvfb.service
 
 [Service]
-ExecStartPre=/bin/sh -c 'i=0; while [ ! -S /tmp/.X11-unix/X99 ]; do i=$$((i+1)); [ $$i -gt 50 ] && exit 1; sleep 0.2; done'
+User=bot
+Group=bot
+Slice=horadric-bot.slice
+ExecStartPre=/bin/sh -c 'i=0; until grep -q "@/tmp/.X11-unix/X99" /proc/net/unix; do i=$$((i+1)); [ $$i -gt 50 ] && exit 1; sleep 0.2; done'
+# The password is root's. The "!" runs this one line as root but inside
+# the unit's private /tmp, whose folder on the host only root may enter,
+# so x11vnc can read its copy and the rest of the bot cannot.
+ExecStartPre=!/usr/bin/install -m 0400 -o bot -g bot /etc/horadric-bot/vnc-password /tmp/vnc-password
 # -rfbportv6 -1 is what keeps it on 127.0.0.1: with -no6 and -noipv6
 # alone the VNC library still opens [::1]:5900, outside the bot's range.
-ExecStart=/usr/bin/x11vnc -display :99 -auth %h/.config/bot-view/Xauthority -passwdfile %h/.config/bot-view/vnc-password -localhost -no6 -noipv6 -rfbport 43120 -rfbportv6 -1 -forever -shared -nolookup -quiet
+ExecStart=/usr/bin/x11vnc -display :99 -auth /home/bot/.config/bot-view/Xauthority -passwdfile /tmp/vnc-password -localhost -no6 -noipv6 -rfbport 43120 -rfbportv6 -1 -forever -shared -nolookup -quiet
 Restart=on-failure
 RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

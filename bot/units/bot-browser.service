@@ -3,16 +3,33 @@ Description=The bot's browser (Playwright's Chromium on the bot's display)
 Requires=bot-xvfb.service
 After=bot-xvfb.service
 
+# A system unit owned by root that runs as bot, so the bot can neither move
+# the debug port off loopback nor add a flag.
 [Service]
+User=bot
+Group=bot
+Slice=horadric-bot.slice
 Environment=DISPLAY=:99
-Environment=XAUTHORITY=%h/.config/bot-view/Xauthority
-ExecStartPre=/bin/sh -c 'i=0; while [ ! -S /tmp/.X11-unix/X99 ]; do i=$$((i+1)); [ $$i -gt 50 ] && exit 1; sleep 0.2; done'
-# Playwright names the folder after the build, so the newest one is looked
-# up at start. Never add a flag that turns the sandbox off: the AppArmor
-# profile horadric-bot-chromium is what lets the sandbox work.
-ExecStart=/bin/sh -c 'exec "$$(ls -d "$$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome | sort -V | tail -n 1)" --user-data-dir="$$HOME/.local/share/bot-browser" --remote-debugging-port=43110 --remote-debugging-address=127.0.0.1 --no-first-run --no-default-browser-check --password-store=basic --window-position=0,0 --window-size=1280,800 about:blank'
+Environment=XAUTHORITY=/home/bot/.config/bot-view/Xauthority
+# The display's socket file is in Xvfb's private /tmp; its abstract twin is
+# what the browser connects to.
+ExecStartPre=/bin/sh -c 'i=0; until grep -q "@/tmp/.X11-unix/X99" /proc/net/unix; do i=$$((i+1)); [ $$i -gt 50 ] && exit 1; sleep 0.2; done'
+# The build lives in a folder owned by root, the only path the AppArmor
+# profile horadric-bot-chromium attaches to, and Playwright names its folder
+# after the build, so the newest is looked up at start. Never add a flag
+# that turns the sandbox off: that profile is what lets the sandbox work.
+ExecStart=/bin/sh -c 'exec "$$(ls -d /opt/horadric-bot/chromium/chromium-*/chrome-linux*/chrome | sort -V | tail -n 1)" --user-data-dir=/home/bot/.local/share/bot-browser --remote-debugging-port=43110 --remote-debugging-address=127.0.0.1 --no-first-run --no-default-browser-check --password-store=basic --window-position=0,0 --window-size=1280,800 about:blank'
 Restart=on-failure
 RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/bot/.local/share/bot-browser /home/bot/.local/share/pki /home/bot/.cache -/home/bot/.pki
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

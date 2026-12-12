@@ -1,0 +1,25 @@
+#!/bin/sh
+# Installed by setup.sh as /usr/local/lib/horadric-bot/claude-as-bot (root,
+# 0755). The node, as botnode, starts a session with
+#
+#   sudo -n -u bot [VAR=value ...] /usr/local/lib/horadric-bot/claude-as-bot DIR [claude args]
+#
+# DIR is where the session works and must be a folder bot can enter: the
+# node's own working folder is under /home/botnode, which bot cannot read.
+# The CLI updates itself in the bot's home, so the link is followed at
+# every start rather than a version being named here.
+set -eu
+if [ "$(id -un)" != bot ]; then
+  echo "claude-as-bot: runs as bot, through sudo" >&2
+  exit 64
+fi
+if [ $# -lt 1 ]; then
+  echo "usage: claude-as-bot DIR [claude args]" >&2
+  exit 64
+fi
+cd "$1"
+shift
+HOME=/home/bot USER=bot LOGNAME=bot SHELL=/bin/bash
+PATH=/home/bot/.local/bin:/usr/local/bin:/usr/bin:/bin
+export HOME USER LOGNAME SHELL PATH
+exec /home/bot/.local/bin/claude "$@"

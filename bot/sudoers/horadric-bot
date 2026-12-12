@@ -1,0 +1,9 @@
+# Installed by setup.sh as /etc/sudoers.d/horadric-bot (root, 0440).
+#
+# The node runs as botnode and starts each Claude Code session as bot, so
+# a session can never reach the node's keys, its ledger or its control
+# socket. This is the one thing botnode may run as anyone else: a wrapper
+# owned by root that starts the bot's Claude Code and nothing more. SETENV
+# lets the node hand a session the variables it needs (its hook port, its
+# session id); the wrapper sets HOME and PATH itself.
+botnode ALL=(bot) NOPASSWD:SETENV: /usr/local/lib/horadric-bot/claude-as-bot
