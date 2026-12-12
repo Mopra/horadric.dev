@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Installs the bot's policy and its home template. Run as root on the box.
 #
-#   install-policy.sh "<the human's name>" <cdp port>
+#   install-policy.sh "<the human's name>" <cdp port> <their mail address> <their mail domain>
 #
-# Safe to run again: it replaces the policy, keeps what the human changed
-# in the bot's home, and logs in to nothing.
+# The address and domain decide which forwards go without a question.
+# They are written to the box only, never to the repository.
+#
+# Safe to run again: it replaces the policy and the config, keeps the
+# host lists once they hold anything, keeps what the human changed in
+# the bot's home, and logs in to nothing.
 #
 # Optional, from the environment:
 #   BOT_USER              the Linux user, default bot
@@ -14,17 +18,27 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 \"<the human's name>\" <cdp port>" >&2
+    echo "usage: $0 \"<the human's name>\" <cdp port> <their mail address> <their mail domain>" >&2
     exit 2
 }
 
-[ $# -eq 2 ] || usage
+[ $# -eq 4 ] || usage
 HUMAN_NAME=$1
 CDP_PORT=$2
+HUMAN_ADDRESS=$3
+HUMAN_DOMAIN=${4#@}
 case "$CDP_PORT" in
     '' | *[!0-9]*) echo "the cdp port must be a number" >&2; usage ;;
 esac
 [ -n "$HUMAN_NAME" ] || usage
+case "$HUMAN_ADDRESS" in
+    *@*.*) ;;
+    *) echo "the mail address must look like name@domain" >&2; usage ;;
+esac
+case "$HUMAN_DOMAIN" in
+    *.* ) ;;
+    *) echo "the mail domain must look like example.com" >&2; usage ;;
+esac
 [ "$(id -u)" -eq 0 ] || { echo "run this as root" >&2; exit 1; }
 
 BOT_USER=${BOT_USER:-bot}
@@ -76,10 +90,59 @@ put() {
 
 echo "Policy"
 install -d -o root -g root -m 0755 "$POLICY_DST"
+# install -d leaves an existing folder as it was found.
+chown root:root "$POLICY_DST"
+chmod 0755 "$POLICY_DST"
 install -o root -g root -m 0644 "$POLICY_SRC/managed-settings.json" "$POLICY_DST/managed-settings.json"
 install -o root -g root -m 0755 "$POLICY_SRC/line.py" "$POLICY_DST/line.py"
 install -o root -g root -m 0644 "$POLICY_SRC/README.md" "$POLICY_DST/README.md"
 did "$POLICY_DST/managed-settings.json, line.py and README.md, owned by root"
+
+# The hook runs as `python3 -I -S`. It must answer under those flags,
+# or every call it should stop would pass.
+grep -qF '/usr/bin/python3 -I -S /etc/claude-code/line.py' "$POLICY_DST/managed-settings.json" \
+    || { echo "managed-settings.json does not run the hook with -I -S" >&2; exit 1; }
+ANSWER=$(printf '{}' | HOME=/nonexistent HORADRIC_BOT_AUDIT=/dev/null/audit /usr/bin/python3 -I -S "$POLICY_DST/line.py" 2>/dev/null || true)
+case "$ANSWER" in
+    *'"permissionDecision": "ask"'*) did "the hook answers under python3 -I -S" ;;
+    *) echo "the hook did not answer under python3 -I -S: $ANSWER" >&2; exit 1 ;;
+esac
+
+# The human's own address and domain. Replaced on every run.
+python3 -I -S - "$POLICY_DST/line-config.json.new" "$HUMAN_ADDRESS" "$HUMAN_DOMAIN" <<'PY'
+import json, sys
+
+target, address, domain = sys.argv[1:4]
+with open(target, "w", encoding="utf-8") as handle:
+    json.dump({"human_address": address.strip().lower(), "human_domain": domain.strip().lower()}, handle, indent=2)
+    handle.write("\n")
+PY
+chown root:root "$POLICY_DST/line-config.json.new"
+chmod 0644 "$POLICY_DST/line-config.json.new"
+mv -f "$POLICY_DST/line-config.json.new" "$POLICY_DST/line-config.json"
+did "$POLICY_DST/line-config.json: forwards inside $HUMAN_DOMAIN go without a question"
+
+# The named hosts of the human's own life. Written empty once, then the
+# human's: a list that holds anything is never overwritten.
+host_list() {
+    local file=$1 what=$2
+    if [ -s "$file" ]; then
+        did "$file exists and is kept"
+    else
+        cat >"$file" <<EOF
+# $what
+# One host per line. A host matches itself and everything under it.
+# Lines starting with # are ignored. Owned by root: the bot cannot change it.
+# Filled by the human, or by the session that installs the bot, here on
+# this box. Never in the repository.
+EOF
+        did "$file written empty, for the human to fill"
+    fi
+    chown root:root "$file"
+    chmod 0644 "$file"
+}
+host_list "$POLICY_DST/hosts-ask.txt" "Sites that always ask first: the human's banks, payment pages, tax and public sites."
+host_list "$POLICY_DST/hosts-deny.txt" "Sites never opened: where the human's passwords are kept."
 
 echo "Home"
 as_bot mkdir -p "$ME/out" "$BOT_HOME/.claude"
@@ -172,4 +235,4 @@ else
 fi
 
 echo "Done. Nothing was logged in to."
-echo "Still the human's: log claude in as $BOT_USER, then check the list at the end of $POLICY_DST/README.md."
+echo "Still the human's: fill $POLICY_DST/hosts-ask.txt and hosts-deny.txt, log claude in as $BOT_USER, then check the list at the end of $POLICY_DST/README.md."
