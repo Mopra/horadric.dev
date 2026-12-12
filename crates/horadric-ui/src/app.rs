@@ -3065,6 +3065,12 @@ fn project_menu(key: &str) {
             items.push(Item::Submenu("Reopen closed session".into(), sub));
         }
     }
+    let bot = with_app(|app| app.bot_cluster_lines(key)).unwrap_or_default();
+    if !bot.is_empty() {
+        items.push(Item::Separator);
+        items.extend(bot);
+        items.push(Item::Separator);
+    }
     items.extend([
         Item::action(QUESTS, "Quest log..."),
         Item::action(CONTEXT, "Context..."),
@@ -3153,6 +3159,7 @@ fn project_menu(key: &str) {
         (Some(CONTEXT), _) => return push(Input::Context(contextpanel::Ask::Open(key.into()))),
         (Some(SETTINGS), _) => return open_settings(Some(key.to_string())),
         (Some(i), _) if crate::vault::settings::menu_picked(key, IDENTITY, i) => return,
+        (Some(i), _) if with_app(|app| app.bot_cluster_picked(key, i)) == Some(true) => return,
         (Some(TEAM_SHARE), _) => {
             if let Some((_, lore)) = &team_share {
                 crate::tray::flip_team_share(lore);

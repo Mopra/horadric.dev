@@ -485,14 +485,7 @@ impl App {
                 self.bot_compose(&cluster);
                 Ok(())
             }
-            (BOT_HOLD, _) => {
-                let on = self
-                    .far
-                    .peers
-                    .get(&key)
-                    .is_some_and(|p| hold_pick(p.tasks.hold, p.tasks.usage));
-                self.bot_tell(&key, afar::hold_message(on))
-            }
+            (BOT_HOLD, _) => self.bot_flip_hold(&key),
             (TASK_SAY, Some(t)) => {
                 ask_later(Composer::Say {
                     cluster,
@@ -504,6 +497,53 @@ impl App {
             }
             (TASK_STOP, Some(t)) => self.bot_tell(&key, afar::stop_message(&t.intent)),
             _ => Ok(()),
+        };
+        if let Err(why) = told {
+            let name = self.bot_name(&key);
+            self.toasts.show(Kind::Failed, &name, &why);
+        }
+        true
+    }
+
+    /// Asks bot `key` to hold while it is free, and to go on while
+    /// anything holds it.
+    fn bot_flip_hold(&mut self, key: &str) -> Result<(), String> {
+        let on = (self.far.peers.get(key)).is_some_and(|p| hold_pick(p.tasks.hold, p.tasks.usage));
+        self.bot_tell(key, afar::hold_message(on))
+    }
+
+    /// The bot's lines on the menu of cluster `cluster`, since a bot with
+    /// no tile yet has no other way to be given work. Empty for a cluster
+    /// of a brother that is no bot.
+    pub(in crate::app) fn bot_cluster_lines(&self, cluster: &str) -> Vec<Item> {
+        let Some((key, _)) = afar::split_key(cluster) else {
+            return Vec::new();
+        };
+        let Some(p) = self.far.peers.get(key).filter(|p| p.bot) else {
+            return Vec::new();
+        };
+        lines(&Offer {
+            up: self.bot_up(key),
+            control: p.control,
+            hold: p.tasks.hold,
+            usage: p.tasks.usage,
+            task: None,
+        })
+    }
+
+    /// Acts on a pick of [`App::bot_cluster_lines`]; false for any other.
+    pub(in crate::app) fn bot_cluster_picked(&mut self, cluster: &str, picked: usize) -> bool {
+        let Some((key, _)) = afar::split_key(cluster) else {
+            return false;
+        };
+        let key = key.to_string();
+        let told = match picked {
+            BOT_TASK => {
+                self.bot_compose(cluster);
+                Ok(())
+            }
+            BOT_HOLD => self.bot_flip_hold(&key),
+            _ => return false,
         };
         if let Err(why) = told {
             let name = self.bot_name(&key);
