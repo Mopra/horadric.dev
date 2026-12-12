@@ -531,7 +531,13 @@ impl node_bot::Host for BotHost {
             cwd: start.cwd.to_string_lossy().into_owned(),
             args: start.args,
         };
-        start_in(&self.node, asked, start.tree)
+        // Only a task no human sent says so to its session.
+        let env = if start.unattended {
+            vec![(node_bot::UNATTENDED_ENV.to_string(), "1".to_string())]
+        } else {
+            Vec::new()
+        };
+        start_in(&self.node, asked, start.tree, env)
     }
 
     fn type_in(&self, session: &str, bytes: &[u8]) -> bool {
@@ -854,12 +860,18 @@ fn leave_on_term(node: &Shared) {
 /// Starts a session in a host of its own, as `horadric new` or a viewer's
 /// `start` asked. Answers its id.
 fn start(node: &Shared, asked: NewSession) -> Result<String, String> {
-    start_in(node, asked, None)
+    start_in(node, asked, None, Vec::new())
 }
 
 /// [`start`], for a session whose folder is the worktree `tree`, kept
-/// with it as a session's own worktree is.
-fn start_in(node: &Shared, asked: NewSession, tree: Option<Worktree>) -> Result<String, String> {
+/// with it as a session's own worktree is, and with `env` beside what
+/// every session's program is given.
+fn start_in(
+    node: &Shared,
+    asked: NewSession,
+    tree: Option<Worktree>,
+    env: Vec<(String, String)>,
+) -> Result<String, String> {
     let cwd = PathBuf::from(&asked.cwd);
     if !cwd.is_dir() {
         return Err(format!("{} is not a folder here", asked.cwd));
@@ -883,7 +895,7 @@ fn start_in(node: &Shared, asked: NewSession, tree: Option<Worktree>) -> Result<
         }
         id
     };
-    let attached = launch(&id, cwd, asked.args.clone())?;
+    let attached = launch(&id, cwd, asked.args.clone(), env)?;
     {
         let mut n = lock(node);
         let mut s = Session::new(&id, asked.name.unwrap_or(base), asked.cwd.clone());
@@ -900,8 +912,13 @@ fn start_in(node: &Shared, asked: NewSession, tree: Option<Worktree>) -> Result<
 }
 
 /// Runs `claude` with `args` in `cwd`, in a host of its own for session
-/// `id`.
-fn launch(id: &str, cwd: PathBuf, args: Vec<String>) -> Result<Attached, String> {
+/// `id`, with `env` beside what tells its hooks whose session it is.
+fn launch(
+    id: &str,
+    cwd: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+) -> Result<Attached, String> {
     let instance = horadric_hooks::instance();
     if !cwd.is_dir() {
         return Err(format!("{} is not a folder here", cwd.display()));
@@ -917,10 +934,11 @@ fn launch(id: &str, cwd: PathBuf, args: Vec<String>) -> Result<Attached, String>
         Vec::new()
     };
     line.extend(args);
-    let env_set = vec![
+    let mut env_set = vec![
         (SESSION_ENV.to_string(), id.to_string()),
         (OWNER_ENV.to_string(), horadric_hooks::port().to_string()),
     ];
+    env_set.extend(env);
     let spec = Spec {
         pipe: pipe_name(&instance, id),
         command: horadric_pty::Command {
@@ -972,7 +990,7 @@ fn resume(node: &Shared, id: &str) -> Result<(), String> {
             Agent::Claude.carry_on(conversation, &args),
         )
     };
-    let attached = launch(id, cwd, carry)?;
+    let attached = launch(id, cwd, carry, Vec::new())?;
     {
         let mut n = lock(node);
         if let Some(s) = n.registry.get_mut(id) {
@@ -1431,7 +1449,11 @@ fn install() -> Result<(), String> {
     if let Some(dir) = unit.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    std::fs::write(&unit, framing::unit_text(exe))
+    let text = node_bot::unit_with_port(
+        &framing::unit_text(exe),
+        std::env::var("HORADRIC_PORT").ok().as_deref(),
+    );
+    std::fs::write(&unit, text)
         .map_err(|e| format!("{}: {e}", unit.display()))?;
     let settings =
         horadric_hooks::install::settings_path().ok_or("cannot find your home directory")?;

@@ -633,6 +633,38 @@ pub struct Start {
     /// A repo task's worktree, kept with the session as a session's own.
     pub tree: Option<Worktree>,
     pub args: Vec<String>,
+    /// No human sent the task: the host then sets [`UNATTENDED_ENV`] for
+    /// the session. Never for a task a controller sent.
+    pub unattended: bool,
+}
+
+/// Set to `1` in the session of a task no human sent, one the clock
+/// started (docs/plan/bot.md, stage 4), so what runs in it can tell that
+/// nobody asked just now.
+pub const UNATTENDED_ENV: &str = "HORADRIC_BOT_UNATTENDED";
+
+/// Whether the task of a launch is one no human sent. None is yet: every
+/// task comes from a controller's `task`. When the clock starts tasks,
+/// this is where its word is read, and the one place that says so.
+const fn unattended() -> bool {
+    false
+}
+
+/// The systemd unit `text` with the port the node was installed under
+/// (`HORADRIC_PORT`), so the service listens where its hooks were told
+/// to post and its commands look for it. Unchanged with no port chosen.
+pub fn unit_with_port(text: &str, port: Option<&str>) -> String {
+    match port.map(str::trim).filter(|p| p.parse::<u16>().is_ok()) {
+        Some(port) => text.replacen(
+            "[Service]
+",
+            &format!("[Service]
+Environment=HORADRIC_PORT={port}
+"),
+            1,
+        ),
+        None => text.to_string(),
+    }
 }
 
 /// What the machine knows of a session, for its last reply.
@@ -1019,6 +1051,7 @@ impl Bot {
                 ports: None,
             }),
             args,
+            unattended: unattended(),
         });
         if started.is_err() {
             // Nothing ran in it: an empty branch left behind would only
@@ -1043,6 +1076,7 @@ impl Bot {
             cwd: PathBuf::from(home),
             tree: None,
             args,
+            unattended: unattended(),
         })
     }
 
@@ -1226,6 +1260,29 @@ mod tests {
         );
         assert_eq!(session_name("bot/fix-it", ""), "fix-it");
         assert_eq!(session_name("", "out/find-a-dentist"), "find-a-dentist");
+    }
+
+    #[test]
+    fn a_unit_installed_under_a_port_listens_on_it() {
+        let unit = "[Unit]
+Description=x
+
+[Service]
+ExecStart=/h node
+";
+        assert_eq!(
+            unit_with_port(unit, Some("43100")),
+            "[Unit]
+Description=x
+
+[Service]
+Environment=HORADRIC_PORT=43100
+ExecStart=/h node
+"
+        );
+        assert_eq!(unit_with_port(unit, None), unit);
+        assert_eq!(unit_with_port(unit, Some("x
+ExecStartPre=/bin/sh")), unit);
     }
 
     #[test]
