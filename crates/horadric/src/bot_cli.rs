@@ -21,6 +21,17 @@ usage: horadric bot task \"<prompt>\" [--project <p>] [--on <machine>] [--model 
 /// bot's answer comes over a link that may cross the relay.
 const WAIT: Duration = Duration::from_secs(20);
 
+/// How long the human on the PC has to say yes to a wish, as the app
+/// (`bot_view.rs`, `ASK_FOR`) gives them.
+const ASK_FOR: Duration = Duration::from_secs(600);
+
+/// Whether the app puts `wish` to the human before sending it, the rule
+/// of `asks_first` in `bot_view.rs`: only a hold, which stops work, goes
+/// unasked.
+fn asks_first(wish: &Wish) -> bool {
+    !matches!(wish, Wish::Hold { hold: true, .. })
+}
+
 /// What was typed after `horadric bot`, the options taken out.
 #[derive(Debug, PartialEq, Eq)]
 struct Typed {
@@ -111,10 +122,21 @@ fn ask(dir: &Path, wish: &Wish) -> Result<(), String> {
         .and_then(|_| std::fs::rename(&partial, &path))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let answer = inbox.join(format!("{id}{}", afar::ANSWER));
-    let until = Instant::now() + WAIT;
+    let wait = if asks_first(wish) {
+        println!("The wish waits for a yes on the PC (up to 10 minutes).");
+        ASK_FOR + WAIT
+    } else {
+        WAIT
+    };
+    let start = Instant::now();
+    let until = start + wait;
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(200));
         let Ok(text) = std::fs::read_to_string(&answer) else {
+            // An app that never took it is not waited on for the human.
+            if start.elapsed() > WAIT && std::fs::remove_file(&path).is_ok() {
+                return Err("Horadric did not take the wish. Is it a build that knows the bot?".into());
+            }
             continue;
         };
         // Half written: read again at the next look.

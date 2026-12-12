@@ -12,13 +12,20 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use horadric_core::afar::{self, BotHeard, Granted, Wish};
 use horadric_core::bot::{Kind as Delivery, State};
 use serde_json::json;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+use windows::core::{BOOL, HSTRING};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumThreadWindows, KillTimer, MessageBoxW, PostMessageW, SetTimer, IDCANCEL, IDOK,
+    MB_DEFBUTTON2, MB_ICONQUESTION, MB_OKCANCEL, MB_TOPMOST, WM_COMMAND,
+};
 
 use super::super::{ask_beside, unix_now, with_app, App};
 use crate::ask;
@@ -35,11 +42,22 @@ const TASK_STOP: usize = 2463;
 /// wish's place waits for the bot's answer.
 const ANSWER_FOR: Duration = Duration::from_secs(600);
 
+/// How long a wish of `horadric bot` waits for the human's yes before it
+/// is thrown away as a no.
+const ASK_FOR: Duration = Duration::from_secs(600);
+
+/// How much of a wish's text the box shows.
+const ASK_SHOWS: usize = 200;
+
 /// What the bots need kept that is no one brother's.
 #[derive(Default)]
 pub(super) struct Bots {
     /// Counts the intents made, so two in one millisecond differ.
     count: u64,
+    /// Counts the boxes put to the human, each answer's token.
+    asks: u64,
+    /// Wishes of `horadric bot` waiting for the human's yes, by token.
+    asked: HashMap<u64, Asked>,
     /// Wishes of `horadric bot` that wait for the bot's answer: by the
     /// message asked and the task's intent, the wish's id and when.
     wishes: HashMap<(&'static str, String), (String, u64)>,
@@ -386,6 +404,97 @@ fn answer(id: &str, ok: bool, text: &str) {
     let path = dir.join(afar::INBOX).join(format!("{id}{}", afar::ANSWER));
     if let Err(e) = std::fs::write(&path, body) {
         eprintln!("horadric: cannot answer `horadric bot`: {e}");
+    }
+}
+
+/// A wish of `horadric bot` put to the human and not yet answered.
+pub(super) struct Asked {
+    id: String,
+    wish: Wish,
+    at: u64,
+    /// The thread whose box asks, 0 until it shows, so a lapsed box can
+    /// be taken off the screen.
+    thread: Arc<AtomicU32>,
+}
+
+/// Whether a wish from the inbox waits for the human's yes. Any program
+/// of this user can write the inbox, a coding session in someone else's
+/// repository too, and the bot acts in the human's name with their mail
+/// and browser. Only a hold goes unasked: it stops work, never starts it.
+/// `bot_cli.rs` keeps the same rule to tell the typer it waits.
+pub(super) fn asks_first(wish: &Wish) -> bool {
+    !matches!(wish, Wish::Hold { hold: true, .. })
+}
+
+/// What the box says of `wish`, its text cut to what can be read at once.
+pub(super) fn asked_text(wish: &Wish) -> String {
+    let cut = |text: &str| {
+        let mut shown: String = text.chars().take(ASK_SHOWS).collect();
+        if text.chars().count() > ASK_SHOWS {
+            shown.push_str("...");
+        }
+        shown
+    };
+    let wants = match wish {
+        Wish::Task { prompt, .. } => format!("give the bot a task: {}", cut(prompt)),
+        Wish::Say { task, text, .. } => {
+            format!("say to the bot's task \"{}\": {}", cut(task), cut(text))
+        }
+        Wish::Stop { task, .. } => format!("stop the bot's task \"{}\"", cut(task)),
+        Wish::Hold { hold: true, .. } => "hold the bot".into(),
+        Wish::Hold { hold: false, .. } => "let the held bot work again".into(),
+    };
+    format!("A program on this PC wants to {wants}.\n\nSend it?")
+}
+
+/// Answers to the boxes, by token: yes or no.
+static SAID: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+
+fn said(token: u64, yes: bool) {
+    SAID.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((token, yes));
+}
+
+/// Puts `text` to the human on a thread of its own, so nothing waits on
+/// the click; the answer is taken at the next check. OK and Cancel with
+/// Cancel the default, as the Town Portal's box: stray typing in a
+/// session can then only refuse.
+fn show_ask(token: u64, text: String, thread: Arc<AtomicU32>) {
+    let spawned = std::thread::Builder::new()
+        .name("bot-ask".into())
+        .spawn(move || {
+            thread.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+            let yes = unsafe {
+                MessageBoxW(
+                    None,
+                    &HSTRING::from(text),
+                    &HSTRING::from("Horadric bot"),
+                    MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST,
+                )
+            } == IDOK;
+            said(token, yes);
+        });
+    if spawned.is_err() {
+        said(token, false);
+    }
+}
+
+/// Presses Cancel on the box of `thread`.
+fn cancel_box(thread: u32) {
+    unsafe extern "system" fn press(hwnd: HWND, _: LPARAM) -> BOOL {
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_COMMAND,
+            WPARAM(IDCANCEL.0 as usize),
+            LPARAM(0),
+        );
+        true.into()
+    }
+    if thread != 0 {
+        unsafe {
+            let _ = EnumThreadWindows(thread, Some(press), LPARAM(0));
+        }
     }
 }
 
@@ -803,6 +912,7 @@ impl App {
             .bot
             .wishes
             .retain(|_, (_, at)| now.saturating_sub(*at) < ANSWER_FOR.as_secs());
+        self.bot_asked(now);
         self.bot_inbox();
         self.bot_board();
     }
@@ -854,6 +964,7 @@ impl App {
                 continue;
             }
             match serde_json::from_str::<Wish>(&text) {
+                Ok(wish) if asks_first(&wish) => self.bot_ask(id, wish),
                 Ok(wish) => {
                     if let Err(why) = self.bot_wish(id, wish) {
                         answer(id, false, &why);
@@ -861,6 +972,73 @@ impl App {
                 }
                 Err(e) => answer(id, false, &format!("The wish does not read: {e}")),
             }
+        }
+    }
+
+    /// Puts wish `id` to the human. One box at a time, so a program that
+    /// floods the inbox cannot bury the screen in them.
+    fn bot_ask(&mut self, id: &str, wish: Wish) {
+        if !self.far.bot.asked.is_empty() {
+            eprintln!("horadric: bot wish {id} deleted, another waits for a yes");
+            answer(
+                id,
+                false,
+                "Another wish waits for a yes on the PC. Ask again once it is answered.",
+            );
+            return;
+        }
+        self.far.bot.asks += 1;
+        let token = self.far.bot.asks;
+        let thread = Arc::new(AtomicU32::new(0));
+        show_ask(token, asked_text(&wish), thread.clone());
+        self.far.bot.asked.insert(
+            token,
+            Asked {
+                id: id.to_string(),
+                wish,
+                at: unix_now(),
+                thread,
+            },
+        );
+    }
+
+    /// Carries out the wishes the human said yes to, and throws away the
+    /// ones refused or left unanswered too long.
+    fn bot_asked(&mut self, now: u64) {
+        let answers = std::mem::take(&mut *SAID.lock().unwrap_or_else(|e| e.into_inner()));
+        for (token, yes) in answers {
+            // A box already given up on: its wish is gone.
+            let Some(a) = self.far.bot.asked.remove(&token) else {
+                continue;
+            };
+            if yes {
+                if let Err(why) = self.bot_wish(&a.id, a.wish) {
+                    answer(&a.id, false, &why);
+                }
+            } else {
+                eprintln!("horadric: bot wish {} refused on the PC and deleted", a.id);
+                answer(&a.id, false, "Refused on the PC, so the bot was not told.");
+            }
+        }
+        let lapsed: Vec<u64> = self
+            .far
+            .bot
+            .asked
+            .iter()
+            .filter(|(_, a)| now.saturating_sub(a.at) >= ASK_FOR.as_secs())
+            .map(|(t, _)| *t)
+            .collect();
+        for token in lapsed {
+            let Some(a) = self.far.bot.asked.remove(&token) else {
+                continue;
+            };
+            cancel_box(a.thread.load(Ordering::SeqCst));
+            eprintln!("horadric: bot wish {} had no answer on the PC and was deleted", a.id);
+            answer(
+                &a.id,
+                false,
+                "No answer on the PC in 10 minutes, so the bot was not told.",
+            );
         }
     }
 
@@ -1202,5 +1380,42 @@ mod tests {
         );
         assert!(taken_line("vps", Delivery::Files, "").contains("files"));
         assert_eq!(taken_line("vps", Delivery::None, ""), "vps took it.");
+    }
+
+    #[test]
+    fn a_wish_from_the_inbox_waits_for_a_yes_unless_it_only_holds() {
+        let task = Wish::Task {
+            on: None,
+            project: None,
+            prompt: "x".repeat(300),
+            model: None,
+        };
+        let say = Wish::Say {
+            on: None,
+            task: "7f3a9c".into(),
+            text: "Also mail Acme".into(),
+        };
+        let stop = Wish::Stop {
+            on: None,
+            task: "7f3a9c".into(),
+        };
+        let free = Wish::Hold {
+            on: None,
+            hold: false,
+        };
+        let hold = Wish::Hold {
+            on: None,
+            hold: true,
+        };
+        for w in [&task, &say, &stop, &free] {
+            assert!(asks_first(w), "{w:?}");
+        }
+        assert!(!asks_first(&hold));
+        let text = asked_text(&task);
+        assert!(text.starts_with("A program on this PC wants to give the bot a task: xxx"));
+        assert!(text.contains(&format!("{}...", "x".repeat(200))));
+        assert!(!text.contains(&"x".repeat(201)));
+        assert!(text.ends_with("Send it?"));
+        assert!(asked_text(&say).contains("Also mail Acme"));
     }
 }
