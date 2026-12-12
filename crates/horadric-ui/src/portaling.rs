@@ -16,11 +16,11 @@
 //! While a session is streamed raw (protocol v3's `attach`), the timer runs
 //! faster, so what is typed elsewhere echoes back at once.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use horadric_core::asking::{self, Answer, Asks, LetIn, Step};
@@ -104,6 +104,25 @@ pub(super) struct Portal {
 static POWER: AtomicU8 = AtomicU8::new(0);
 const STATES: [&str; 3] = ["awake", "sleeping", "leaving"];
 
+/// What this PC knows of its brothers' own push, by brother key: which
+/// push for themselves, so it does not push for them too, and which bots
+/// it gives its VAPID pair, with the public half last sent each. Kept
+/// apart from the portal, which is absent while it is off: the links it
+/// was heard on outlast that.
+struct Pushing {
+    itself: BTreeSet<String>,
+    keyed: BTreeMap<String, String>,
+}
+
+static PUSHING: Mutex<Pushing> = Mutex::new(Pushing {
+    itself: BTreeSet::new(),
+    keyed: BTreeMap::new(),
+});
+
+fn pushing() -> MutexGuard<'static, Pushing> {
+    PUSHING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// When `portal.json` was last read. Kept apart from the portal, which is
 /// absent while it is off.
 #[derive(Default)]
@@ -153,6 +172,7 @@ impl App {
                     }
                 }
                 self.portal_tell_brothers();
+                self.portal_give_keys();
                 return;
             }
         }
@@ -336,6 +356,61 @@ impl App {
         let i = STATES.iter().position(|s| *s == state).unwrap_or(0);
         if POWER.swap(i as u8, Ordering::Relaxed) as usize != i {
             self.portal_drain();
+        }
+    }
+
+    /// A brother's hello or `pushes`, as this PC's client of it heard it
+    /// (see `webpush::heard_pushes`), `sealed` when the link is the
+    /// relay's: whether it pushes for itself, and at a hello whether it is
+    /// a bot to give this PC's VAPID pair, so its pushes reach the phone's
+    /// one subscription with the PC off.
+    pub(super) fn portal_brother_said(&mut self, key: &str, sealed: bool, msg: &Value) {
+        let Some(itself) = webpush::heard_pushes(msg) else {
+            return;
+        };
+        {
+            let mut p = pushing();
+            if itself {
+                p.itself.insert(key.to_string());
+            } else {
+                p.itself.remove(key);
+            }
+            if msg["t"] == "hello" {
+                let own = horadric_hooks::state_dir().is_some_and(|d| {
+                    horadric_core::team::Team::load(&d).kin(key) == horadric_core::team::Kin::Own
+                });
+                // Sent again on every hello: the bot may have lost it.
+                if webpush::gives_key(msg, sealed, own) {
+                    p.keyed.insert(key.to_string(), String::new());
+                } else {
+                    p.keyed.remove(key);
+                }
+            }
+        }
+        self.portal_give_keys();
+    }
+
+    /// Sends the bots this PC gives its push key the key they lack: once
+    /// per link, and again when the key is made anew.
+    fn portal_give_keys(&mut self) {
+        let Some(p) = self.portal.as_ref() else {
+            return;
+        };
+        let (public, d) = (p.config.vapid_pub.clone(), p.config.vapid_d.clone());
+        if public.is_empty() || d.is_empty() {
+            return;
+        }
+        let due: Vec<String> = pushing()
+            .keyed
+            .iter_mut()
+            .filter(|(_, sent)| **sent != public)
+            .map(|(key, sent)| {
+                sent.clone_from(&public);
+                key.clone()
+            })
+            .collect();
+        for key in due {
+            self.far_send(&key, webpush::push_key_message(&public, &d));
         }
     }
 
@@ -575,14 +650,16 @@ impl App {
 
     /// The ids of the sessions waiting for the human now, a reachable
     /// brother's too, since the phone's one push subscription is held by
-    /// one PC, which pushes for every brother it shows.
+    /// one PC, which pushes for every brother it shows, but for one that
+    /// pushes for itself (a bot with this PC's key, `webpush::pushed_here`).
     fn portal_waiting(&self) -> HashSet<String> {
+        let itself = pushing().itself.clone();
         self.shared
             .registry
             .lock()
             .map(|r| {
                 r.all()
-                    .filter(|s| s.brother.as_ref().is_none_or(|b| b.reach))
+                    .filter(|s| webpush::pushed_here(s, |id| itself.contains(id)))
                     .filter(|s| matches!(s.phase, Phase::Waiting(_)))
                     .map(|s| s.id.clone())
                     .collect()

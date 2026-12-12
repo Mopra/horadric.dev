@@ -1335,7 +1335,9 @@ once, with any brother, and every brother serves it.
   control is off: it sees this machine's tiles and screens and changes
   nothing.
 - **Push** stays with the brother a phone paired with: only its
-  subscription is kept, by `portal.json`'s phones.
+  subscription is kept, by `portal.json`'s phones. The one exception is
+  a bot that holds that brother's key, see "Protocol v3: the bot",
+  "Push from the bot".
 
 ## Protocol v3: a brother's files
 
@@ -1705,9 +1707,8 @@ does, and it is delivered the same.
   after the human's words and outside the fenced block they stand in,
   they hold for every turn, and the node has no way to do any of them.
 - **Word to the human.** A task that turns `waiting`, `done` or
-  `failed` is pushed to the human's phones as a waiting session is,
-  where the machine holds a push subscription. Each turn that ends
-  tells anew.
+  `failed` is pushed to the human's phones, where the machine holds a
+  push key and a subscription (below). Each turn that ends tells anew.
 - **An audit line** for every task taken and every turn ended, every
   `task_say`, `task_stop` and hold, in `bot-audit.jsonl` beside
   `bot.json`:
@@ -1718,3 +1719,68 @@ does, and it is delivered the same.
   `prompt` is a hash of the human's words (FNV-1a, 16 hex digits), for
   `said` of the words said, never the words. `head` is the commit the
   remote was seen to hold, `null` when nothing was pushed.
+
+### Push from the bot
+
+So the phone is told with the PC off, the bot pushes itself, straight
+to the phone's push service as the PC does (see "Added in 0.24: pushes
+that say what waits"). A browser holds one subscription, bound to one
+VAPID public key, the PC's, so the bot signs with that same pair.
+
+- **The key.** A PC sends a brother whose hello answer said `"bot":1`
+  and `"control":true`
+  `{"t":"push_key","vapid_pub":"<b64url point>","vapid_d":"<b64url scalar>"}`,
+  the two halves of `portal.json`. Only over the relay's sealed brother
+  link, never over `ssh` or the phone door, only to the human's own
+  brother (never a teammate's), and never to a phone. Once per link,
+  after the hello answer, and again when the PC's key changes.
+  `push_key` needs control as `start` does: on a link without it the
+  node answers `error` "view only". The node takes it only while it is
+  a bot, only on a relay brother's channel (one on its `ssh` socket is
+  dropped unread) and only from a brother `standing.json` lets control
+  it, and checks that the point is the scalar's. It keeps the pair in
+  `push-key.json` in its state folder, mode 0600. A pair other than the
+  one held drops every stored subscription, which were made for the
+  old key.
+- **Hello.** A node that holds a key says its public half in every
+  hello answer, `"vapid"`, as a PC does. The page hands a subscription
+  to every machine whose `vapid` is the one it subscribed with, at each
+  hello (`{"t":"push","sub"}`), so the bot gets the PC's subscription
+  with no change to the page. The node keeps it in `portal-push.json`
+  in its state folder, mode 0600, in the PC's shape, only from a phone
+  and not while it holds no key; `unpush` removes one. A push goes only
+  to the subscriptions of phones the signed word still lets act on the
+  node.
+- **No push twice.** A node that holds a key and at least one
+  subscription pushes for itself and says so: `"pushes":1` in its hello
+  answer, and `{"t":"pushes","on":true|false}` to each brother whenever
+  that changes while the link is up. A PC does not push for the
+  sessions of a brother that pushes for itself; it goes on pushing for
+  every other reachable brother as before.
+- **What it pushes.** A session of the node that starts waiting, and a
+  task that turns `waiting`, is pushed as a waiting session is on the
+  PC: the same JSON, `pc` the node's relay id, `id` the session, `body`
+  naming the node, with the `options` of its `ask`. A task's wait is
+  told once, by the bot, never again by the waiting sessions' push. A
+  task whose turn ends `done` or `failed` is pushed as:
+
+  ```json
+  {"pc":"<node relay id>","id":"<session id, may be empty>","project":"widgets",
+   "title":"Fix the login redirect","body":"I fixed it.","waiting":0,
+   "options":[],"since":0,"kind":"done","intent":"7f3a9c"}
+  ```
+
+  - `kind` is `done` or `failed`; `intent` is the task's.
+  - `title` is the task's `title`, without the word: the service
+    worker shows "Done: <title>" or "Failed: <title>".
+  - `body` is the start of the task's `reply` (for `failed`, why), at
+    most 600 bytes, cut with `…`; with no reply, the bot's own line.
+  - `project` is the project folder's name, "Me" for a home task.
+  - `waiting` counts the node's sessions waiting now, for the badge.
+  - The service worker tags it `horadric-task-<intent>`, so a later
+    turn of the same task replaces it, and a tap opens
+    `/#t=<intent>&pc=<pc>`.
+- **One try.** Each word is pushed once to each subscription, on a
+  thread of its own with 30 seconds for all of them, never retried. A
+  failure is logged. A subscription the service answers 404 or 410 for
+  is dropped.

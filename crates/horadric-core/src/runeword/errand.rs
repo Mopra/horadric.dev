@@ -537,7 +537,7 @@ impl Armed {
                 let clock = format!("{:?}", e.every);
                 clock
                     .bytes()
-                    .fold(steps.rotate_left(2) ^ 0x636c_6f75_64, |h, b| {
+                    .fold(steps.rotate_left(2) ^ 0x63_6c6f_7564, |h, b| {
                         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
                     })
             }

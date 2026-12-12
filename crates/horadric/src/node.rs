@@ -35,6 +35,9 @@ use horadric_core::node::{self as framing, Decoder, PREAMBLE};
 use horadric_core::serving::{
     answers, Job, Out, Running, Serve, Server, LOOK_EVERY, NOT_A_BOT,
 };
+use horadric_core::portal::PushSub;
+use horadric_core::standing::Standing;
+use horadric_core::webpush::{self, Target};
 use horadric_core::worktree::Worktree;
 use horadric_core::{session_id, Agent, Phase, Registry, Session};
 use horadric_hooks::listener::{self, Command as Asked, NewSession, Tagged};
@@ -47,6 +50,7 @@ use horadric_pty::wire::{job_name, pipe_name, pipe_prefix, Message, Ring};
 use serde_json::{json, Value};
 
 use crate::node_bot;
+use crate::node_push;
 use crate::node_state;
 use crate::node_wire as wire;
 
@@ -161,6 +165,31 @@ fn the_bot() -> Result<&'static node_bot::Bot, String> {
     BOT.get().ok_or_else(|| NOT_A_BOT.to_string())
 }
 
+/// The node's own push (`node_push`), set once as it starts.
+static PUSH: OnceLock<node_push::Push> = OnceLock::new();
+
+/// Pushes `payload` to the subscriptions of the phones still let in here,
+/// as the PC pushes only to phones still paired. Never waits on it.
+fn push_out(payload: &Value) {
+    let (Some(push), Some(dir), Some(me)) = (PUSH.get(), horadric_hooks::state_dir(), relay::me())
+    else {
+        return;
+    };
+    let keep = |sub: &PushSub| {
+        sub.phone.strip_prefix(relay::PHONE).is_some_and(|phone| {
+            horadric_core::mesh::phone_controls(&dir, &me, &relay::LinkCrypto, phone, false)
+        })
+    };
+    push.send(payload.to_string().into_bytes(), keep);
+}
+
+/// The name a session's project goes by in a push: its checkout's
+/// folder, a worktree's main one.
+fn project_of(s: &Session) -> String {
+    let dir = s.worktree.as_ref().map_or(s.cwd.as_str(), |w| w.main.as_str());
+    webpush::task_project(dir)
+}
+
 /// A thread that panicked holding the lock leaves the state as it was,
 /// which is still better than a node that stops serving.
 fn lock(node: &Shared) -> MutexGuard<'_, Node> {
@@ -245,13 +274,19 @@ impl Serve for Machine {
         wire::folders_message(listed)
     }
 
+    /// A task's session is left out: the bot tells of its wait itself,
+    /// naming the task (`node_bot::notify`).
     fn waiting(&self) -> HashSet<String> {
-        lock(&self.node)
+        let waiting: HashSet<String> = lock(&self.node)
             .registry
             .all()
             .filter(|s| matches!(s.phase, Phase::Waiting(_)))
             .map(|s| s.id.clone())
-            .collect()
+            .collect();
+        match BOT.get() {
+            Some(bot) => waiting.into_iter().filter(|id| !bot.about(id)).collect(),
+            None => waiting,
+        }
     }
 
     fn start(&mut self, project: &str) -> Result<String, String> {
@@ -445,6 +480,72 @@ impl Serve for Machine {
             answer["id"] = json!(id);
             answer["key"] = json!(key);
         }
+        node_push::hello(PUSH.get(), answer);
+    }
+
+    /// Only a phone's: the subscription is the phone's, and a push goes
+    /// to it only while that phone is let in.
+    fn subscribe(&mut self, who: &str, sub: &Value) {
+        if let (Some(push), true) = (PUSH.get(), who.starts_with(relay::PHONE)) {
+            push.subscribe(who, sub);
+        }
+    }
+
+    fn unsubscribe(&mut self, endpoint: &str) {
+        if let Some(push) = PUSH.get() {
+            push.unsubscribe(endpoint);
+        }
+    }
+
+    fn push(&mut self, id: &str, waiting: usize) {
+        let Some(me) = relay::me() else {
+            return;
+        };
+        let name = machine_name();
+        let payload = {
+            let n = lock(&self.node);
+            let Some(s) = n.registry.get(id) else {
+                return;
+            };
+            let to = Target {
+                pc: &me,
+                id,
+                machine: Some(name.as_str()),
+            };
+            webpush::payload(&to, s, &project_of(s), waiting)
+        };
+        push_out(&payload);
+    }
+
+    /// The pair signs every push every phone gets, so it is taken only on
+    /// a bot, only over the relay (the serving loop drops one sent over
+    /// `ssh`), and only from an own brother that controls this node.
+    fn push_key(&mut self, who: &str, msg: &Value) {
+        let (Some(push), Some(_)) = (PUSH.get(), BOT.get()) else {
+            return;
+        };
+        let sealed = self.kin.peers.values().any(|p| p.id == who) && relay::store().get(who).is_some();
+        let controls =
+            horadric_hooks::state_dir().is_some_and(|d| Standing::load(&d).controls(who));
+        if !sealed || !controls {
+            eprintln!(
+                "horadric node: push: the key from {} is not taken: it may not control this node",
+                self.shown(who)
+            );
+            return;
+        }
+        let Some((public, d)) = webpush::read_push_key(msg) else {
+            return;
+        };
+        match push.take_key(&public, &d) {
+            Ok(true) => eprintln!("horadric node: push: {} gave this node its push key", self.shown(who)),
+            Ok(false) => {}
+            Err(e) => eprintln!("horadric node: push: {e}"),
+        }
+    }
+
+    fn pushes(&self) -> bool {
+        PUSH.get().is_some_and(node_push::Push::pushes)
     }
 
     fn state(&self) -> &'static str {
@@ -572,6 +673,28 @@ impl node_bot::Host for BotHost {
 
     fn flags(&self) -> bool {
         agent_program().is_some_and(|p| wire::is_claude(&p))
+    }
+
+    fn push(&self, word: &node_bot::Word) {
+        let Some(me) = relay::me() else {
+            return;
+        };
+        let (session, waiting) = {
+            let n = lock(&self.node);
+            let waiting = n
+                .registry
+                .all()
+                .filter(|s| matches!(s.phase, Phase::Waiting(_)))
+                .count();
+            (n.registry.get(&word.session).cloned(), waiting)
+        };
+        match node_push::payload(word, &me, &machine_name(), session.as_ref(), waiting) {
+            Some(payload) => push_out(&payload),
+            None => eprintln!(
+                "horadric node: push: task {} waits, but its session is not here to say on what",
+                word.intent
+            ),
+        }
     }
 }
 
@@ -703,6 +826,9 @@ fn serve() -> Result<(), String> {
                 }
             }
         }
+    }
+    if let Some(dir) = horadric_hooks::state_dir() {
+        let _ = PUSH.set(node_push::Push::open(&dir));
     }
     // After the hosts are attached: the bot's ledger is told at once
     // which of its sessions lived through the restart.
@@ -1201,6 +1327,8 @@ fn serving(mut machine: Machine, heard: mpsc::Receiver<Event>, events: Sender<Ev
                     relayed(&mut machine, &mut server, &mut links, said);
                     any = true;
                 }
+                // The push key goes over the relay's sealed link alone.
+                Ok(Event::Heard(_, msg)) if msg["t"] == webpush::PUSH_KEY => {}
                 Ok(Event::Heard(ch, msg)) => {
                     if msg["t"] == "hello" {
                         let name = wire::hello_name(&msg).unwrap_or_default();

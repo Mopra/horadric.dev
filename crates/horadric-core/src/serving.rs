@@ -170,6 +170,16 @@ pub trait Serve {
     fn unsubscribe(&mut self, _endpoint: &str) {}
     /// Session `id` started waiting, with `waiting` waiting in all: push.
     fn push(&mut self, _id: &str, _waiting: usize) {}
+    /// A controlling brother's `push_key` (see `crate::webpush::PUSH_KEY`):
+    /// the VAPID pair to push with. Only a machine that pushes for itself
+    /// keeps it, and only from a link it trusts with that.
+    fn push_key(&mut self, _who: &str, _msg: &Value) {}
+    /// Whether this machine pushes to the phones itself, so a brother
+    /// that pushes for it stops: said in its hello as `"pushes":1` and to
+    /// its brothers again whenever it changes.
+    fn pushes(&self) -> bool {
+        false
+    }
     /// The roster's messages, sent in order: the `roster` itself, then its
     /// signed word in parts (see `crate::rostering::messages`). None while
     /// this machine has no brothers.
@@ -375,6 +385,8 @@ struct Asked {
     /// Who, the subscription.
     subs: Vec<(String, Value)>,
     unsubs: Vec<String>,
+    /// A brother's `push_key`: who, the message.
+    push_keys: Vec<(String, Value)>,
     /// A brother's `lore`: channel, project.
     lores: Vec<(u32, String)>,
     /// A brother's `entries`: who, project, b64.
@@ -405,6 +417,9 @@ pub struct Server {
     /// sessions already waiting when serving began push nothing.
     waiting: Option<HashSet<String>>,
     pushed: Option<Instant>,
+    /// Whether this machine pushes for itself, as its brothers were last
+    /// told, None before any was.
+    pushes_told: Option<bool>,
     looked: Option<Instant>,
     /// Sessions whose size a viewer elsewhere holds, to give back once
     /// that viewer goes.
@@ -627,6 +642,10 @@ impl Server {
                     asked.unsubs.push(endpoint);
                 }
             }
+            // Never a phone's: the key signs every push to every phone.
+            "push_key" if c.kind == Kind::Brother => {
+                asked.push_keys.push((c.who.clone(), msg.clone()));
+            }
             "lore" if c.kind == Kind::Brother => {
                 let project = &msg["project"];
                 if !project.is_null() {
@@ -682,6 +701,9 @@ impl Server {
         }
         for endpoint in &asked.unsubs {
             serve.unsubscribe(endpoint);
+        }
+        for (who, msg) in &asked.push_keys {
+            serve.push_key(who, msg);
         }
         for (ch, project) in asked.starts {
             let reply = match serve.start(&project) {
@@ -895,6 +917,7 @@ impl Server {
         let usage = if brothers { serve.usage() } else { None };
         let state = serve.state();
         let tasks = serve.tasks().map(|t| bot::Told::Tasks(t).message());
+        let pushes = serve.pushes();
         for &ch in hellos {
             let Some(c) = self.clients.get_mut(&ch) else {
                 continue;
@@ -913,6 +936,9 @@ impl Server {
             }
             if tasks.is_some() {
                 bot::hello(&mut hello);
+            }
+            if pushes {
+                hello[crate::webpush::PUSHES] = json!(1);
             }
             serve.hello(&mut hello);
             out.send(ch, hello);
@@ -944,6 +970,9 @@ impl Server {
         // since the last look still goes to them at the next.
         if let Some(tasks) = tasks.filter(|_| self.tasks_sent.is_none()) {
             self.tasks_sent = Some(fingerprint(&tasks));
+        }
+        if brothers && self.pushes_told.is_none() {
+            self.pushes_told = Some(pushes);
         }
         // A brother just heard the state, so the heartbeat counts from
         // now; a change the others have not heard still goes to them.
@@ -1181,6 +1210,15 @@ impl Server {
                 }
             }
         }
+        // A bot gets its key and its first subscription long after the
+        // hello its brothers heard, and a link lasts days.
+        let pushes = serve.pushes();
+        if self.pushes_told != Some(pushes) {
+            self.pushes_told = Some(pushes);
+            for (&ch, _) in self.clients.iter().filter(|(_, c)| c.brother()) {
+                out.send(ch, crate::webpush::pushes_message(pushes));
+            }
+        }
         let state = serve.state();
         if heartbeat_due(self.told, state, Instant::now()) {
             self.told = Some((state, Instant::now()));
@@ -1378,6 +1416,10 @@ mod tests {
         bot: Option<bot::Ledger>,
         /// The intents whose sessions were launched.
         launched: Vec<String>,
+        /// It pushes for itself.
+        pushes: bool,
+        /// The `push_key`s it was given, by whom.
+        keys: Vec<(String, Value)>,
     }
 
     impl Fake {
@@ -1517,6 +1559,12 @@ mod tests {
         }
         fn push(&mut self, id: &str, _waiting: usize) {
             self.pushed.push(id.into());
+        }
+        fn push_key(&mut self, who: &str, msg: &Value) {
+            self.keys.push((who.into(), msg.clone()));
+        }
+        fn pushes(&self) -> bool {
+            self.pushes
         }
         fn handoff(&mut self, id: &str, to: &str) -> Result<(), String> {
             if id != "s1" {
@@ -1940,6 +1988,54 @@ mod tests {
         server.tick(&mut serve);
         // The second came within the gap.
         assert_eq!(serve.pushed, vec!["s1".to_string()]);
+    }
+
+    #[test]
+    fn a_push_key_is_taken_from_a_controlling_brother_only() {
+        let brother = json!({"t": "hello", "v": 3, "kind": "brother"});
+        let key = crate::webpush::push_key_message("PUB", "D");
+        let mut serve = Fake::default();
+        let (mut server, _) = greeted(&mut serve, "b", brother.clone());
+        say(&mut server, &mut serve, 1, key.clone(), 0);
+        assert_eq!(serve.keys.len(), 1);
+        assert_eq!(serve.keys[0].1, {
+            let mut sent = key.clone();
+            sent["s"] = json!("S");
+            sent["n"] = json!(1);
+            sent
+        });
+        // A phone never hands a key.
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        say(&mut server, &mut serve, 1, key.clone(), 0);
+        assert_eq!(serve.keys.len(), 1);
+        // A brother that only watches is told so.
+        let (mut server, _) = greeted(&mut serve, "viewer", brother);
+        let back = say(&mut server, &mut serve, 1, key, 0);
+        assert_eq!(back[0]["text"], VIEW_ONLY);
+        assert_eq!(serve.keys.len(), 1);
+    }
+
+    #[test]
+    fn a_machine_that_pushes_for_itself_says_so_at_hello_and_when_it_changes() {
+        let brother = json!({"t": "hello", "v": 3, "kind": "brother"});
+        let mut serve = Fake::default();
+        let (mut server, msgs) = greeted(&mut serve, "b", brother.clone());
+        assert!(msgs[0].get("pushes").is_none());
+        let quiet = say(&mut server, &mut serve, 1, json!({"t": "unwatch"}), 0);
+        assert!(of(&quiet, "pushes").is_empty());
+        serve.pushes = true;
+        let told = say(&mut server, &mut serve, 2, json!({"t": "unwatch"}), 0);
+        assert_eq!(of(&told, "pushes"), [&json!({"t": "pushes", "on": true})]);
+        let again = say(&mut server, &mut serve, 3, json!({"t": "unwatch"}), 0);
+        assert!(of(&again, "pushes").is_empty());
+        let (_, msgs) = greeted(&mut serve, "b", brother);
+        assert_eq!(msgs[0]["pushes"], 1);
+        assert!(of(&msgs, "pushes").is_empty());
+        // A phone is not told.
+        let (mut server, _) = greeted(&mut serve, "phone", json!({"t": "hello", "v": 3}));
+        serve.pushes = false;
+        let msgs = say(&mut server, &mut serve, 1, json!({"t": "unwatch"}), 0);
+        assert!(of(&msgs, "pushes").is_empty());
     }
 
     #[test]

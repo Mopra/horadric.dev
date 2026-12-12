@@ -204,6 +204,134 @@ pub fn payload(to: &Target, s: &Session, project: &str, waiting: usize) -> Value
     })
 }
 
+/// How a bot's task turn ended, as its push says in `kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    Done,
+    Failed,
+}
+
+impl Ended {
+    pub fn word(self) -> &'static str {
+        match self {
+            Ended::Done => "done",
+            Ended::Failed => "failed",
+        }
+    }
+}
+
+/// What a push about a bot's task names: the machine and session to
+/// open, the task, and what to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskWord<'a> {
+    /// The bot's relay id.
+    pub pc: &'a str,
+    /// The task's session, empty for one that never had a session.
+    pub id: &'a str,
+    pub intent: &'a str,
+    /// The project's name as [`task_project`] gives it.
+    pub project: &'a str,
+    pub title: &'a str,
+    /// The session's last reply, or why the task failed.
+    pub reply: &'a str,
+}
+
+/// The name a task's project goes by in a push: the folder's last part,
+/// and "Me" for a home task, as the page shows one.
+pub fn task_project(project: &str) -> String {
+    let p = project.replace('\\', "/");
+    match p.trim_end_matches('/').rsplit('/').next() {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => "Me".to_string(),
+    }
+}
+
+/// The push's JSON when a task's turn ended: the waiting push's fields,
+/// with no answers to offer, then `kind` and `intent`, which the service
+/// worker reads to show "Done: <title>" and to open the task. The body is
+/// the start of the reply, the title the task's own, since the worker
+/// puts the word before it.
+pub fn ended_payload(kind: Ended, t: &TaskWord, waiting: usize) -> Value {
+    let title = if t.title.trim().is_empty() {
+        "A task"
+    } else {
+        t.title.trim()
+    };
+    json!({
+        "pc": t.pc,
+        "id": t.id,
+        "project": t.project,
+        "title": cut(title, 120),
+        "body": cut(t.reply.trim(), 600),
+        "waiting": waiting,
+        "options": [],
+        "since": 0,
+        "kind": kind.word(),
+        "intent": t.intent,
+    })
+}
+
+/// The brother only message that hands a bot this PC's VAPID pair, so
+/// what it pushes reaches the phone's one subscription. Only over a
+/// sealed link, only to an own brother this PC controls.
+pub const PUSH_KEY: &str = "push_key";
+
+/// What a machine that pushes for itself says: `"pushes":1` in its
+/// hello, and `{"t":"pushes","on"}` when that changes on a link that is
+/// up.
+pub const PUSHES: &str = "pushes";
+
+pub fn push_key_message(vapid_pub: &str, vapid_d: &str) -> Value {
+    json!({"t": PUSH_KEY, "vapid_pub": vapid_pub, "vapid_d": vapid_d})
+}
+
+/// The pair a `push_key` carries, None when a half is missing.
+pub fn read_push_key(msg: &Value) -> Option<(String, String)> {
+    let half = |k: &str| {
+        msg[k]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    (msg["t"] == PUSH_KEY)
+        .then(|| Some((half("vapid_pub")?, half("vapid_d")?)))
+        .flatten()
+}
+
+/// Whether a PC gives its VAPID pair to the brother that answered
+/// `hello`: a bot, on a sealed relay link, that is the human's own and
+/// lets this PC control it. The key signs every push to the phone, so a
+/// teammate's machine or a link over `ssh` never gets it.
+pub fn gives_key(hello: &Value, sealed: bool, own: bool) -> bool {
+    sealed && own && hello["control"] == true && crate::afar::is_bot(hello)
+}
+
+pub fn pushes_message(on: bool) -> Value {
+    json!({"t": PUSHES, "on": on})
+}
+
+/// What a brother's hello or `pushes` says of its pushing for itself,
+/// None for any other message.
+pub fn heard_pushes(msg: &Value) -> Option<bool> {
+    match msg["t"].as_str()? {
+        "hello" => Some(msg[PUSHES].as_u64() == Some(1)),
+        PUSHES => Some(msg["on"] == true),
+        _ => None,
+    }
+}
+
+/// Whether this PC pushes when `s` starts waiting: its own sessions
+/// always, a brother's only while that brother is in reach and does not
+/// push for itself (`pushes_itself`, by its id), so the phone is not told
+/// twice.
+pub fn pushed_here(s: &Session, pushes_itself: impl Fn(&str) -> bool) -> bool {
+    match &s.brother {
+        None => true,
+        Some(b) => b.reach && !pushes_itself(&b.id),
+    }
+}
+
 /// The two answers a notification has room for. A permission keeps Yes and
 /// No and leaves Always to the page, since a tap on a lock screen should
 /// not change what is allowed from then on. A question keeps its first two.
@@ -443,6 +571,71 @@ mod tests {
         assert_eq!(labels(&a), ["SQLite", "Postgres"]);
         assert!(buttons(&asking(Kind::Permission, &[])).is_empty());
         assert!(buttons(&asking(Kind::Input, &[])).is_empty());
+    }
+
+    fn word<'a>(reply: &'a str, title: &'a str) -> TaskWord<'a> {
+        TaskWord {
+            pc: "bbbb",
+            id: "fix-it-1",
+            intent: "7f3a9c",
+            project: "widgets",
+            title,
+            reply,
+        }
+    }
+
+    #[test]
+    fn a_task_that_ended_says_so_with_its_intent() {
+        let p = ended_payload(Ended::Done, &word("  I fixed it.\n", "Fix the login"), 0);
+        assert_eq!(
+            p,
+            json!({
+                "pc": "bbbb", "id": "fix-it-1", "project": "widgets",
+                "title": "Fix the login", "body": "I fixed it.", "waiting": 0,
+                "options": [], "since": 0, "kind": "done", "intent": "7f3a9c",
+            })
+        );
+        let long = "ö".repeat(5000);
+        let p = ended_payload(Ended::Failed, &word(&long, ""), 2);
+        assert_eq!((p["kind"].as_str(), p["title"].as_str()), (Some("failed"), Some("A task")));
+        assert!(p["body"].as_str().unwrap().len() <= 600);
+        assert!(p.to_string().len() <= MAX_PLAIN);
+        assert_eq!(task_project("/home/me/widgets/"), "widgets");
+        assert_eq!(task_project(r"C:\code\gadgets"), "gadgets");
+        assert_eq!(task_project(""), "Me");
+    }
+
+    #[test]
+    fn the_key_goes_only_to_an_own_bot_that_obeys_over_the_relay() {
+        let hello = json!({"t": "hello", "v": 3, "control": true, "bot": 1});
+        assert!(gives_key(&hello, true, true));
+        assert!(!gives_key(&hello, false, true));
+        assert!(!gives_key(&hello, true, false));
+        let viewer = json!({"t": "hello", "v": 3, "control": false, "bot": 1});
+        assert!(!gives_key(&viewer, true, true));
+        let plain = json!({"t": "hello", "v": 3, "control": true});
+        assert!(!gives_key(&plain, true, true));
+        let msg = push_key_message("PUB", "D");
+        assert_eq!(read_push_key(&msg), Some(("PUB".into(), "D".into())));
+        assert_eq!(read_push_key(&json!({"t": "push_key", "vapid_pub": "PUB"})), None);
+        assert_eq!(read_push_key(&json!({"t": "hello", "vapid_pub": "P", "vapid_d": "D"})), None);
+    }
+
+    #[test]
+    fn a_brother_that_pushes_itself_is_not_pushed_for_here() {
+        assert_eq!(heard_pushes(&json!({"t": "hello", "pushes": 1})), Some(true));
+        assert_eq!(heard_pushes(&json!({"t": "hello"})), Some(false));
+        assert_eq!(heard_pushes(&pushes_message(true)), Some(true));
+        assert_eq!(heard_pushes(&pushes_message(false)), Some(false));
+        assert_eq!(heard_pushes(&json!({"t": "sessions"})), None);
+        let none = |_: &str| false;
+        let bbbb = |id: &str| id == "bbbb";
+        let own = session(Phase::Waiting(WaitReason::Input), None, "");
+        assert!(pushed_here(&own, bbbb));
+        assert!(pushed_here(&on("bbbb", true), none));
+        assert!(!pushed_here(&on("bbbb", true), bbbb));
+        assert!(pushed_here(&on("cccc", true), bbbb));
+        assert!(!pushed_here(&on("cccc", false), none));
     }
 
     #[test]

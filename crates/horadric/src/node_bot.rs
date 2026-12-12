@@ -701,6 +701,9 @@ pub trait Host: Send + Sync + 'static {
     fn session(&self, id: &str) -> Option<Told>;
     /// Whether the program sessions run takes the agent's flags.
     fn flags(&self) -> bool;
+    /// Pushes word of a task to the human's phones, where this machine
+    /// holds a key and their subscriptions. Never waits on the push.
+    fn push(&self, _word: &Word) {}
 }
 
 /// A session's last reply, whole: from its transcript, and failing that
@@ -713,11 +716,32 @@ pub fn last_reply(told: &Told) -> Option<String> {
         .filter(|reply| !reply.trim().is_empty())
 }
 
+/// Word to the human about a task, with what its push shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Word {
+    pub kind: bot::Note,
+    pub intent: String,
+    /// Empty for a task that never had a session.
+    pub session: String,
+    /// The line the ledger said it in, for the log.
+    pub text: String,
+    /// The task's title, see `bot::title`.
+    pub title: String,
+    /// The task's project, empty for a home task.
+    pub project: String,
+    /// Its session's last reply, or why it failed.
+    pub reply: String,
+}
+
 /// Word to the human about a task: it waits, it is done, it failed. The
-/// one place such word leaves the bot. For now it is only logged: the
-/// node's own push (docs/plan/bot.md, stage 2) sends it from here.
-pub fn notify(kind: bot::Note, intent: &str, session: &str, text: &str) {
-    eprintln!("horadric node: bot: {text} ({kind:?}, task {intent}, session {session})");
+/// one place such word leaves the bot: logged, and pushed to the human's
+/// phones by the node's own push (`node_push`, through [`Host::push`]).
+pub fn notify(host: &dyn Host, word: &Word) {
+    eprintln!(
+        "horadric node: bot: {} ({:?}, task {}, session {})",
+        word.text, word.kind, word.intent, word.session
+    );
+    host.push(word);
 }
 
 // The bot.
@@ -932,7 +956,22 @@ impl Bot {
                 intent,
                 session,
                 text,
-            } => notify(kind, &intent, &session, &text),
+            } => {
+                let task = lock(&self.0.ledger).task(&intent).cloned();
+                let (title, project, reply) = task
+                    .map(|t| (bot::title(&t.prompt), t.project, t.reply))
+                    .unwrap_or_default();
+                let word = Word {
+                    kind,
+                    intent,
+                    session,
+                    text,
+                    title,
+                    project,
+                    reply,
+                };
+                notify(&*self.0.host, &word);
+            }
             Effect::Launch {
                 intent,
                 kind,
@@ -1475,6 +1514,7 @@ ExecStartPre=/bin/sh")), unit);
         started: Mutex<Vec<(Start, String)>>,
         typed: Mutex<Vec<(String, Vec<u8>)>>,
         ended: Mutex<Vec<String>>,
+        words: Mutex<Vec<Word>>,
     }
 
     impl Host for Arc<Fake> {
@@ -1509,6 +1549,9 @@ ExecStartPre=/bin/sh")), unit);
         }
         fn flags(&self) -> bool {
             true
+        }
+        fn push(&self, word: &Word) {
+            lock(&self.words).push(word.clone());
         }
     }
 
@@ -1689,6 +1732,18 @@ ExecStartPre=/bin/sh")), unit);
             }]
         );
         assert_eq!(done.turn, 1);
+        // The phones are told, with the task's title and its reply.
+        let end = Instant::now() + Duration::from_secs(10);
+        while lock(&fake.words).is_empty() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let word = lock(&fake.words)[0].clone();
+        assert_eq!(word.kind, bot::Note::Done);
+        assert_eq!(
+            (word.intent.as_str(), word.session.as_str(), word.project.as_str()),
+            ("h1", "s1", "")
+        );
+        assert_eq!((word.title.as_str(), word.reply.as_str()), ("Find a dentist", "I did it."));
         // The session ending leaves it done, and over.
         bot.gone("s1", false);
         assert!(until(&bot, "h1", |t| t.over()).state == State::Done);

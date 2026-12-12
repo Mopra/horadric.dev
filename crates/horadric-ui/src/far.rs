@@ -844,6 +844,10 @@ impl App {
         if let Some(changed) = self.bot_heard(&name, msg) {
             return changed;
         }
+        if msg["t"] == horadric_core::webpush::PUSHES {
+            self.portal_brother_said(&name, matches!(via, Via::Channel(_)), msg);
+            return false;
+        }
         match afar::hear(msg) {
             Heard::Hello { control, v, .. } => {
                 if v < afar::VERSION {
@@ -862,6 +866,7 @@ impl App {
                 p.bot = afar::is_bot(msg);
                 // Tasks sent on a link that dropped go again, as they went.
                 self.bot_linked(&name);
+                self.portal_brother_said(&name, matches!(via, Via::Channel(_)), msg);
                 // Panes open before the link dropped take their streams
                 // again, from a replay.
                 let attach: Vec<Value> = self
