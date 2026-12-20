@@ -192,6 +192,7 @@ pub(crate) enum Workplace {
 }
 
 /// A Claude session to start with [`Host::start_session`].
+#[derive(Clone)]
 pub(crate) struct SessionSpec {
     /// A new one when None. A tile's id carries that tile on.
     pub id: Option<String>,

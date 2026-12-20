@@ -193,6 +193,21 @@ pub fn show(gpu: &Gpu, metrics: &Metrics, d: &Dialog) -> Option<usize> {
     run(&popup, d)
 }
 
+/// [`show`], handing `opened` the window once it is up, so work done
+/// elsewhere while it waits can close it with `WM_CLOSE` when done.
+pub fn show_opened(
+    gpu: &Gpu,
+    metrics: &Metrics,
+    d: &Dialog,
+    opened: &dyn Fn(HWND),
+) -> Option<usize> {
+    let popup = Popup::open(gpu, metrics, d, None, layout::dialog_text_w(), false)
+        .map_err(|e| eprintln!("horadric: cannot ask \"{}\": {e}", d.title))
+        .ok()?;
+    opened(popup.hwnd.get());
+    run(&popup, d)
+}
+
 /// Asks about another program, aside: see the module's notes.
 pub fn show_aside(gpu: &Gpu, metrics: &Metrics, d: &Dialog, aside: &Aside) -> Answer {
     let text_w = match aside_text_w(gpu, d, aside) {

@@ -134,6 +134,19 @@ fn account_name(email: Option<&str>) -> String {
     }
 }
 
+/// What the Account row says when sessions start on a local model
+/// instead of an account: the model, its publisher or registry dropped,
+/// and its tag too when the whole would crowd the label.
+fn local_name(model: &str) -> String {
+    const ROOM: usize = 14;
+    let name = model.rsplit('/').next().unwrap_or(model);
+    let name = match name.chars().count() > ROOM {
+        true => name.split(':').next().unwrap_or(name),
+        false => name,
+    };
+    format!("Local: {name}")
+}
+
 struct Drag {
     start_cursor: POINT,
     start_window: POINT,
@@ -380,7 +393,10 @@ impl UsageWindow {
                     }
                     Row::Account => SettingLook {
                         label: "Account",
-                        value: account_name(self.shared.account.borrow().as_deref()),
+                        value: match app::local_llm::active_model() {
+                            Some(m) => local_name(&m),
+                            None => account_name(self.shared.account.borrow().as_deref()),
+                        },
                         stop: None,
                         list: true,
                     },
@@ -860,5 +876,18 @@ mod tests {
             "someone.long"
         );
         assert_eq!(account_name(None), "Not logged in");
+    }
+
+    #[test]
+    fn a_local_model_is_named_short_enough_to_fit() {
+        assert_eq!(local_name("qwen3.5:9b"), "Local: qwen3.5:9b");
+        assert_eq!(
+            local_name("meta/muse-glimmer-1.5"),
+            "Local: muse-glimmer-1.5"
+        );
+        assert_eq!(
+            local_name("hf.co/acon96/Home-Llama-3.2-3B:q8_0"),
+            "Local: Home-Llama-3.2-3B"
+        );
     }
 }
