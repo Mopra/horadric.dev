@@ -222,7 +222,7 @@ pub fn look(url: &str, current: &str) -> Result<Option<Manifest>, String> {
 
 /// Where an admin's settings for Claude Code live on Windows. They win
 /// over the user's, so an update turned off there stays off.
-const MANAGED_SETTINGS: &str = r"C:\Program Files\ClaudeCode\managed-settings.json";
+pub(crate) const MANAGED_SETTINGS: &str = r"C:\Program Files\ClaudeCode\managed-settings.json";
 
 /// Updates Claude Code itself with `claude update`, as an interactive
 /// session does on its own. A Folio runs it headless, and headless never

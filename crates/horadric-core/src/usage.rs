@@ -831,6 +831,31 @@ impl Defaults {
     }
 }
 
+/// `args` without a `--model`.
+pub fn without_model(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--model" {
+            it.next();
+        } else if !a.starts_with("--model=") {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
+/// A session's own `args` once the human picked `model` for it in its
+/// chat, so its next start keeps the pick as one it was launched with.
+/// Picking `default` gives the session back to the defaults.
+pub fn with_pick(args: &[String], model: &str) -> Vec<String> {
+    let mut out = without_model(args);
+    if model != "default" {
+        out.insert(0, format!("--model={model}"));
+    }
+    out
+}
+
 /// Whether `args` hold `flag`, alone or as `flag=value`.
 pub fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| {
@@ -900,6 +925,16 @@ mod tests {
         assert_eq!(s.limits.spend, None);
         let names: Vec<&str> = s.limits.named().iter().map(|(n, _)| *n).collect();
         assert_eq!(names, ["Session", "Week"]);
+    }
+
+    #[test]
+    fn a_pick_in_a_chat_is_its_own_choice_until_default_is_picked() {
+        let own = |line: &str| -> Vec<String> { line.split(' ').map(Into::into).collect() };
+        let picked = with_pick(&own("--verbose --model haiku"), "opus");
+        assert_eq!(picked, own("--model=opus --verbose"));
+        assert!(Setting::Model.chosen_by(&picked));
+        assert_eq!(with_pick(&picked, "sonnet"), own("--model=sonnet --verbose"));
+        assert_eq!(with_pick(&picked, "default"), own("--verbose"));
     }
 
     #[test]

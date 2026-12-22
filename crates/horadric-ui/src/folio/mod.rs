@@ -303,6 +303,7 @@ impl Chat {
             failed: (self.folio.failed.clone()).map(|kind| (kind, self.folio.last_reply())),
             ask: self.folio.first_ask(),
             model: self.folio.model.clone(),
+            picked: self.folio.picked.clone(),
             context: (self.folio.context.as_ref()).map(|c| (c.used, c.limit)),
             title: self.folio.title.clone(),
         }

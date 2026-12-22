@@ -636,7 +636,10 @@ pub(super) fn prompt(chat: &mut Chat, text: &str, from: From) -> bool {
     }
     match typed(text) {
         Typed::Model(model) => {
-            let line = chat.folio.set_model(model);
+            let line = match from {
+                From::Human => chat.folio.pick_model(model),
+                From::Horadric => chat.folio.set_model(model),
+            };
             let went = write(chat, &line);
             if went {
                 chat.input.model = Some(model.to_string());
@@ -746,6 +749,11 @@ pub(super) fn send(chat: &mut Chat, now: bool) {
     chat.input.menu = None;
     chat.input.notice = None;
     chat.input.save();
+    // As the picker does it, so the pick is kept for the next start. Where
+    // that cannot go yet, it is sent as the text it is.
+    if matches!(typed(&text), Typed::Model(_)) && prompt(chat, &text, From::Human) {
+        return;
+    }
     let mut data: Vec<ImageData> = images.into_iter().map(|a| a.data).collect();
     let text = with_pins(&pins, &chat.dir, text, &mut data);
     if !chat.folio.busy {
@@ -1274,7 +1282,7 @@ fn pick(chat: &mut Chat, how: How) -> bool {
         }
         MenuKind::Mode => set_mode(chat, &item.value),
         MenuKind::Model => {
-            let line = chat.folio.set_model(&item.value);
+            let line = chat.folio.pick_model(&item.value);
             if write(chat, &line) {
                 chat.input.model = Some(item.value);
             }
