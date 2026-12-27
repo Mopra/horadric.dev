@@ -335,7 +335,6 @@ impl App {
                 self.browser_call(call);
             }
         }
-        crate::hireling_touch::watch(true);
         true
     }
 

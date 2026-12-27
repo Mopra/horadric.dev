@@ -202,6 +202,7 @@ Everything else is in **Settings...** in the tray menu.
 |---|---|
 | Ctrl+Alt+Space | Show the session that has waited longest (global) |
 | Ctrl+Alt+Y | Mute or unmute the Hireling, as a click on its cube does (global) |
+| Ctrl+Alt+PageDown | Cut the Hireling's voice, or stop its work when it says nothing (global) |
 | Ctrl+Shift+T | New plain terminal in this project |
 | Ctrl+Shift+B | Browser pane |
 | Ctrl+Shift+Enter | Zoom the pane in or out |

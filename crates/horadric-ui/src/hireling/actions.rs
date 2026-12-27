@@ -249,11 +249,16 @@ fn portal_open() -> bool {
 }
 
 /// The shortcuts that are something to do by name. Dictation in a pane is
-/// a key of that pane, the accounts have a group, and the Hireling's own
-/// chord calls it, which it has been.
+/// a key of that pane, the accounts have a group, the Hireling's own
+/// chord calls it, which it has been, and the one that silences it would
+/// stop the turn that ran it.
 fn shortcuts() -> impl Iterator<Item = Action> {
-    (Action::ALL.into_iter())
-        .filter(|a| !matches!(a, Action::Dictate | Action::Account | Action::Hireling))
+    (Action::ALL.into_iter()).filter(|a| {
+        !matches!(
+            a,
+            Action::Dictate | Action::Account | Action::Hireling | Action::HirelingHush
+        )
+    })
 }
 
 /// The Forge's buttons for the file or folder shown, those with a menu of

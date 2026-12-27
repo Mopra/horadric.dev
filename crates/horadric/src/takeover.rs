@@ -2205,6 +2205,12 @@ fn integrity(pid: Option<u32>) -> Integrity {
     }
 }
 
+/// Whether process `pid` is known to run as an ordinary program, so hooks
+/// in the app, which runs so itself, hear the human's input to it.
+pub(crate) fn runs_plain(pid: u32) -> bool {
+    matches!(integrity(Some(pid)), Integrity::Level(l) if l <= MEDIUM_LEVEL)
+}
+
 /// How `w` stands to this session.
 fn reach_of(w: &Window) -> Reach {
     reach(integrity(None), integrity(Some(w.pid)))

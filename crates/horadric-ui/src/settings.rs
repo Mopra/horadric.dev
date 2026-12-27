@@ -323,6 +323,9 @@ impl Field {
                 "Puts the helper on your screen up; again to type to it, once more away"
             }
             Field::Key(Action::HirelingMute) => "Mutes the helper or lets it hear again, as a click on its cube does",
+            Field::Key(Action::HirelingHush) => {
+                "Cuts what it is saying; when it says nothing, stops what it is doing"
+            }
             Field::Vault(row) => crate::vault::settings::help(row),
             _ => "",
         }
@@ -2615,6 +2618,7 @@ pub(crate) mod tests {
                 Field::Key(Action::CompanionPause),
                 Field::Key(Action::Hireling),
                 Field::Key(Action::HirelingMute),
+                Field::Key(Action::HirelingHush),
                 Field::KeysNote
             ]
         );

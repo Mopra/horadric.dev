@@ -999,9 +999,16 @@ touch in that gap is seen by nobody today.
 - **Double Esc.** Two taps within 400 ms write a stop. While a run is
   in flight the hook swallows the human's Esc, both taps, so the stop
   itself does not close or discard anything in the program in front.
-  The first tap alone is a touch. With no run in flight Esc
-  is never swallowed: it is the program's, and Claude Code's own
-  interrupt key in Horadric's terminals.
+  The first tap alone is a touch. With no run in flight Esc means
+  nothing to the Hireling and is never swallowed: it is the program's,
+  and Claude Code's own interrupt key in Horadric's terminals. During a
+  run it is left to the program in front too, when that is plainly the
+  human's own (in front as the run began, or one they pressed a key or a
+  button in since) and the run does not act in it. A program that is
+  neither counts as the run's (`hireling_stops::Fronts`, 2026-12-27:
+  the human's Esc in a game kept cutting the Hireling off). So does one
+  of theirs that may handle what the run opens, as a browser does an
+  address (`hireling_stops::Opens`).
 - **The talk chord is a stop too.** A prompt sent while a turn runs is
   only taken at a tool boundary (lore #709), so "no, stop" would wait
   behind a script of eight actions. So the chord going down while the
@@ -1345,7 +1352,9 @@ synthesis
 (`Windows.Media.SpeechSynthesis`, OneCore voices) through the `windows`
 crate already in use, a feature of it and not a new crate. The first
 sentence of a reply is spoken as soon as it has arrived, the rest as it
-comes. Speech stops at the human's touch, at Esc and at the talk key.
+comes. Speech stops at the talk key, a click on the cube, "stop" and the
+shortcut that silences it (Settings, Keys). Esc alone never cuts it
+(2026-12-27).
 Off from the orb's menu and in Settings.
 
 **A natural voice, decided 2026-12-15.** The human approved Phonon 31M
@@ -1675,7 +1684,8 @@ human, the facts and the switch for programs that run as administrator.
 - **Esc twice stops everything.** Two taps within 400 ms: every queued
   action refused, the run ended, speech stopped, the talker told. While
   the Hireling acts the taps are swallowed, so the stop does not close
-  or discard anything in the program in front. When it is not acting
+  or discard anything in the program in front. When it is not acting,
+  or the program in front is the human's own and not one it acts in,
   Esc is the program's, untouched. The held Esc stays as it is for
   other sessions.
 - **The talk chord stops it too.** The chord going down while the
@@ -1749,7 +1759,8 @@ human, the facts and the switch for programs that run as administrator.
 **The experiment that would lift the elevated rule.** Built
 (2026-12-15): while it acts for the Hireling, the helper puts low level
 hooks in itself (`takeover_helper/hooks.rs`; an elevated process hears
-all input), tells human from sent input by the same flags, and keeps
+all input, and leaves Esc in a program that does not run as
+administrator to the app's own hooks since 2026-12-27), tells human from sent input by the same flags, and keeps
 the touch and the double Esc in its own process's memory. Its engine
 sends only when that memory and the app's both say nothing happened
 since the yes (`hireling_stops::helper_may_send`), counted from the

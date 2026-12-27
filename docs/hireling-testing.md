@@ -275,10 +275,14 @@ It stays off until every pass below has been seen.
    says Windows is waiting for you. Answer No, then say "go on".
 7. In Task Manager: "click the Performance tab", then "click the
    Processes tab", with a touch during one of them. Pass as step 4.
-8. Turn the setting off again. Say "type hi in Notepad": the Hireling
+8. Within a minute of step 7, with a program in front that does not run
+   as administrator and the Hireling done: press Esc, once and twice.
+   Pass: the program gets every one. Ask for a long answer and press Esc
+   twice there again: the voice goes on.
+9. Turn the setting off again. Say "type hi in Notepad": the Hireling
    says it does not work in programs that run as administrator, and
    nothing is typed.
-9. `$env:HORADRIC_DEV='1'; target\debug\horadric.exe hireling trace 20`:
+10. `$env:HORADRIC_DEV='1'; target\debug\horadric.exe hireling trace 20`:
    each refused send shows as `input.refused` (`touched`, `stopped`,
    `uac`). Close the elevated Notepad and Task Manager, then section Z.
 
@@ -318,7 +322,8 @@ shows the stages named.
 4. **No barge in, speakers.** Sound on the speakers, the same long
    answer, speak over it. Pass: the voice goes on, your words under it
    are not heard, and nothing the voice said comes back as a sentence
-   of yours. The chord and Esc twice still cut it.
+   of yours. The chord and the shortcut that silences it
+   (Settings, Keys) still cut it. Esc, once or twice, does not.
 5. **Clicks by pattern.** Explorer, the three dots, Options: Folder
    Options has tabs, radio buttons and checkboxes (Cancel it after).
    Put Notepad in front of it and keep typing there. Say a sentence the
@@ -329,8 +334,9 @@ shows the stages named.
    trace names a pattern (select, toggle). A `reflex.match` means a
    reflex took it with a real click: say it longer. Then ask for one
    more box and move the mouse as it goes: it does not
-   wait for you. Ask again and press Esc twice: stopped, nothing
-   after.
+   wait for you. Ask again and press Esc twice in Notepad: Notepad gets
+   it and the Hireling goes on. Once more, with Folder Options in front:
+   stopped, nothing after.
 6. **Invoke, which decides its default.** Section Z steps 1 and 2, then
    `$env:HORADRIC_HIRELING_INVOKE = '1'` before step 3 of section A.
    Open the Run box (Win+R), whose Browse button opens a modal dialog.

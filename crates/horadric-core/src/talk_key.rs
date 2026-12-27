@@ -1001,7 +1001,7 @@ pub enum TapDoes {
 /// What a tap does, given whether the Hireling's voice was heard and
 /// whether it was at work (thinking, acting, a task handed over) as the
 /// key went down. The voice first: a word cut short is the gentlest
-/// stop, and a second tap stops the work, as a second Esc does.
+/// stop, and a second tap stops the work, as a second click on the cube does.
 pub fn tap_does(speaking: bool, working: bool) -> TapDoes {
     match (speaking, working) {
         (true, _) => TapDoes::Hush,

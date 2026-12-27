@@ -36,10 +36,13 @@ pub enum Action {
     /// Mutes the Hireling's microphone or opens it again, as a click on
     /// its cube does.
     HirelingMute,
+    /// Cuts the Hireling's voice, or stops its work when it says nothing,
+    /// as a click on its cube at work does.
+    HirelingHush,
 }
 
 /// How many shortcuts there are.
-pub const COUNT: usize = 12;
+pub const COUNT: usize = 13;
 
 impl Action {
     pub const ALL: [Action; COUNT] = [
@@ -55,6 +58,7 @@ impl Action {
         Action::CompanionPause,
         Action::Hireling,
         Action::HirelingMute,
+        Action::HirelingHush,
     ];
 
     /// Registered with Windows for every program, rather than read by the
@@ -108,6 +112,7 @@ impl Action {
             Action::CompanionPause => "companion_pause",
             Action::Hireling => "hireling",
             Action::HirelingMute => "hireling_mute",
+            Action::HirelingHush => "hireling_hush",
         }
     }
 
@@ -125,6 +130,7 @@ impl Action {
             Action::CompanionPause => "Pause the companion",
             Action::Hireling => "Call the Hireling",
             Action::HirelingMute => "Mute the Hireling",
+            Action::HirelingHush => "Silence the Hireling",
         }
     }
 
@@ -139,6 +145,8 @@ impl Action {
     /// of its own on Ctrl+Alt with any of them. The Hireling's mute, Y,
     /// is the same: M would read better, but AltGr+M types µ on the
     /// Danish and German layouts and Word puts a comment on Ctrl+Alt+M.
+    /// Silencing it is PageDown, which types nothing with AltGr on any
+    /// layout and is found without looking, in the middle of a game.
     /// The Hireling is called often, so its chord is one hand, thumb and
     /// pinky: Ctrl+Shift+Space, which types nothing. Ctrl+Shift+C was
     /// nearer to hand but is Copy in terminals and DevTools. Shift is
@@ -176,6 +184,7 @@ impl Action {
             Action::CompanionPause => u16::from(b'B'),
             Action::Hireling => u16::from(b'U'),
             Action::HirelingMute => u16::from(b'Y'),
+            Action::HirelingHush => VK_PAGE_DOWN,
             Action::Dictate => VK_SPACE,
         };
         Chord {
@@ -232,6 +241,7 @@ pub struct Chord {
 const VK_BACK: u16 = 0x08;
 const VK_ESCAPE: u16 = 0x1B;
 const VK_SPACE: u16 = 0x20;
+const VK_PAGE_DOWN: u16 = 0x22;
 const VK_HOME: u16 = 0x24;
 
 /// The keys a chord may end in that are not a letter, a digit or an F key,
@@ -242,7 +252,7 @@ const NAMED: [(u16, &str); 13] = [
     (0x0D, "Enter"),
     (0x13, "Pause"),
     (0x21, "PageUp"),
-    (0x22, "PageDown"),
+    (VK_PAGE_DOWN, "PageDown"),
     (0x23, "End"),
     (VK_HOME, "Home"),
     (0x25, "Left"),
@@ -406,7 +416,8 @@ mod tests {
                 "Ctrl+Alt+J",
                 "Ctrl+Alt+B",
                 "Ctrl+Shift+Space",
-                "Ctrl+Alt+Y"
+                "Ctrl+Alt+Y",
+                "Ctrl+Alt+PageDown"
             ]
         );
         assert_eq!(

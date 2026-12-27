@@ -17,7 +17,11 @@
 //! way: not while the helper or the app may be asking the human something
 //! ([`hold`]), whose answer is a click that must not hold up what it
 //! allows. A touch ends nothing: the engine waits with its next input until
-//! the hand is off. Esc twice is the stop. Hooks that will not go in are
+//! the hand is off. Esc twice is the stop, but in a program that does not
+//! run as administrator the app's own hooks hear it and know whether it is
+//! meant for the Hireling, so it is left to them
+//! ([`stops::helper_esc_counts`]): the run here goes on long after the
+//! app's has ended. Hooks that will not go in are
 //! tried again with every beat, and the Hireling acts meanwhile (decided
 //! 2026-12-21).
 //! Each callback reads the flags, compares, stores a number; the rest is
@@ -52,13 +56,14 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW,
-    UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_TIMER, WM_USER, WM_XBUTTONDOWN,
+    CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, PeekMessageW,
+    PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK,
+    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_SYSKEYDOWN, WM_TIMER, WM_USER, WM_XBUTTONDOWN,
 };
 
-use crate::takeover::touch::clock;
+use crate::takeover::touch::{clock, read};
 
 /// This process is the helper: every send of the Hireling's here asks its
 /// own hooks too.
@@ -69,7 +74,8 @@ static IN_HELPER: AtomicBool = AtomicBool::new(false);
 /// the helper then can not find, and its own hooks still hear the human.
 static DEV: AtomicBool = AtomicBool::new(false);
 
-/// A run is under way here: a touch counts and Esc is swallowed.
+/// A run is under way here: a touch counts, and Esc is swallowed but in
+/// [`LEFT`].
 static ACTING: AtomicBool = AtomicBool::new(false);
 /// The helper or the app may be asking the human: their answer is no touch.
 static HOLD: AtomicBool = AtomicBool::new(false);
@@ -180,6 +186,7 @@ pub(crate) fn own() -> Flag {
         beat: HOOKED_BEAT.load(Ordering::Acquire),
         yes: 0,
         held: HELD.load(Ordering::Acquire),
+        run: 0,
     }
 }
 
@@ -325,6 +332,11 @@ thread_local! {
     static BUTTONS: Cell<Buttons> = const { Cell::new(Buttons::NONE) };
     static TAPS: RefCell<EscTaps> = RefCell::new(EscTaps::default());
     static LAST_BEAT: Cell<u64> = const { Cell::new(0) };
+    /// The program in front when the beat last looked, if Esc there is not
+    /// the helper's to count, else 0. Looked up at the beat and not in the
+    /// callback, which must answer at once: a program that came to the
+    /// front since is not this one, and Esc counts in it.
+    static LEFT: Cell<u32> = const { Cell::new(0) };
 }
 
 fn run(ready: Sender<u32>) {
@@ -412,6 +424,7 @@ fn hooks_out() {
 /// to wait for, takes them out.
 fn beat() {
     let now = clock();
+    LEFT.set(left_to_the_app(now));
     publish(stops::H_BEAT, now);
     let yes = LAST_YES.load(Ordering::Acquire);
     let touched = TOUCH.load(Ordering::Acquire);
@@ -430,6 +443,26 @@ fn beat() {
     }
     if hooks_in() {
         HOOKED_BEAT.store(now, Ordering::Release);
+    }
+}
+
+/// The program in front, 0 when there is none.
+fn front() -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid
+}
+
+/// What [`LEFT`] is at `now`.
+fn left_to_the_app(now: u64) -> u32 {
+    if !ACTING.load(Ordering::Acquire) {
+        return 0;
+    }
+    let pid = front();
+    let plain = pid != 0 && crate::takeover::runs_plain(pid);
+    match plain && !stops::helper_esc_counts(plain, read().as_ref(), now) {
+        true => pid,
+        false => 0,
     }
 }
 
@@ -462,6 +495,8 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             let acting = counting();
             let now = clock();
             if k.vkCode == u32::from(VK_ESCAPE.0) {
+                let left = LEFT.get();
+                let acting = acting && !(left != 0 && down && left == front());
                 let swallow = TAPS.with(|t| {
                     let mut t = t.borrow_mut();
                     if !down {

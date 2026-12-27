@@ -852,6 +852,10 @@ mod tests {
             ("the Hireling's voice speed", "Hireling > Speed"),
             ("dictation language", "Dictation > Language"),
             ("mute the hireling shortcut", "Keys > Mute the Hireling"),
+            (
+                "silence the hireling shortcut",
+                "Keys > Silence the Hireling",
+            ),
             ("project colour", "Projects > Colour"),
             ("backup passphrase", "Backup > Passphrase"),
             ("show Work tile", "Towns > Work: Show its tile"),

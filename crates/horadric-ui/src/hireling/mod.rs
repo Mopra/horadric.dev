@@ -411,10 +411,11 @@ pub(crate) fn interrupt() {
     crate::app::wake();
 }
 
-/// The human cut the voice, from any thread (Esc once): it stops mid word
-/// now, and the rest of the reply it was saying is dropped, but what the
-/// Hireling does goes on. A stop is Esc twice, the chord or "stop". A
-/// reply the human sat through would make it a lecture, not a talk.
+/// The human cut the voice, from any thread (the talk key held over it): it
+/// stops mid word now, and the rest of the reply it was saying is dropped,
+/// but what the Hireling does goes on. A stop is the chord, "stop", or Esc
+/// twice while it acts. A reply the human sat through would make it a
+/// lecture, not a talk.
 pub(crate) fn hush() {
     stop_speaking();
     inbox(|i| i.hush = true);
@@ -523,8 +524,6 @@ fn say_from(app: &mut App, text: String, from: Said) {
     app.hireling_mark_limits();
     app.hireling_summon();
     app.hireling_send();
-    // Esc twice stops it from the first "On it.", not a tick later.
-    crate::hireling_touch::watch(true);
 }
 
 /// Remembers that a reflex took on `text`, come from `from`.
@@ -863,8 +862,8 @@ fn prompted() {
 
 impl App {
     /// Whether the human sees the Hireling at work: thinking, speaking,
-    /// acting or a task handed over. Then their chord, a click on the cube
-    /// and Esc twice stop it.
+    /// acting or a task handed over. Then their chord, the shortcut that
+    /// silences it and a click on the cube stop it.
     pub(crate) fn hireling_busy(&self) -> bool {
         // A sentence gone ahead of its pause, and one cut, are nothing the
         // human sees: their chord must not stop what they do not know of.
@@ -894,11 +893,25 @@ impl App {
         interrupt();
     }
 
-    /// The human cut the voice on the cube, by a click or the first key
-    /// typed to it: see [`hush`].
+    /// The human cut the voice, by a click on the cube, the first key typed
+    /// to it or their shortcut: see [`hush`].
     pub(crate) fn hireling_hush(&mut self) {
         inbox(|i| i.hush = false);
         hush_now();
+    }
+
+    /// The shortcut that silences it, as a click on the cube at work: the
+    /// voice first, the work when nothing is said. At rest it does nothing,
+    /// where the click would open the microphone.
+    pub(crate) fn hireling_silence(&mut self) {
+        if crate::voice::speaking() {
+            self.hireling_hush();
+            return;
+        }
+        if crate::hireling_touch::chord_down() || self.hireling_stop_if_busy() {
+            // Taken now, so the orb shows the stop at once.
+            self.hireling_tend();
+        }
     }
 
     /// A sentence of the human's came while the talker's turn is out: that
@@ -1375,7 +1388,6 @@ impl App {
         let acting = with(|s| s.turn_out && s.answered) || self.hireling_doer_acting().is_some();
         let asked = with(|s| s.asked);
         crate::dictate::open::set_turn(asked, acting);
-        crate::hireling_touch::watch(self.hireling_busy());
     }
 
     /// The human began speaking again just after a sentence went: unless
@@ -1593,9 +1605,6 @@ impl App {
         self.hireling_send();
         self.hireling_report();
         self.hireling_rest_if_idle();
-        // The voice starts and ends on threads of its own: a second late
-        // is soon enough for Esc twice to be heard or let go.
-        crate::hireling_touch::watch(self.hireling_busy());
     }
 
     /// Takes the stops' hooks out once nothing of the Hireling's acts: no

@@ -553,7 +553,7 @@ fn elevated_allowed() -> bool {
 }
 
 /// The memory's words as they are now, None when the app has none.
-fn read() -> Option<Flag> {
+pub(crate) fn read() -> Option<Flag> {
     let mut view = VIEW.lock().ok()?;
     if view.is_none() {
         *view = map();

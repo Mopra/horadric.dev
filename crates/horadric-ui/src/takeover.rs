@@ -82,6 +82,7 @@ use std::time::Duration;
 
 use horadric_core::hireling_grants::{self as loans, HandOver, Program};
 use horadric_core::hireling_risk::{risk, Around, Deed};
+use horadric_core::hireling_stops::Opens;
 use horadric_core::hireling_trace as trace;
 
 use horadric_core::takeover_programs::{
@@ -89,7 +90,7 @@ use horadric_core::takeover_programs::{
 };
 use horadric_hooks::listener::{BrowserCall, Reply};
 use serde_json::{json, Value};
-use windows::core::GUID;
+use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, PROPERTYKEY, RECT};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
@@ -103,6 +104,9 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+use windows::Win32::UI::Shell::{
+    AssocQueryStringW, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetLastActivePopup, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
     IsWindow, IsWindowVisible,
@@ -116,6 +120,7 @@ mod takeover_admin;
 use super::ghost::{self, Allowed};
 use super::{ask_aside, ask_aside_releasable, post, with_app, App, WM_HORADRIC_TAKEOVER};
 use crate::dialog::{Answer, Aside, Dialog, Tone};
+use crate::hireling_touch::{self, Target};
 use crate::toast::Kind;
 
 /// How far the human lets a session into a program.
@@ -1126,6 +1131,54 @@ fn level_of(pid: Option<u32>) -> Option<u32> {
     }
 }
 
+/// The full path of process `pid`'s program, as Windows tells it.
+fn path_of(pid: u32) -> Option<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let read = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(process);
+        read.ok()?;
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// The program Windows opens `kind` with, an extension (`.txt`) or a
+/// scheme (`https`), from the registry alone.
+fn opened_with(kind: &str) -> Option<String> {
+    let kind = HSTRING::from(kind);
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let read = unsafe {
+        AssocQueryStringW(
+            ASSOCF_INIT_IGNOREUNKNOWN,
+            ASSOCSTR_EXECUTABLE,
+            &kind,
+            PCWSTR::null(),
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    };
+    read.ok().ok()?;
+    let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+/// The window a `desktop.opened` body names, 0 for none.
+fn opened_window(body: &Value) -> isize {
+    body.get("window")
+        .and_then(|w| w.get("hwnd"))
+        .and_then(Value::as_i64)
+        .and_then(|h| isize::try_from(h).ok())
+        .unwrap_or(0)
+}
+
 /// The full path of the program that shows window `hwnd`, and the
 /// window's title, as Windows tells them.
 fn program_of_window(hwnd: isize) -> Option<(String, String)> {
@@ -1136,18 +1189,7 @@ fn program_of_window(hwnd: isize) -> Option<(String, String)> {
             return None;
         }
         GetWindowThreadProcessId(h, Some(&mut pid));
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let read = QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            windows::core::PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        );
-        let _ = CloseHandle(process);
-        read.ok()?;
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let path = path_of(pid)?;
         let mut text = [0u16; 512];
         let n = GetWindowTextW(h, &mut text);
         let title = String::from_utf16_lossy(&text[..n.max(0) as usize]);
@@ -1302,7 +1344,12 @@ impl App {
             return call.reply.send(claim);
         }
         if op == Some("desktop.opened") {
-            let granted = self.takeover_opened(&call.session, &call.body);
+            let hwnd = opened_window(&call.body);
+            // Whatever comes of the grant: Esc is the stop there too.
+            if hwnd != 0 && self.hireling_owns(&call.session) {
+                hireling_touch::drives(hwnd);
+            }
+            let granted = self.takeover_opened(&call.session, hwnd);
             return call.reply.send(json!({ "granted": granted }));
         }
         if call.body.get("op").and_then(Value::as_str) == Some("desktop.elevating") {
@@ -1517,16 +1564,10 @@ impl App {
     /// operate the one started. Only once per start and within
     /// [`OPENED_FOR`], only a window that is not elevated, and the program
     /// is read here off the window, never taken from the session's word.
-    fn takeover_opened(&mut self, session: &str, body: &Value) -> bool {
+    fn takeover_opened(&mut self, session: &str, hwnd: isize) -> bool {
         let Some((exe, app_id, at)) = self.takeover.opened.remove(session) else {
             return false;
         };
-        let hwnd = body
-            .get("window")
-            .and_then(|w| w.get("hwnd"))
-            .and_then(Value::as_i64)
-            .and_then(|h| isize::try_from(h).ok())
-            .unwrap_or(0);
         if at.elapsed() > OPENED_FOR || hwnd == 0 {
             return false;
         }
@@ -1686,7 +1727,14 @@ impl App {
         // The Hireling's stops watch before its yes leaves. Where they can
         // not, the human's command is done all the same: the talk chord
         // and a spoken stop need no hook.
-        let yes_at = acts.then(crate::hireling_touch::act);
+        let yes_at = acts.then(|| {
+            let r = &p.request;
+            if !r.open {
+                return hireling_touch::act(Target::Window(r.hwnd));
+            }
+            let opens = Opens::of(&r.path, &r.app_id, !r.act.typed.is_empty(), opened_with);
+            hireling_touch::act(Target::Opens(&|pid| opens.may_be(path_of(pid).as_deref())))
+        });
         // The cube snaps a quarter turn for each action of the Hireling's.
         if acts {
             crate::orb::act();

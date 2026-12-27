@@ -10923,6 +10923,7 @@ impl App {
                 self.hireling_chord(stopped);
             }
             Action::HirelingMute => crate::orb::toggle_mic(),
+            Action::HirelingHush => self.hireling_silence(),
             Action::Toggle => {
                 self.toggle();
             }

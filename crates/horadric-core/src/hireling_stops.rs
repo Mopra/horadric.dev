@@ -22,6 +22,9 @@
 
 /// Two Esc taps this close together are a stop.
 pub const DOUBLE_ESC_US: u64 = 400_000;
+/// How long a held Esc may go without a sign before its up counts as
+/// missed. Windows repeats a held key after a second at the latest.
+pub const ESC_UP_WAIT_US: u64 = 1_500_000;
 /// Movement past this many pixels within [`MOVE_WINDOW_US`] is a touch.
 pub const MOVE_PX: f32 = 8.0;
 pub const MOVE_WINDOW_US: u64 = 100_000;
@@ -71,7 +74,7 @@ pub fn flag_name(dev: bool) -> String {
 /// The memory is this many little endian u64 words, each written whole.
 /// An app or engine from before a word was added reads and writes the ones
 /// before it: a new word goes last, and reads 0 where nobody writes it.
-pub const WORDS: usize = 6;
+pub const WORDS: usize = 7;
 pub const SIZE: usize = WORDS * 8;
 /// Says the memory is laid out as here, so an older app's is not misread:
 /// one on another clock as well, whose times are not comparable.
@@ -88,6 +91,12 @@ pub const W_YES: usize = 4;
 /// Since when the human holds a mouse button down, 0 while the hooks heard
 /// of none: one pressed before they went in is not here.
 pub const W_HELD: usize = 5;
+/// Whether the app has a run in flight, [`RUN_ON`] or [`RUN_OFF`], for the
+/// elevated helper, whose own idea of a run ends long after it. 0 from an
+/// app from before this word, which tells nothing.
+pub const W_RUN: usize = 6;
+pub const RUN_OFF: u64 = 1;
+pub const RUN_ON: u64 = 2;
 pub const MAGIC: u64 = u64::from_le_bytes(*b"HRDTCH02");
 
 /// Microseconds from a count of `ticks` of a counter that runs `per_second`
@@ -111,6 +120,7 @@ pub struct Flag {
     pub beat: u64,
     pub yes: u64,
     pub held: u64,
+    pub run: u64,
 }
 
 impl Flag {
@@ -122,6 +132,7 @@ impl Flag {
             beat: w[W_BEAT],
             yes: w[W_YES],
             held: w[W_HELD],
+            run: w[W_RUN],
         }
     }
 }
@@ -510,15 +521,44 @@ pub fn helper_hand(own: &Flag, app: Option<&Flag>, since: u64, now: u64) -> Hand
     }
 }
 
-/// What is new in the helper's memory since the app last looked, `seen`
-/// being the touch and stop it looked at then: a touch, a stop, both or
-/// neither. The app keeps the touch for the engine to wait for and ends
-/// the turn for a stop, as it does for its own hooks.
-pub fn helper_news(seen: (u64, u64), h: &HelperFlag) -> (bool, bool) {
+/// Whether Esc in the program in front is the elevated helper's to count,
+/// `plain` when that program is known not to run as administrator. One
+/// that does, or may, is where only the helper hears the human, so nothing
+/// the app's memory says is asked: any program of the user can write it.
+/// Elsewhere the app's hooks hear the same Esc and know whose it is, so
+/// the helper leaves it to them while they answer, and to the program when
+/// the app has no run in flight. An app that died in a run, or never said,
+/// leaves the stop to the helper.
+pub fn helper_esc_counts(plain: bool, app: Option<&Flag>, now: u64) -> bool {
+    let heard = |f: &Flag| f.magic == MAGIC && (f.run == RUN_OFF || watched(Some(f), now));
+    !(plain && app.is_some_and(heard))
+}
+
+/// What is new in the helper's memory since the app last looked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HelperNews {
+    /// A touch, kept for the engine to wait for.
+    pub touch: bool,
+    /// A stop, kept so the engine refuses what was allowed before it.
+    pub stop: bool,
+    /// The stop ends the Hireling's turn, as one of the app's own hooks.
+    /// Not with no run in flight: Esc then means nothing to the Hireling,
+    /// and the helper hears it long after a run.
+    pub ends: bool,
+}
+
+/// [`HelperNews`] of `h`, `seen` being the touch and stop looked at last
+/// and `acting` whether the app has a run in flight.
+pub fn helper_news(seen: (u64, u64), h: &HelperFlag, acting: bool) -> HelperNews {
     if h.magic != HELPER_MAGIC {
-        return (false, false);
+        return HelperNews::default();
     }
-    (h.touch > seen.0, h.stop > seen.1)
+    let stop = h.stop > seen.1;
+    HelperNews {
+        touch: h.touch > seen.0,
+        stop,
+        ends: stop && acting,
+    }
 }
 
 /// Whether the app's hooks spare the human's `input` at `at`, by the
@@ -667,12 +707,15 @@ pub enum Tap {
 }
 
 /// The human's Esc taps, and which of them are kept from the program in
-/// front. While the Hireling acts both taps are swallowed, so the stop
-/// does not close or discard anything there; otherwise Esc is the
-/// program's, and Claude Code's own interrupt key in Horadric's terminals.
+/// front. While the Hireling acts there ([`Fronts::esc_counts`]) both taps
+/// are swallowed, so the stop does not close or discard anything; otherwise
+/// Esc is the program's, and Claude Code's own interrupt key in Horadric's
+/// terminals.
 #[derive(Debug, Clone, Default)]
 pub struct EscTaps {
     down: bool,
+    /// The last down heard, its repeats while held included.
+    down_at: u64,
     first: Option<u64>,
     /// The down was swallowed, so its up is too: a program that sees an
     /// up with no down may still act on it.
@@ -681,9 +724,13 @@ pub struct EscTaps {
 
 impl EscTaps {
     /// Esc went down at `at`, `acting` while the Hireling has a run in
-    /// flight. Says what it was and whether to swallow it.
+    /// flight that Esc is for. Says what it was and whether to swallow it.
     pub fn down(&mut self, at: u64, acting: bool) -> (Tap, bool) {
-        if self.down {
+        // An up can go unheard, with the hooks out or on another desktop.
+        // Taken for a held key, the next run's first Esc would be lost.
+        let held = self.down && at.saturating_sub(self.down_at) <= ESC_UP_WAIT_US;
+        self.down_at = at;
+        if held {
             return (Tap::Repeat, self.swallowed);
         }
         self.down = true;
@@ -714,18 +761,189 @@ impl EscTaps {
             .is_some_and(|f| at >= f && at - f <= DOUBLE_ESC_US)
     }
 
-    /// How long until a waiting first tap can no longer be doubled, in
-    /// microseconds, 0 when none waits.
+    /// How long the hooks must stay in for Esc once a run is over, in
+    /// microseconds: until a waiting first tap can no longer be doubled,
+    /// and until the up of a swallowed down has come, or is given up on. 0
+    /// when nothing waits.
     pub fn left(&self, at: u64) -> u64 {
-        match self.first {
+        let second = match self.first {
             Some(f) if self.pending(at) => DOUBLE_ESC_US - (at - f),
             _ => 0,
+        };
+        let up = match self.swallowed {
+            true => ESC_UP_WAIT_US.saturating_sub(at.saturating_sub(self.down_at)),
+            false => 0,
+        };
+        second.max(up)
+    }
+}
+
+/// Whose the program in front is during a run, by process id, for whether
+/// Esc is the Hireling's stop or that program's own key: a game's human
+/// presses Esc all the time, and none of it is about the Hireling.
+#[derive(Debug, Clone, Default)]
+pub struct Fronts {
+    /// The programs the run was let act in.
+    driven: Vec<u32>,
+    /// The programs known to be the human's own.
+    theirs: Vec<u32>,
+    /// The run was let act somewhere that could not be told.
+    unsure: bool,
+}
+
+impl Fronts {
+    pub const fn new() -> Fronts {
+        Fronts {
+            driven: Vec::new(),
+            theirs: Vec::new(),
+            unsure: false,
+        }
+    }
+
+    /// A run begins with `front` in front, which the human had up before
+    /// the Hireling did anything.
+    pub fn begin(&mut self, front: Option<u32>) {
+        *self = Fronts::new();
+        self.human_in(front);
+    }
+
+    /// The run was let act in `program`, None when it is not known.
+    pub fn drives(&mut self, program: Option<u32>) {
+        match program {
+            Some(p) if !self.driven.contains(&p) => self.driven.push(p),
+            Some(_) => {}
+            None => self.unsure = true,
+        }
+    }
+
+    /// The human's own programs, for [`Fronts::drives`] on those that may
+    /// handle something the run opens: they come up with no new process.
+    pub fn theirs(&self) -> &[u32] {
+        &self.theirs
+    }
+
+    /// The human pressed a key ([`key_places`]) or a button in `front`, so
+    /// they are at work there.
+    pub fn human_in(&mut self, front: Option<u32>) {
+        if let Some(p) = front.filter(|p| !self.theirs.contains(p)) {
+            self.theirs.push(p);
+        }
+    }
+
+    /// Whether Esc with `front` in front is for the Hireling. It is unless
+    /// the program is plainly the human's own and the run does not act in
+    /// it. One that is neither counts: the run may have just brought it up,
+    /// by a link or a start, and the emergency stop must work there.
+    pub fn esc_counts(&self, front: Option<u32>) -> bool {
+        match front {
+            Some(p) => self.unsure || self.driven.contains(&p) || !self.theirs.contains(&p),
+            None => true,
         }
     }
 }
 
+/// Whether the human's key `vk` says they are at work in the program in
+/// front. A modifier or one held with Alt or Win may be on the way out of
+/// it (Alt+Tab), and would mark the program they leave as their own.
+pub fn key_places(vk: u32, alt: bool, win: bool) -> bool {
+    let modifier = matches!(vk, 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C);
+    !(modifier || alt || win)
+}
+
+/// What the run opens, for whether a program that runs already may be the
+/// one to handle it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opens {
+    /// A program, by its path.
+    Program(String),
+    /// A document or an address, by the path of what Windows opens it with.
+    With(String),
+    /// A packaged app, whose path is not known.
+    Packaged,
+    /// Nobody can say.
+    Unknown,
+}
+
+impl Opens {
+    /// From a start's `path` and `app_id`. `command` says it runs what its
+    /// arguments say, which may open anything. `with` is asked for what
+    /// Windows opens an extension (`.txt`) or a scheme (`https`) with.
+    pub fn of(
+        path: &str,
+        app_id: &str,
+        command: bool,
+        with: impl FnOnce(&str) -> Option<String>,
+    ) -> Opens {
+        if command {
+            return Opens::Unknown;
+        }
+        if !app_id.trim().is_empty() {
+            return Opens::Packaged;
+        }
+        let path = path.trim();
+        let scheme = path.split_once(':').map(|(s, _)| s).filter(|s| s.len() > 1);
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+        let ext = name.rfind('.').map(|i| name[i..].to_lowercase());
+        let kind = match (scheme, ext.as_deref()) {
+            (Some(s), _) if s.eq_ignore_ascii_case("file") => return Opens::Unknown,
+            (Some(s), _) => s.to_string(),
+            (None, Some(".exe")) => return Opens::Program(path.to_string()),
+            // Shortcuts, which open something else again.
+            (None, None | Some(".lnk" | ".url")) => return Opens::Unknown,
+            (None, Some(e)) => e.to_string(),
+        };
+        // What Windows itself hands it on with says nothing of who gets it.
+        with(&kind)
+            .filter(|p| p.to_lowercase().ends_with(".exe") && !in_windows(p))
+            .map_or(Opens::Unknown, Opens::With)
+    }
+
+    /// Whether the program at `running` may be what handles this, None
+    /// when Windows would not say its path. A doubt is a yes: Esc then
+    /// stays the Hireling's stop there.
+    pub fn may_be(&self, running: Option<&str>) -> bool {
+        let Some(running) = running else {
+            return true;
+        };
+        // One that shows other programs' windows as its own.
+        if crate::takeover_programs::is_host(running) {
+            return true;
+        }
+        let packaged = running.to_lowercase().contains("\\windowsapps\\");
+        match self {
+            Opens::Unknown => true,
+            Opens::Packaged => packaged || in_windows(running),
+            Opens::Program(p) => related(p, running),
+            // A packaged app can take addresses of its own site.
+            Opens::With(p) => packaged || related(p, running),
+        }
+    }
+}
+
+fn in_windows(path: &str) -> bool {
+    path.to_lowercase()
+        .get(1..)
+        .is_some_and(|p| p.starts_with(":\\windows\\"))
+}
+
+/// Whether two programs' files are of one name, or one lies in or under
+/// the other's folder, as a launcher beside the program it starts.
+fn related(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let split = |p: &str| {
+        p.rfind('\\')
+            .map(|i| (p[..=i].to_string(), p[i + 1..].to_string()))
+    };
+    let (Some((a_in, a_name)), Some((b_in, b_name))) = (split(&a), split(&b)) else {
+        return true;
+    };
+    // Windows' own folder holds programs that have nothing in common.
+    let near = !in_windows(&a) && (a_in.starts_with(&b_in) || b_in.starts_with(&a_in));
+    a_name == b_name || near
+}
+
 /// What the human can see of the Hireling at work, for whether a press of
-/// theirs (the talk chord, a click on the cube, Esc twice) stops it rather
+/// theirs (the talk chord, its shortcut, a click on the cube) stops it rather
 /// than doing what it does at rest.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Busy {
@@ -764,6 +982,7 @@ mod tests {
             beat,
             yes: 0,
             held: 0,
+            run: 0,
         })
     }
 
@@ -1088,6 +1307,66 @@ mod tests {
     }
 
     #[test]
+    fn a_swallowed_esc_waits_for_its_up_after_the_run() {
+        let mut e = EscTaps::default();
+        e.down(0, true);
+        e.up();
+        assert_eq!(e.down(100_000, true), (Tap::Second, true));
+        // The stop ended the run with the key still down.
+        assert_eq!(e.left(100_000), ESC_UP_WAIT_US);
+        // Held, its repeats keep the wait going.
+        assert_eq!(e.down(1_000_000, false), (Tap::Repeat, true));
+        assert_eq!(e.left(1_000_000), ESC_UP_WAIT_US);
+        assert!(e.up());
+        assert_eq!(e.left(1_000_001), 0);
+    }
+
+    #[test]
+    fn an_up_nobody_heard_does_not_eat_the_next_tap() {
+        let mut e = EscTaps::default();
+        e.down(0, true);
+        let later = ESC_UP_WAIT_US + 1;
+        assert_eq!(e.left(later), 0);
+        assert_eq!(e.down(later, true), (Tap::First, true));
+    }
+
+    #[test]
+    fn esc_is_the_humans_programs_unless_the_run_acts_in_it() {
+        const GAME: Option<u32> = Some(1);
+        const NOTEPAD: Option<u32> = Some(2);
+        let mut f = Fronts::new();
+        f.begin(GAME);
+        f.drives(NOTEPAD);
+        assert!(!f.esc_counts(GAME));
+        assert!(f.esc_counts(NOTEPAD));
+        // The human's hand in a driven program does not take it back.
+        f.human_in(NOTEPAD);
+        assert!(f.esc_counts(NOTEPAD));
+        // The run turns to the game itself.
+        f.drives(GAME);
+        assert!(f.esc_counts(GAME));
+    }
+
+    #[test]
+    fn esc_counts_wherever_it_can_not_be_told() {
+        let mut f = Fronts::new();
+        f.begin(Some(1));
+        f.drives(Some(2));
+        assert!(f.esc_counts(None));
+        // Come up since, perhaps by the run's own click.
+        assert!(f.esc_counts(Some(3)));
+        f.human_in(Some(3));
+        assert!(!f.esc_counts(Some(3)));
+        // Acting in a program nobody could name, it may be any of them.
+        f.drives(None);
+        assert!(f.esc_counts(Some(1)));
+        // The next run starts with nothing known of the last one.
+        f.begin(Some(2));
+        assert!(!f.esc_counts(Some(2)));
+        assert!(f.esc_counts(Some(1)));
+    }
+
+    #[test]
     fn taps_too_far_apart_are_two_touches() {
         let mut e = EscTaps::default();
         assert_eq!(e.down(0, true).0, Tap::First);
@@ -1133,6 +1412,7 @@ mod tests {
             beat,
             yes: 0,
             held: 0,
+            run: 0,
         }
     }
 
@@ -1154,11 +1434,106 @@ mod tests {
             stop: 40,
             ..helper(60, 0, 0)
         };
-        assert_eq!(helper_news((0, 0), &h), (true, true));
-        assert_eq!(helper_news((50, 0), &h), (false, true));
-        assert_eq!(helper_news((50, 40), &h), (false, false));
+        let news = |touch, stop, ends| HelperNews { touch, stop, ends };
+        assert_eq!(helper_news((0, 0), &h, true), news(true, true, true));
+        // With no run in flight the stop is kept and ends nothing.
+        assert_eq!(helper_news((0, 0), &h, false), news(true, true, false));
+        assert_eq!(helper_news((50, 0), &h, true), news(false, true, true));
+        assert_eq!(helper_news((50, 40), &h, true), HelperNews::default());
         let other = HelperFlag { magic: 9, ..h };
-        assert_eq!(helper_news((0, 0), &other), (false, false));
+        assert_eq!(helper_news((0, 0), &other, true), HelperNews::default());
+    }
+
+    #[test]
+    fn the_helper_leaves_esc_to_the_app_only_in_plain_programs() {
+        let now = 1_000_000_000;
+        let app = |run, beat| {
+            Some(Flag {
+                magic: MAGIC,
+                run,
+                beat,
+                ..Flag::default()
+            })
+        };
+        // The app's hooks answer, or it has no run in flight.
+        assert!(!helper_esc_counts(true, app(RUN_ON, now).as_ref(), now));
+        assert!(!helper_esc_counts(true, app(RUN_OFF, 0).as_ref(), now));
+        // A program that runs as administrator: whatever the memory says.
+        assert!(helper_esc_counts(false, app(RUN_ON, now).as_ref(), now));
+        assert!(helper_esc_counts(false, app(RUN_OFF, 0).as_ref(), now));
+        // An app that died in a run, one from before the word, and none.
+        let stale = now - BEAT_STALE_US - 1;
+        assert!(helper_esc_counts(true, app(RUN_ON, stale).as_ref(), now));
+        assert!(helper_esc_counts(true, app(0, 0).as_ref(), now));
+        assert!(helper_esc_counts(true, None, now));
+        let other = Flag {
+            magic: 9,
+            run: RUN_OFF,
+            ..Flag::default()
+        };
+        assert!(helper_esc_counts(true, Some(&other), now));
+    }
+
+    #[test]
+    fn a_key_on_the_way_out_of_a_program_is_not_work_in_it() {
+        assert!(key_places(0x57, false, false));
+        assert!(!key_places(0xA4, false, false));
+        assert!(!key_places(0x09, true, false));
+        assert!(!key_places(0x44, false, true));
+    }
+
+    const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+    const GAME: &str = r"D:\Games\Quest\Quest.exe";
+
+    #[test]
+    fn what_is_opened_is_told_by_what_windows_opens_it_with() {
+        let with = |p: &'static str| move |_: &str| Some(p.to_string());
+        let page = "https://example.com/setup.exe";
+        assert_eq!(
+            Opens::of(page, "", false, |kind| {
+                assert_eq!(kind, "https");
+                Some(CHROME.into())
+            }),
+            Opens::With(CHROME.into())
+        );
+        assert_eq!(
+            Opens::of(r"C:\x\Cats.TXT", "", false, |kind| {
+                assert_eq!(kind, ".txt");
+                None
+            }),
+            Opens::Unknown
+        );
+        let handed_on = with(r"C:\Windows\System32\OpenWith.exe");
+        assert_eq!(Opens::of(page, "", false, handed_on), Opens::Unknown);
+        assert_eq!(
+            Opens::of(r"C:\x\folder", "", false, with(CHROME)),
+            Opens::Unknown
+        );
+        assert_eq!(Opens::of(GAME, "", true, with(CHROME)), Opens::Unknown);
+        assert_eq!(
+            Opens::of(GAME, "", false, with(CHROME)),
+            Opens::Program(GAME.into())
+        );
+        assert_eq!(
+            Opens::of("", "Acme.App_1!App", false, with(CHROME)),
+            Opens::Packaged
+        );
+    }
+
+    #[test]
+    fn a_program_in_front_may_handle_what_is_opened() {
+        let page = Opens::With(CHROME.into());
+        assert!(page.may_be(Some(CHROME)));
+        assert!(!page.may_be(Some(GAME)));
+        assert!(page.may_be(Some(r"C:\Windows\explorer.exe")));
+        assert!(page.may_be(None));
+        assert!(Opens::Unknown.may_be(Some(GAME)));
+        assert!(!Opens::Packaged.may_be(Some(GAME)));
+        assert!(Opens::Packaged.may_be(Some(r"C:\Program Files\WindowsApps\Acme\a.exe")));
+        // A launcher above the program it starts.
+        let acme = Opens::Program(r"C:\Apps\Acme\Update.exe".into());
+        assert!(acme.may_be(Some(r"C:\Apps\Acme\app-4\acme.exe")));
+        assert!(!acme.may_be(Some(GAME)));
     }
 
     #[test]

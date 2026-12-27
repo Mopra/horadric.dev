@@ -884,7 +884,8 @@ fn on_float(e: float::Event) {
 
 /// A click on the cube: the keyboard while it asks for the talk keys, a
 /// hush while its voice is heard, a stop while it works, else the mic switch. A
-/// second click once the voice is cut stops the work, as Esc twice does.
+/// second click once the voice is cut stops the work. The shortcut
+/// that silences it does the same, but for the mic switch.
 fn click() {
     if picking() {
         take_keys();
