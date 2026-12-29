@@ -230,6 +230,11 @@ pub(crate) struct SessionSpec {
     /// The Hireling trace's turn it runs in, see docs/plan/skydive.md
     /// step 0. Only a Folio is traced.
     pub trace: Option<String>,
+    /// What answers a new one, Claude unless the starter says otherwise:
+    /// what runs unwatched does not move to a model server because the
+    /// human chose one for their own chats. A tile carried on keeps its
+    /// own, whatever this says.
+    pub backend: horadric_core::backend::Backend,
 }
 
 impl SessionSpec {
@@ -248,6 +253,7 @@ impl SessionSpec {
             show: false,
             quiet: false,
             trace: None,
+            backend: Default::default(),
         }
     }
 }

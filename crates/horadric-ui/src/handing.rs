@@ -616,9 +616,15 @@ impl App {
             notes: t.notes,
             review: t.mark == horadric_core::tasks::Mark::Review,
         });
+        // It arrives on Claude, where a model server's name for a model
+        // means nothing.
+        let model = match self.backend_of(id).is_local() {
+            true => None,
+            false => model_of(&args),
+        };
         let record = self.shared.registry.lock().ok().and_then(|r| {
             Some(Record {
-                model: model_of(&args),
+                model,
                 interrupted: !clean,
                 n,
                 hand,

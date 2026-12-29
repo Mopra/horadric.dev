@@ -48,6 +48,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use horadric_core::accounts::{Account, Accounts};
 use horadric_core::agent::Agent;
+use horadric_core::backend::Backend;
 use horadric_core::background::Asked;
 use horadric_core::checkpoint;
 use horadric_core::chronicle;
@@ -279,6 +280,9 @@ const WM_HORADRIC_PANE: u32 = WM_APP + 26;
 const WM_HORADRIC_VERSION: u32 = WM_APP + 27;
 /// A session did not start, and the app's `start_failed` says why.
 const WM_HORADRIC_START_FAILED: u32 = WM_APP + 28;
+/// A model server has a session's model loaded, or gave up on it: the
+/// sessions in the app's `warmed` start.
+const WM_HORADRIC_WARMED: u32 = WM_APP + 63;
 /// Cast the stone the app's `stone_for` names, or offer to stop it,
 /// outside the app's borrow since it may ask which session.
 const WM_HORADRIC_STONE: u32 = WM_APP + 29;
@@ -897,6 +901,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
     theme::set_accents(&saved.accents);
     web::set_docks(&saved.page_docks);
     sanctuary::set_docks(&saved.sky_docks);
+    crate::local_llm::watch();
     let mut registry = Registry::new();
     let now = SystemTime::now();
     for s in &saved.sessions {
@@ -1285,6 +1290,11 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             silence: silence::Silence::new(how.resumes()),
             waiting_pages: pages,
             carry_later: HashSet::new(),
+            new_backends: HashMap::new(),
+            warming: HashMap::new(),
+            warm_ok: HashSet::new(),
+            warmed: Arc::default(),
+            local_talks: store::local_talks(),
             carry_first: None,
             placed: (saved.folds.iter().map(|c| c.key.clone()))
                 .chain(saved.columns.iter().flatten().cloned())
@@ -1629,6 +1639,10 @@ unsafe extern "system" fn app_proc(
         WM_HORADRIC_PICK => {
             let start = with_app(|app| app.pick_from.take()).flatten();
             pick_and_start(hwnd, start);
+            return LRESULT(0);
+        }
+        WM_HORADRIC_WARMED => {
+            with_app(|app| app.warm_step());
             return LRESULT(0);
         }
         WM_HORADRIC_START_FAILED => {
@@ -3445,6 +3459,7 @@ fn project_menu(key: &str) {
                 let spec = SessionSpec {
                     place: Workplace::OwnTree,
                     show: true,
+                    backend: crate::local_llm::default_backend(),
                     ..SessionSpec::new(dir, app.chat_sessions)
                 };
                 if let Err(e) = app.start_session(spec) {
@@ -3994,8 +4009,13 @@ fn portal_pair(dir: &std::path::Path) {
 fn account_menu() {
     const ADD: usize = 1;
     const NOW: usize = 2;
+    const ADD_SERVER: usize = 3;
+    const CLAUDE: usize = 4;
     const PICK: usize = 100;
     const FORGET: usize = 200;
+    const MODEL: usize = 300;
+    // What it finds shows the next time: a menu does not wait on a network.
+    crate::local_llm::refresh();
     let Some((all, live, switching)) = with_app(App::account_choices) else {
         return;
     };
@@ -4037,7 +4057,57 @@ fn account_menu() {
     if !others.is_empty() {
         items.push(Item::Submenu("Forget".into(), others));
     }
+    let chosen = crate::local_llm::servers().map(|s| s.default);
+    let models = model_choices(&crate::local_llm::found());
+    items.push(Item::Separator);
+    items.push(Item::Disabled("Models for new sessions".into()));
+    match &chosen {
+        Ok(chosen) => {
+            items.push(Item::Action {
+                id: CLAUDE,
+                label: "Claude".into(),
+                checked: chosen.is_none(),
+                bold: false,
+            });
+            items.extend(models.iter().enumerate().map(|(i, c)| Item::Action {
+                id: MODEL + i,
+                label: model_label(c),
+                checked: chosen.as_ref() == Some(c),
+                bold: false,
+            }));
+            // Chosen, and its server is not answering: still said, so the
+            // check mark is never silently on nothing.
+            if let Some(c) = chosen.as_ref().filter(|c| !models.contains(c)) {
+                items.push(Item::Disabled(format!(
+                    "{}, not answering",
+                    model_label(c)
+                )));
+            }
+        }
+        // New sessions do not start on Claude behind a file that does
+        // not read, so the menu does not offer to pretend it is empty.
+        Err(why) => items.push(Item::Disabled(why.clone())),
+    }
+    items.push(Item::action(ADD_SERVER, "Add a model server..."));
     let picked = menu::popup(&items);
+    let done = match picked {
+        Some(ADD_SERVER) => add_model_server(),
+        Some(CLAUDE) => crate::local_llm::choose_default(None),
+        Some(i) if (MODEL..MODEL + models.len()).contains(&i) => {
+            crate::local_llm::choose_default(Some(models[i - MODEL].clone()))
+        }
+        _ => Ok(()),
+    };
+    if let Err(why) = done {
+        ask(&Dialog {
+            tone: Tone::Error,
+            title: "The model was not changed",
+            text: &why,
+            buttons: &["OK"],
+            default: 0,
+            check: None,
+        });
+    }
     with_app(|app| match picked {
         Some(ADD) => app.add_account(),
         Some(NOW) => {
@@ -4053,6 +4123,49 @@ fn account_menu() {
         }
         _ => {}
     });
+}
+
+/// Every model a session can run on, of every server that answered, in
+/// the order the Account menu lists them.
+fn model_choices(found: &[horadric_core::backend::Found]) -> Vec<horadric_core::backend::Choice> {
+    found
+        .iter()
+        .flat_map(|f| {
+            f.chat_models()
+                .into_iter()
+                .map(|m| horadric_core::backend::Choice {
+                    server: f.server.url.clone(),
+                    model: m.name,
+                })
+        })
+        .collect()
+}
+
+fn model_label(c: &horadric_core::backend::Choice) -> String {
+    let host = horadric_core::local_llm::host_of(&c.server);
+    format!("{} on {host}", c.model)
+}
+
+/// "Add a model server...": asks for its address and keeps it. Its models
+/// are in the menu the next time it opens.
+fn add_model_server() -> Result<(), String> {
+    let question = ask::Ask {
+        title: "Add a model server",
+        prompt: "The address of a server that runs models on this PC or your network, like \
+                 localhost:11434 for Ollama or 192.168.1.20:1234 for LM Studio.",
+        initial: "",
+        placeholder: "localhost:11434",
+        verb: "add it",
+        notes: false,
+        secret: false,
+        pick: None,
+    };
+    let Some(a) = ask_beside(None, &question) else {
+        return Ok(());
+    };
+    crate::local_llm::add_server(a.text.trim(), None)?;
+    crate::local_llm::refresh();
+    Ok(())
 }
 
 /// A recent project right clicked in the start window, which has no
@@ -4498,6 +4611,19 @@ struct App {
     /// Sessions that ran before the start and wait for their folder to
     /// answer. Saved as running, and carried on once it does.
     carry_later: HashSet<String>,
+    /// What a session about to start for the first time runs on, where it
+    /// is not Claude, until its tile is registered and holds it.
+    new_backends: HashMap<String, Backend>,
+    /// Paused sessions that start once their model server has their model
+    /// loaded, each with whether it is then shown. Saved as running.
+    warming: HashMap<String, bool>,
+    /// The session whose model was just seen to, so its resume goes
+    /// through instead of waiting again.
+    warm_ok: HashSet<String>,
+    /// The sessions whose wait is over, from the threads that waited.
+    warmed: Arc<Mutex<Vec<String>>>,
+    /// Which conversations were held on a model server, for History.
+    local_talks: store::Talks,
     /// The sessions to carry on after the start and the one that was on
     /// stage, until the message loop runs: starting them can take long,
     /// and the windows must answer whatever becomes of it.
@@ -5246,7 +5372,8 @@ impl App {
         self.reconcile(true);
     }
 
-    /// Starts an agent in a new session and opens its terminal. Returns the
+    /// Starts an agent in a new session and opens its terminal, for the
+    /// human, so on what they chose for new sessions. Returns the
     /// session's id.
     fn start(
         &mut self,
@@ -5254,11 +5381,13 @@ impl App {
         cwd: PathBuf,
         args: Vec<String>,
     ) -> Result<String, String> {
-        self.start_in(name, cwd, args, Agent::Claude, false)
+        let backend = crate::local_llm::default_backend();
+        self.start_on(name, cwd, args, Agent::Claude, false, backend)
     }
 
     /// [`App::start`], in a worktree of its own when `own_tree` even where
-    /// the project works in one shared tree.
+    /// the project works in one shared tree. For a script or a picker, so
+    /// on Claude.
     fn start_in(
         &mut self,
         name: Option<String>,
@@ -5266,6 +5395,19 @@ impl App {
         args: Vec<String>,
         agent: Agent,
         own_tree: bool,
+    ) -> Result<String, String> {
+        self.start_on(name, cwd, args, agent, own_tree, Backend::Claude)
+    }
+
+    /// [`App::start_in`], answered by `backend`.
+    fn start_on(
+        &mut self,
+        name: Option<String>,
+        cwd: PathBuf,
+        args: Vec<String>,
+        agent: Agent,
+        own_tree: bool,
+        backend: Backend,
     ) -> Result<String, String> {
         crate::folders::can_start(&cwd)?;
         if agent.carries_on(&args) {
@@ -5280,7 +5422,16 @@ impl App {
         let branch = name.as_deref().unwrap_or("session").to_string();
         let shown = name.unwrap_or(folder);
         let cwd = self.own_tree(&id, &branch, cwd, &args, agent, own_tree);
+        let cold = self.cold(&backend, &args).filter(|_| self.may_start(&id, &cwd).is_ok());
+        if backend.is_local() {
+            self.new_backends.insert(id.clone(), backend);
+        }
+        if let Some(cold) = cold {
+            self.start_cold(&id, &shown, &cwd, args, None, false, true, cold);
+            return Ok(id);
+        }
         if let Err(e) = self.launch(&id, &shown, cwd, args, Run::Agent(agent), false) {
+            self.new_backends.remove(&id);
             // A worktree the session never started in holds nothing.
             if let Some((w, _)) = self.new_trees.remove(&id) {
                 worktree::remove(w);
@@ -5741,13 +5892,31 @@ impl App {
             return;
         }
         let args = Agent::Claude.resume_args(past.map(|p| p.id.as_str()));
-        let id = match self.start_in(None, dir.to_path_buf(), args, Agent::Claude, false) {
+        // Back on what it was held on. Claude Code's own picker lists the
+        // folder's conversations whatever they ran on, so that is Claude.
+        let backend = past
+            .map(|p| store::talk_backend(&self.local_talks, &p.id))
+            .unwrap_or_default();
+        let started = self.start_on(
+            None,
+            dir.to_path_buf(),
+            args,
+            Agent::Claude,
+            false,
+            backend,
+        );
+        let id = match started {
             Ok(id) => id,
             Err(e) => {
                 eprintln!("horadric: cannot resume a conversation: {e}");
                 return;
             }
         };
+        // One that waits for its model resumes from what is kept of it.
+        if let (Some(p), Some(kept)) = (past, self.paused.get_mut(&id)) {
+            kept.claude_session_id = Some(p.id.clone());
+            kept.prompted = true;
+        }
         // Known before any hook says so. A pause before the next prompt
         // would otherwise resume nothing and start afresh.
         if let (Some(p), Ok(mut r)) = (past, self.shared.registry.lock()) {
@@ -5777,6 +5946,19 @@ impl App {
         let Some(cwd) = self.paused.get(id).map(|p| PathBuf::from(&p.cwd)) else {
             return Ok(());
         };
+        // One on a model server waits, paused, until its model is loaded,
+        // and comes back through here once.
+        if !self.warm_ok.contains(id) {
+            if let Some(shown) = self.warming.get_mut(id) {
+                *shown |= show;
+                return Ok(());
+            }
+            let cold = (self.paused.get(id)).and_then(|p| self.cold(&p.backend, &p.args));
+            if let Some((server, model)) = cold {
+                self.warm(id, show, server, model);
+                return Ok(());
+            }
+        }
         if !self.list_read(id) {
             self.carry_later.insert(id.to_string());
             return Err("Its project's quest log is not read yet. It carries on once it is.".into());
@@ -5969,6 +6151,7 @@ impl App {
             ..HookEvent::synthetic(HookEvent::REGISTER)
         };
         let mut own_tree = None;
+        let new_backend = self.new_backends.remove(id);
         let was_known = self
             .shared
             .registry
@@ -5980,6 +6163,9 @@ impl App {
                     r.apply(id, &register, SystemTime::now());
                 }
                 if let Some(s) = r.get_mut(id) {
+                    if let Some(b) = new_backend {
+                        s.backend = b;
+                    }
                     // What an earlier process sent out ended with it.
                     if !attach {
                         s.loot.forget_work();
@@ -6001,18 +6187,22 @@ impl App {
             })
             .unwrap_or(false);
 
-        let extra = if attach {
-            Vec::new()
+        let start = if attach {
+            ClaudeStart {
+                own: args,
+                ..Default::default()
+            }
         } else {
-            self.extra_args(id, &program, &args, &cwd)
+            self.extra_args(id, &program, args, &cwd)
         };
-        let (mut env, env_remove) = session_env(id, own_tree.as_ref(), &cwd);
+        let (mut env, mut env_remove) = session_env(id, own_tree.as_ref(), &cwd);
+        env_remove.extend(start.env_remove);
         // An attached pane runs in the daemon's session, born elsewhere.
         if !attach {
             crate::vault::identity::note_started(id, &cwd);
         }
         if !attach && !shell && console::is_claude(&program) {
-            env.extend(self.shared.defaults().env());
+            env.extend(start.env_set);
             env.push(secret_key(id));
         }
         let serial = self.next_serial;
@@ -6022,8 +6212,8 @@ impl App {
                 id: id.to_string(),
                 serial,
                 program,
-                args,
-                extra,
+                args: start.own,
+                extra: start.flags,
                 cwd,
                 shell,
                 env,
@@ -6063,25 +6253,33 @@ impl App {
     /// and the project's hosts. Only for Claude
     /// Code, not for a shell put in its place with `HORADRIC_AGENT`, and not
     /// over settings the session brought itself.
-    fn extra_args(&mut self, id: &str, program: &Path, args: &[String], cwd: &Path) -> Vec<String> {
+    fn extra_args(
+        &mut self,
+        id: &str,
+        program: &Path,
+        args: Vec<String>,
+        cwd: &Path,
+    ) -> ClaudeStart {
         if !console::is_claude(program) {
             // A shell put in its place with `HORADRIC_AGENT`.
             self.record_agent_launch(id, "other");
-            return Vec::new();
+            return ClaudeStart {
+                own: args,
+                ..Default::default()
+            };
         }
         let resumes = ["--resume", "-r", "--continue", "-c"];
-        let resumes = resumes.iter().any(|f| has_flag(args, f));
-        let start = self.claude_start(id, program, args, cwd, resumes);
-        let mut extra = start.flags;
-        if let Some(prompt) = start.prompt {
+        let resumes = resumes.iter().any(|f| has_flag(&args, f));
+        let mut start = self.claude_start(id, program, &args, cwd, resumes);
+        if let Some(prompt) = start.prompt.take() {
             // Last, since the prompt is positional. `cmd.exe` ends a
             // command line at a newline.
-            extra.push(match horadric_pty::is_batch(program) {
+            start.flags.push(match horadric_pty::is_batch(program) {
                 true => horadric_core::tasks::one_line(&prompt),
                 false => prompt,
             });
         }
-        extra
+        start
     }
 
     /// What Horadric gives Claude Code session `id` on every start or
@@ -6102,22 +6300,45 @@ impl App {
         cwd: &Path,
         resumes: bool,
     ) -> ClaudeStart {
+        let backend = self.backend_of(id);
+        let local = backend.is_local();
         let bypass = self.bypasses_prompts(id);
+        // Everything the backend decides comes from here and nowhere
+        // else: the model, the environment and the settings. On a model
+        // server the session's own arguments come back naming its model,
+        // which is then saved with it.
+        let launch = match local {
+            true => crate::local_llm::launch_for(&backend, &local_args(args)),
+            false => crate::local_llm::launch_for(&backend, args),
+        };
+        let args = &launch.args[..];
         // The quest's model counts as the session's own choice, so the
-        // default model stays out.
-        let model = self.quest_model_args(id, args);
+        // default model stays out. It is one of Claude's names, which a
+        // model server does not know.
+        let model = match local {
+            true => Vec::new(),
+            false => self.quest_model_args(id, args),
+        };
         let own: Vec<String> = args.iter().chain(&model).cloned().collect();
-        let mut extra = self.shared.defaults().flags_for(&own, bypass);
+        let defaults = match local {
+            true => local_defaults(&self.shared.defaults()),
+            false => self.shared.defaults(),
+        };
+        let mut extra = defaults.flags_for(&own, bypass);
         extra.extend(model);
         if !has_flag(args, "--settings") {
             // A quest's session starts without the claude.ai connectors its
-            // notes do not ask for, in the one file `--settings` takes.
-            let settings = match self.quest_lean(id).filter(|l| l != &serde_json::json!({})) {
-                Some(lean) => {
-                    store::write_session_settings(id, self.status_settings.as_deref(), &lean)
-                        .or_else(|| self.status_settings.clone())
-                }
-                None => self.status_settings.clone(),
+            // notes do not ask for, in the one file `--settings` takes. A
+            // model server's settings go in the same file. Its token is
+            // not among them: that is in the environment alone.
+            let mut more = self.quest_lean(id).unwrap_or_else(|| serde_json::json!({}));
+            if let Some(m) = more.as_object_mut() {
+                m.extend(launch.settings.clone());
+            }
+            let settings = match more != serde_json::json!({}) {
+                true => store::write_session_settings(id, self.status_settings.as_deref(), &more)
+                    .or_else(|| self.status_settings.clone()),
+                false => self.status_settings.clone(),
             };
             if let Some(path) = settings {
                 extra.push("--settings".into());
@@ -6143,7 +6364,10 @@ impl App {
         // would beat it. It beats a model an organisation manages outside
         // the settings files too, which `models_for` cannot read, so there
         // a resume may get another model than a new session would.
-        if resumes && !Setting::Model.chosen_by(&own) && !has_flag(args, "--settings") {
+        // Never on a model server: the name would be one of Claude's.
+        let claude_model =
+            resumes && !local && !Setting::Model.chosen_by(&own) && !has_flag(args, "--settings");
+        if claude_model {
             let chosen = self.shared.defaults().model;
             let env = std::env::var("ANTHROPIC_MODEL").ok();
             let (settings_env, settings) = crate::accounts::models_for(cwd);
@@ -6156,10 +6380,121 @@ impl App {
                 extra.insert(0, format!("--model={m}"));
             }
         }
+        let mut env_set = defaults.env();
+        env_set.extend(launch.env_set);
+        if local {
+            env_set.push((console::BACKEND_ENV.into(), console::BACKEND_LOCAL.into()));
+        }
+        // What a Claude session must not inherit is `console::inherited_env`'s
+        // to say, for the helpers too. Here is only what a model server's
+        // launch leaves unset, so nothing of Horadric's own gets through.
+        let env_remove = match local {
+            true => launch.env_remove.iter().map(|n| n.to_string()).collect(),
+            false => Vec::new(),
+        };
         ClaudeStart {
             flags: extra,
+            own: launch.args,
+            env_set,
+            env_remove,
             prompt: self.tasks.prompts.remove(id),
         }
+    }
+
+    /// What answers session `id`, Claude for one not known.
+    pub(crate) fn backend_of(&self, id: &str) -> Backend {
+        (self.shared.registry.lock().ok())
+            .and_then(|r| r.get(id).map(|s| s.backend.clone()))
+            .unwrap_or_default()
+    }
+
+    /// The model a session on `backend` with its own `args` needs loaded
+    /// before it starts, with its server. None for Claude, and where no
+    /// model can be told. A model that is loaded is asked for too: only
+    /// the server knows whether its context is one a session can work in.
+    fn cold(&self, backend: &Backend, args: &[String]) -> Option<(String, String)> {
+        let server = backend.server()?;
+        let launch = crate::local_llm::launch_for(backend, args);
+        let model = (launch.args.iter()).find_map(|a| a.strip_prefix("--model="))?;
+        Some((server.to_string(), model.to_string()))
+    }
+
+    /// Has `server` load `model` off this thread, which can take a minute,
+    /// and starts the paused session `id` when that is over, however it
+    /// went: a server that does not answer is for the CLI to say, in the
+    /// session's own pane. Never a start on Claude instead, since the
+    /// model server may have been chosen to keep the conversation here.
+    fn warm(&mut self, id: &str, show: bool, server: String, model: String) {
+        let waits = self.warming.insert(id.to_string(), show).is_some();
+        if waits {
+            return;
+        }
+        if let Ok(mut r) = self.shared.registry.lock() {
+            if let Some(s) = r.get_mut(id) {
+                s.last_line = format!("Loading {model}");
+            }
+        }
+        let (id, warmed, notify) = (id.to_string(), Arc::clone(&self.warmed), self.notify.0 as isize);
+        thread::spawn(move || {
+            if let Err(e) = crate::local_llm::ready(&server, &model) {
+                eprintln!("horadric: {model} on {server} is not ready, {id} starts anyway: {e}");
+            }
+            if let Ok(mut w) = warmed.lock() {
+                w.push(id);
+            }
+            post(notify, WM_HORADRIC_WARMED, 0);
+        });
+    }
+
+    /// Starts the sessions whose model server has answered.
+    fn warm_step(&mut self) {
+        let ready = (self.warmed.lock())
+            .map(|mut w| std::mem::take(&mut *w))
+            .unwrap_or_default();
+        for id in ready {
+            let Some(show) = self.warming.remove(&id) else {
+                continue;
+            };
+            self.warm_ok.insert(id.clone());
+            if let Err(e) = self.resume(&id, show) {
+                eprintln!("horadric: cannot start {id}: {e}");
+            }
+            self.warm_ok.remove(&id);
+        }
+        self.reconcile(true);
+    }
+
+    /// Gives a new session on a model server its tile, paused, and starts
+    /// it once the server has `model` loaded. It carries on `resume`.
+    #[allow(clippy::too_many_arguments)]
+    fn start_cold(
+        &mut self,
+        id: &str,
+        name: &str,
+        dir: &Path,
+        args: Vec<String>,
+        resume: Option<String>,
+        chat: bool,
+        show: bool,
+        (server, model): (String, String),
+    ) {
+        let mut s = Session::new(id, name, dir.to_string_lossy());
+        s.backend = self.new_backends.remove(id).unwrap_or_default();
+        s.phase = Phase::Paused;
+        // Its project is the main tree's from the first moment.
+        s.worktree = self.new_trees.get(id).map(|(w, _)| w.clone());
+        s.prompted = resume.is_some();
+        s.claude_session_id = resume;
+        let saved = SavedSession {
+            chat,
+            ..SavedSession::from_session(&s, args, true)
+        };
+        if let Ok(mut r) = self.shared.registry.lock() {
+            r.add(s);
+        }
+        self.paused.insert(id.to_string(), saved);
+        self.warm(id, show, server, model);
+        self.reconcile(true);
     }
 
     /// A setting picked in the usage window. Sessions take it as they
@@ -6172,8 +6507,17 @@ impl App {
                 .filter(|(_, c)| c.claude && c.exit_code().is_none())
                 .map(|(id, c)| (id, &c.args));
             let chats = (self.folio_args.iter()).filter(|(id, _)| self.folios.contains_key(*id));
+            // A model and an effort of Claude's mean nothing to a session
+            // on a model server, which would take the name and fail.
+            let claudes = matches!(setting, Setting::Model | Setting::Effort);
+            let local: HashSet<String> = match (claudes, self.shared.registry.lock()) {
+                (true, Ok(r)) => (r.all().filter(|s| s.backend.is_local()))
+                    .map(|s| s.id.clone())
+                    .collect(),
+                _ => HashSet::new(),
+            };
             for (id, args) in terminals.chain(chats) {
-                if setting.chosen_by(args) {
+                if setting.chosen_by(args) || local.contains(id) {
                     continue;
                 }
                 let queue = self.switches.entry(id.clone()).or_default();
@@ -6546,9 +6890,11 @@ impl App {
         if self.login.account.as_ref() == Some(&to) {
             return;
         }
+        // One on a model server holds no login of Claude's, so a new one
+        // is nothing to restart it for.
         let running: Vec<String> = (self.consoles.keys())
             .chain(self.folios.keys())
-            .filter(|id| self.runs(id))
+            .filter(|id| self.runs(id) && self.backend_of(id).is_claude())
             .cloned()
             .collect();
         if let (true, false, Some(a)) = (say, running.is_empty(), self.accounts.get(&to)) {
@@ -9331,6 +9677,7 @@ impl App {
         let spec = SessionSpec {
             place: Workplace::Project,
             show: true,
+            backend: crate::local_llm::default_backend(),
             ..SessionSpec::new(dir, true)
         };
         if let Err(e) = self.start_session(spec) {
@@ -9338,13 +9685,15 @@ impl App {
         }
     }
 
-    /// A new Claude session in `dir`: a Folio when Settings says new ones
-    /// open as a chat, a terminal otherwise.
+    /// A new session in `dir` for the human, on what they chose for new
+    /// sessions: a Folio when Settings says new ones open as a chat, a
+    /// terminal otherwise.
     fn start_claude(&mut self, dir: PathBuf) -> Result<String, String> {
         if self.chat_sessions {
             self.start_session(SessionSpec {
                 place: Workplace::Project,
                 show: true,
+                backend: crate::local_llm::default_backend(),
                 ..SessionSpec::new(dir, true)
             })
         } else {
@@ -9366,11 +9715,17 @@ impl App {
         args: &[String],
         show: bool,
     ) -> Result<String, String> {
+        // A tile carried on keeps its own backend. A conversation in a new
+        // tile, from History, comes back on what it was held on.
+        let backend = (resume.as_deref())
+            .map(|c| store::talk_backend(&self.local_talks, c))
+            .unwrap_or_default();
         self.start_session(SessionSpec {
             id,
             resume,
             args: args.to_vec(),
             show,
+            backend,
             ..SessionSpec::new(dir, true)
         })
     }
@@ -9394,6 +9749,7 @@ impl App {
             show,
             quiet,
             trace,
+            backend,
         } = spec;
         crate::folders::can_start(&dir)?;
         let folder = folder_name(&dir);
@@ -9423,6 +9779,18 @@ impl App {
             }
             _ => dir,
         };
+        // What runs unwatched does not sit waiting on a server that is not
+        // there, and never moves to Claude by itself.
+        if let (false, true, Some(server)) = (existed, quiet, backend.server()) {
+            if !crate::local_llm::up(server) {
+                let why = format!("The model server at {server} does not answer.");
+                eprintln!("horadric: {id} is not started: {why}");
+                if let Some((w, _)) = self.new_trees.remove(&id) {
+                    worktree::remove(w);
+                }
+                return Err(why);
+            }
+        }
         if let Some(prompt) = prompt {
             self.tasks.prompts.insert(id.clone(), prompt);
         }
@@ -9431,6 +9799,16 @@ impl App {
             self.start_failed = Some(e.clone());
             post(self.notify.0 as isize, WM_HORADRIC_START_FAILED, 0);
         }
+        if !existed {
+            let cold = self.cold(&backend, &own).filter(|_| may.is_ok());
+            if backend.is_local() {
+                self.new_backends.insert(id.clone(), backend);
+            }
+            if let Some(cold) = cold {
+                self.start_cold(&id, &name, &dir, own, resume, chat, show, cold);
+                return Ok(id);
+            }
+        }
         let started = match chat {
             _ if may.is_err() => may,
             true => self.open_chat(&id, &name, dir, resume, own, existed, quiet, trace),
@@ -9438,6 +9816,7 @@ impl App {
         };
         if let Err(e) = started {
             self.tasks.prompts.remove(&id);
+            self.new_backends.remove(&id);
             if !existed {
                 hireling::disown(&id);
             }
@@ -9495,8 +9874,12 @@ impl App {
             }
         }
         self.register_folio(id, &dir, name, resume.as_deref());
+        let new_backend = self.new_backends.remove(id);
         let own_tree = (self.shared.registry.lock().ok()).and_then(|mut r| {
             let s = r.get_mut(id)?;
+            if let Some(b) = new_backend {
+                s.backend = b;
+            }
             // A wakeup sleeps in the process that set it. Not so where one
             // is only reattached, so not in `register_folio`.
             s.loot.waiting = false;
@@ -9509,6 +9892,8 @@ impl App {
         let claude = horadric_pty::headless::claude_exe();
         let program = (claude.clone()).unwrap_or_else(|| PathBuf::from("claude.exe"));
         let start = self.claude_start(id, &program, &own, &dir, resume.is_some());
+        let own = start.own;
+        let local = self.backend_of(id).is_local();
         let mut all = start.flags;
         all.extend(own.iter().cloned());
         // Those three are told what to do and with which tools, not to hand
@@ -9517,7 +9902,9 @@ impl App {
             || horadric_core::warriv::is_warriv(id)
             || horadric_core::runeword::is_errand(id)
             || hireling::is_folder(&dir);
-        let subagents = (!special).then_some(horadric_core::folio::SUBAGENT_PROMPT);
+        // Nor is one on a model server, where one GPU answers one request
+        // at a time and a helper only waits behind its master.
+        let subagents = (!special && !local).then_some(horadric_core::folio::SUBAGENT_PROMPT);
         let mut flags = horadric_core::folio::headless_args(&all, subagents);
         // Not kept in `own`: an undo rewinds this start only.
         let rewound = folio_tile::rewound(id);
@@ -9545,7 +9932,7 @@ impl App {
             "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
             "1".into(),
         ));
-        env_set.extend(self.shared.defaults().env());
+        env_set.extend(start.env_set);
         env_set.extend(hireling::env_for(id));
         // The host, claude and `horadric mcp` all mark in the turn, and in
         // this app's file whatever their own state folder would be.
@@ -9565,6 +9952,7 @@ impl App {
                 .into_iter()
                 .map(String::from)
                 .chain(own_remove)
+                .chain(start.env_remove)
                 .collect(),
             ..Default::default()
         };
@@ -10241,7 +10629,9 @@ impl App {
                     // the host is gone by the next start, it is resumed. So
                     // is one that still waits for its folder.
                     let running = p.running
-                        && (self.silent.contains(&s.id) || self.carry_later.contains(&s.id));
+                        && (self.silent.contains(&s.id)
+                            || self.carry_later.contains(&s.id)
+                            || self.warming.contains_key(&s.id));
                     sessions.push(SavedSession {
                         chat: p.chat,
                         ..SavedSession::from_session(s, p.args.clone(), running)
@@ -10424,6 +10814,15 @@ impl App {
         }
         let now = self.snapshot();
         if self.last_saved.as_ref() != Some(&now) {
+            let mut noted = false;
+            for s in now.sessions.iter().filter(|s| s.prompted) {
+                if let Some(c) = &s.claude_session_id {
+                    noted |= store::note_talk(&mut self.local_talks, c, &s.backend);
+                }
+            }
+            if noted {
+                store::save_local_talks(&self.local_talks);
+            }
             store::save(&now);
             self.last_saved = Some(now);
         }
@@ -12079,12 +12478,65 @@ fn work_of(r: [i32; 4]) -> Option<[i32; 4]> {
 }
 
 /// What [`App::claude_start`] gives a Claude session.
+#[derive(Default)]
 struct ClaudeStart {
     /// Before the session's own arguments.
     flags: Vec<String>,
+    /// The session's own arguments as it starts with them and is saved
+    /// with them: on a model server they name its model.
+    own: Vec<String>,
+    /// Set in its environment, over what is removed: a model server's
+    /// address and token, which are in no argument and no file.
+    env_set: Vec<(String, String)>,
+    /// Removed from what it inherits, beside `console::inherited_env`.
+    env_remove: Vec<String>,
     /// Its first prompt, sent once: last on a terminal's command line, as
     /// the first message in a Folio.
     prompt: Option<String>,
+}
+
+/// The usage window's defaults as a session on a model server takes
+/// them. The model and the workflow agents' are Claude's names, an effort
+/// is Claude's too, and the auto permission mode asks a Claude model
+/// about every call: such a session accepts edits instead.
+fn local_defaults(d: &horadric_core::Defaults) -> horadric_core::Defaults {
+    horadric_core::Defaults {
+        effort: None,
+        permission_mode: d.permission_mode.as_deref().map(local_mode).map(String::from),
+        ..horadric_core::local_llm::without_models(d)
+    }
+}
+
+const AUTO_MODE: &str = "auto";
+
+fn local_mode(mode: &str) -> &str {
+    match mode {
+        AUTO_MODE => "acceptEdits",
+        other => other,
+    }
+}
+
+/// A session's own arguments as a model server can take them: without an
+/// effort, and with accept edits where they ask for the auto mode. The
+/// flags that name a model are `backend::launch`'s to replace.
+fn local_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--effort" {
+            it.next();
+        } else if a.starts_with("--effort=") {
+            continue;
+        } else if a == "--permission-mode" {
+            out.push(a.clone());
+            out.extend(it.next().map(|m| local_mode(m).to_string()));
+        } else if let Some(mode) = a.strip_prefix("--permission-mode=") {
+            out.push(format!("--permission-mode={}", local_mode(mode)));
+        } else {
+            out.push(a.clone());
+        }
+    }
+    out
 }
 
 /// A Claude session's own arguments as a chat takes them: without the
@@ -12256,6 +12708,72 @@ fn spelled_as(key: &str, canonical: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_session_drops_what_only_claude_takes() {
+        let args = |s: &[&str]| s.iter().map(|a| a.to_string()).collect::<Vec<String>>();
+        assert_eq!(
+            local_args(&args(&["--effort", "high", "--verbose", "--effort=low"])),
+            ["--verbose"]
+        );
+        assert_eq!(
+            local_args(&args(&["--permission-mode", "auto", "--name", "x"])),
+            ["--permission-mode", "acceptEdits", "--name", "x"]
+        );
+        assert_eq!(
+            local_args(&args(&["--permission-mode=auto"])),
+            ["--permission-mode=acceptEdits"]
+        );
+        // Any other mode is the session's own and stays, as does a model:
+        // that one is the launch's to replace.
+        let kept = args(&["--permission-mode", "plan", "--model", "opus", "--effort"]);
+        assert_eq!(local_args(&kept), kept[..4]);
+        let d = horadric_core::Defaults {
+            model: Some("claude-opus-5-5".into()),
+            effort: Some("high".into()),
+            permission_mode: Some("auto".into()),
+            workflow_model: Some("claude-haiku-5-5".into()),
+            ..Default::default()
+        };
+        let local = local_defaults(&d);
+        assert_eq!(local.flags(&[]), ["--permission-mode", "acceptEdits"]);
+        assert!(local.env().is_empty());
+        let plan = horadric_core::Defaults {
+            permission_mode: Some("plan".into()),
+            ..d
+        };
+        assert_eq!(local_defaults(&plan).flags(&[]), ["--permission-mode", "plan"]);
+    }
+
+    #[test]
+    fn the_menu_lists_every_chat_model_of_every_server() {
+        use horadric_core::backend::{Found, Kind, Server};
+        use horadric_core::local_llm::Model;
+        let model = |name: &str, embedding| Model {
+            name: name.into(),
+            detail: String::new(),
+            embedding,
+        };
+        let on = |url: &str, models| Found {
+            server: Server {
+                url: url.into(),
+                kind: Kind::Other,
+                added_by_hand: false,
+            },
+            models,
+            contexts: Vec::new(),
+            answered_at: 0,
+        };
+        let found = [
+            on(
+                "http://localhost:11434",
+                vec![model("qwen3:14b", false), model("nomic-embed-text", true)],
+            ),
+            on("http://gpu-box:8000", vec![model("coder", false)]),
+        ];
+        let labels: Vec<String> = model_choices(&found).iter().map(model_label).collect();
+        assert_eq!(labels, ["qwen3:14b on localhost:11434", "coder on gpu-box:8000"]);
+    }
 
     fn grid() -> Grid {
         Grid {

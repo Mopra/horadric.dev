@@ -152,6 +152,63 @@ pub fn write_session_settings(
     Some(path)
 }
 
+/// The conversations held on a model server, each with its backend,
+/// oldest first. Kept beside the state because a conversation outlives
+/// its tile: History reopens one long after the session that held it was
+/// closed, and it must come back on the server it was held on.
+pub type Talks = Vec<(String, horadric_core::backend::Backend)>;
+
+/// How many conversations [`Talks`] keeps before the oldest go.
+const TALKS_KEPT: usize = 2000;
+
+const TALKS_FILE: &str = "local-conversations.json";
+
+/// A query: the conversations kept, none when the file is not there.
+pub fn local_talks() -> Talks {
+    dir()
+        .and_then(|d| fs::read(d.join(TALKS_FILE)).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// A command: writes the conversations kept.
+pub fn save_local_talks(talks: &Talks) {
+    let Some(dir) = dir() else {
+        return;
+    };
+    let body = serde_json::to_vec(talks).unwrap_or_default();
+    if let Err(e) = fs::write(dir.join(TALKS_FILE), body) {
+        eprintln!("horadric: cannot keep which conversations are local: {e}");
+    }
+}
+
+/// Notes that `conversation` is held on `backend`. True when the list
+/// changed. One of Claude's is never listed, since that is what an
+/// unknown conversation is taken for anyway.
+pub fn note_talk(
+    talks: &mut Talks,
+    conversation: &str,
+    backend: &horadric_core::backend::Backend,
+) -> bool {
+    if backend.is_claude() || talks.iter().any(|(c, b)| c == conversation && b == backend) {
+        return false;
+    }
+    talks.retain(|(c, _)| c != conversation);
+    talks.push((conversation.to_string(), backend.clone()));
+    let over = talks.len().saturating_sub(TALKS_KEPT);
+    talks.drain(..over);
+    true
+}
+
+/// What `conversation` was held on, Claude when it is not listed.
+pub fn talk_backend(talks: &Talks, conversation: &str) -> horadric_core::backend::Backend {
+    talks
+        .iter()
+        .find(|(c, _)| c == conversation)
+        .map(|(_, b)| b.clone())
+        .unwrap_or_default()
+}
+
 /// Writes the MCP config Horadric hands each `claude` it starts with
 /// `--mcp-config`: `horadric mcp`, run from `exe`, whose tools drive the
 /// project's browser pane. It finds its session by the environment it
@@ -319,6 +376,32 @@ pub fn trim_journal(now: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_conversation_is_remembered_with_its_server() {
+        use horadric_core::backend::Backend;
+        let on = |server: &str| Backend::Local {
+            server: server.into(),
+        };
+        let mut talks = Talks::new();
+        assert!(!note_talk(&mut talks, "a", &Backend::Claude));
+        assert!(note_talk(&mut talks, "a", &on("http://localhost:11434")));
+        assert!(!note_talk(&mut talks, "a", &on("http://localhost:11434")));
+        assert!(note_talk(&mut talks, "b", &on("http://gpu-box:8000")));
+        assert_eq!(talk_backend(&talks, "a"), on("http://localhost:11434"));
+        assert_eq!(talk_backend(&talks, "never seen"), Backend::Claude);
+        // Moved to another server, it is listed once, as the newest.
+        assert!(note_talk(&mut talks, "a", &on("http://gpu-box:8000")));
+        assert_eq!(talks.len(), 2);
+        assert_eq!(talks[1].0, "a");
+        for i in 0..TALKS_KEPT {
+            note_talk(&mut talks, &format!("c{i}"), &on("http://gpu-box:8000"));
+        }
+        assert_eq!(talks.len(), TALKS_KEPT);
+        assert_eq!(talk_backend(&talks, "b"), Backend::Claude);
+        let read: Talks = serde_json::from_slice(&serde_json::to_vec(&talks).unwrap()).unwrap();
+        assert_eq!(read, talks);
+    }
 
     #[test]
     fn a_rule_path_is_posix_from_the_root() {

@@ -108,17 +108,49 @@ pub(crate) const ONE_SESSION_ENV: [&str; 4] = [
 /// draws its whole screen, a mod's theme colours too, without colour.
 const TOOL_SHELL_ENV: [&str; 1] = ["NO_COLOR"];
 
+/// The mark of a session that runs on a model server, for Horadric's MCP
+/// server to list it fewer tools. Set for that session alone.
+pub(crate) const BACKEND_ENV: &str = "HORADRIC_BACKEND";
+pub(crate) const BACKEND_LOCAL: &str = "local";
+
 /// What a session or terminal Horadric starts must not inherit from it.
 /// What the app sets for the session itself goes over this. The tool
 /// shell's variables go only when Horadric itself runs under Claude Code,
 /// so a person's own `NO_COLOR` is kept.
 pub(crate) fn inherited_env(under_claude: bool) -> Vec<&'static str> {
+    inherited(under_claude, under_local())
+}
+
+/// [`inherited_env`], told where Horadric runs. The variables that send a
+/// session to a model server go only when Horadric itself was started from
+/// such a session: there they are that session's, and would send every
+/// Claude session and helper to its server, login and all. Anywhere else
+/// an `ANTHROPIC_BASE_URL` or `ANTHROPIC_MODEL` is the person's own, a
+/// gateway or a preference, and is kept as it always was.
+fn inherited(under_claude: bool, under_local: bool) -> Vec<&'static str> {
     let tool = if under_claude {
         &TOOL_SHELL_ENV[..]
     } else {
         &[]
     };
-    [&PARENT_SESSION_ENV[..], &ONE_SESSION_ENV[..], tool].concat()
+    let local = if under_local {
+        horadric_core::backend::LOCAL_ENV
+    } else {
+        &[]
+    };
+    [
+        &PARENT_SESSION_ENV[..],
+        &ONE_SESSION_ENV[..],
+        &[BACKEND_ENV],
+        tool,
+        local,
+    ]
+    .concat()
+}
+
+/// Whether Horadric was started from inside a session on a model server.
+pub(crate) fn under_local() -> bool {
+    std::env::var(BACKEND_ENV).is_ok_and(|v| v == BACKEND_LOCAL)
 }
 
 /// Whether Horadric was started from inside a Claude Code session.
@@ -385,8 +417,7 @@ pub fn claude_command(args: &[&str]) -> Option<std::process::Command> {
         .args(args)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    for name in (PARENT_SESSION_ENV.iter().chain(&ONE_SESSION_ENV)).chain(&[SESSION_ENV, OWNER_ENV])
-    {
+    for name in (inherited(false, under_local()).iter()).chain(&[SESSION_ENV, OWNER_ENV]) {
         command.env_remove(name);
     }
     Some(command)
@@ -1584,12 +1615,30 @@ mod tests {
 
     #[test]
     fn no_color_is_dropped_only_when_horadric_runs_under_claude() {
-        let under = inherited_env(true);
+        let under = inherited(true, false);
         assert!(under.contains(&"NO_COLOR"));
         assert!(under.contains(&"CLAUDECODE"));
-        let mine = inherited_env(false);
+        let mine = inherited(false, false);
         assert!(!mine.contains(&"NO_COLOR"));
-        assert_eq!(mine, [&PARENT_SESSION_ENV[..], &ONE_SESSION_ENV].concat());
+        assert_eq!(
+            mine,
+            [&PARENT_SESSION_ENV[..], &ONE_SESSION_ENV, &[BACKEND_ENV]].concat()
+        );
+    }
+
+    #[test]
+    fn a_model_servers_variables_go_only_under_a_local_session() {
+        let own = inherited(false, false);
+        // A gateway or a model the person set for Claude Code stays.
+        assert!(!own.contains(&"ANTHROPIC_BASE_URL"));
+        assert!(!own.contains(&"ANTHROPIC_MODEL"));
+        // The mark itself never passes on, wherever Horadric runs.
+        assert!(own.contains(&BACKEND_ENV));
+        let under = inherited(false, true);
+        for name in horadric_core::backend::LOCAL_ENV {
+            assert!(under.contains(name), "{name}");
+        }
+        assert!(under.contains(&BACKEND_ENV));
     }
 
     #[test]

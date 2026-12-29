@@ -1072,7 +1072,14 @@ pub(crate) trait Runner: Host {
         let holds = self.holds_quest(id);
         let batch = horadric_pty::is_batch(program);
         let mut system = Vec::new();
-        system.extend(self.browser_prompt());
+        // A session on a model server has a small window, and its own
+        // list of tools says the browser's in a line: it is told only
+        // what keeps the project's rules, not what Horadric offers.
+        let local = (self.registry().lock().ok())
+            .is_some_and(|r| r.get(id).is_some_and(|s| s.backend.is_local()));
+        if !local {
+            system.extend(self.browser_prompt());
+        }
         let own_tree = self
             .registry()
             .lock()
@@ -1107,7 +1114,7 @@ pub(crate) trait Runner: Host {
             if self.drives().contains_key(&main) {
                 system.push(tasks::driven_prompt(&horadric_command()));
             }
-        } else if !special {
+        } else if !special && !local {
             let main = folder_key(&cwd.to_string_lossy());
             system.push(tasks::log_prompt(
                 &horadric_command(),
@@ -1130,7 +1137,9 @@ pub(crate) trait Runner: Host {
         system.push(horadric_core::heavy::system_prompt(&horadric_command()));
         // The config may be kept out of git, so a worktree reads its
         // project's from the main tree.
-        system.extend(ssh_prompt(Path::new(&folder_key(&cwd.to_string_lossy()))));
+        if !local {
+            system.extend(ssh_prompt(Path::new(&folder_key(&cwd.to_string_lossy()))));
+        }
         system.extend(vault_prompt(cwd));
         // Its list of tools takes every word up to the next flag.
         let mut out = allowed;
