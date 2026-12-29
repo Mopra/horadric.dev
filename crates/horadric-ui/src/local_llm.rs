@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use horadric_core::backend::{self, Backend, Choice, Found, Kind, Launch, Server, Servers};
 use horadric_core::local_llm::{self as rules, Model};
@@ -28,6 +28,11 @@ const PROBE_MS: i32 = 2000;
 /// The same for a look someone is waiting on: a question asked where no
 /// watcher runs, which should hear "nothing is up" in about a second.
 const QUICK_MS: i32 = 1000;
+
+/// How long a port on this PC gets to take a connection. Windows spends
+/// two seconds retrying one that refuses, whatever WinHTTP is told, and
+/// most of the usual ports refuse on most PCs.
+const KNOCK: Duration = Duration::from_millis(250);
 
 /// How often the servers are looked at.
 const EVERY: Duration = Duration::from_secs(15);
@@ -390,7 +395,8 @@ pub fn sees_images(model: &Model) -> bool {
 /// The watcher's turn: a look, and the saved list brought up to date
 /// with it.
 fn look() {
-    let mut found = survey(PROBE_MS);
+    // A look is a handful of requests to each server, one after another.
+    let mut found = survey(PROBE_MS, Duration::from_millis(4 * PROBE_MS as u64));
     // With a file that does not read nothing is written: the list is the
     // human's to mend, and what answered is still shown.
     if let Ok(settled) = change(|s| {
@@ -420,14 +426,17 @@ fn seen() -> Vec<Found> {
     if age <= 2 * EVERY.as_secs() {
         return found();
     }
-    let found = survey(QUICK_MS);
+    let found = survey(QUICK_MS, Duration::from_millis(QUICK_MS as u64));
     remember(found.clone());
     found
 }
 
 /// One look at every saved server and the usual addresses on this PC,
 /// all at once, so the servers that are off cost one wait together.
-fn survey(ms: i32) -> Vec<Found> {
+/// Whatever has not answered after `longest` is counted as off, and its
+/// thread left to finish by itself: a host that drops what it is sent
+/// must not hold up the ones that answered.
+fn survey(ms: i32, longest: Duration) -> Vec<Found> {
     let saved = servers();
     let mut targets: Vec<String> = saved
         .as_ref()
@@ -441,23 +450,41 @@ fn survey(ms: i32) -> Vec<Found> {
             targets.push(url.to_string());
         }
     }
-    std::thread::scope(|scope| {
-        let looking: Vec<_> = targets
-            .iter()
-            .map(|url| {
-                scope.spawn(move || {
-                    // A token that cannot be read looks without one: the
-                    // server then says no, and is not listed as up.
-                    let token = token_or_why(url).ok().flatten();
-                    probe(url, token.as_deref(), ms)
-                })
-            })
-            .collect();
-        looking
-            .into_iter()
-            .filter_map(|l| l.join().ok().flatten())
-            .collect()
-    })
+    let (tell, told) = std::sync::mpsc::channel();
+    for (i, url) in targets.iter().cloned().enumerate() {
+        let tell = tell.clone();
+        let _ = std::thread::Builder::new()
+            .name("local-llm-probe".into())
+            .spawn(move || {
+                // A token that cannot be read looks without one: the
+                // server then says no, and is not listed as up.
+                let token = token_or_why(&url).ok().flatten();
+                let _ = tell.send((i, probe(&url, token.as_deref(), ms)));
+            });
+    }
+    drop(tell);
+    let until = Instant::now() + longest;
+    let mut found: Vec<(usize, Found)> = Vec::new();
+    while let Ok((i, seen)) = told.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        found.extend(seen.map(|f| (i, f)));
+    }
+    // In the order of the saved list, not of who answered first.
+    found.sort_by_key(|(i, _)| *i);
+    found.into_iter().map(|(_, f)| f).collect()
+}
+
+/// Whether anything takes a connection at a numbered address, asked
+/// with a short wait of its own. True for a named host, which is not
+/// looked up here: WinHTTP does that, with the proxy settings it knows.
+fn listening(url: &str) -> bool {
+    let Some(parts) = horadric_core::release::split_url(&dial(url)) else {
+        return false;
+    };
+    let host = parts.host.trim_matches(['[', ']']);
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => std::net::TcpStream::connect_timeout(&(ip, parts.port).into(), KNOCK).is_ok(),
+        Err(_) => true,
+    }
 }
 
 /// The saved list after a look: a server that answered is listed by
@@ -492,6 +519,9 @@ fn settle(saved: &Servers, found: &[Found]) -> Servers {
 /// model server. Nothing more is asked once it cannot be reached, so an
 /// address with nothing behind it costs one wait.
 fn probe(url: &str, token: Option<&str>, ms: i32) -> Option<Found> {
+    if !listening(url) {
+        return None;
+    }
     let mut listed = None;
     for path in rules::MODEL_PATHS {
         let (status, body) = send("GET", url, path, token, None, ms).ok()?;
@@ -1405,10 +1435,13 @@ mod tests {
     #[ignore = "talks to the model servers on this PC"]
     fn looks_at_this_pc() {
         for url in [rules::OLLAMA, rules::LM_STUDIO, rules::LLAMA_CPP[0]] {
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let seen = probe(url, None, QUICK_MS);
             println!("{url}: {:?} in {:?}", seen, started.elapsed());
         }
+        let started = Instant::now();
+        let all = seen();
+        println!("{} up in {:?}", all.len(), started.elapsed());
     }
 
     /// Asks a model named in `HORADRIC_TEST_MODEL` on this PC's Ollama.
@@ -1417,7 +1450,7 @@ mod tests {
     #[ignore = "talks to the model servers on this PC"]
     fn asks_this_pcs_ollama() {
         let model = std::env::var("HORADRIC_TEST_MODEL").expect("HORADRIC_TEST_MODEL");
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let answer = ask_ollama(
             rules::OLLAMA,
             &model,
