@@ -16,6 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use horadric_core::backend::{self, Backend, Choice, Found, Kind, Launch, Server, Servers};
 use horadric_core::local_llm::{self as rules, Model};
+/// The one place a model's two names are told apart: the one the human
+/// sees on tiles and in menus, and the one a session runs on.
+pub use horadric_core::local_llm::{run_name, shown_name};
 use serde_json::{json, Value};
 
 use crate::credential;
@@ -37,9 +40,6 @@ const KNOCK: Duration = Duration::from_millis(250);
 /// How often the servers are looked at.
 const EVERY: Duration = Duration::from_secs(15);
 
-/// How long a server may take to load a model into memory.
-const LOAD_MS: i32 = 300_000;
-
 /// The most a listing or an answer may weigh.
 const LIMIT: usize = 4 << 20;
 
@@ -51,14 +51,6 @@ const HELPER_TOKENS: u32 = 200;
 /// to answer a helper question. A bigger one takes a minute to load and
 /// pushes whatever the human runs out of the GPU.
 const SMALL_BILLIONS: f64 = 10.0;
-
-/// The smallest context Claude Code works in: its own prompt and tools
-/// fill most of anything less.
-const WORKABLE: u32 = 32_768;
-
-/// The contexts tried for a model Ollama has not loaded with enough, the
-/// largest first.
-const CONTEXTS: [u32; 2] = [65_536, WORKABLE];
 
 /// What a model's detail says when it cannot call tools, as the core's
 /// listing writes it, and when it can read images.
@@ -217,6 +209,53 @@ pub fn choose_helper(choice: Option<Choice>) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// Whether quests, Warriv and errands may pick a local model by
+/// themselves. A file that does not read says no: they run unwatched.
+pub fn automation() -> bool {
+    servers().is_ok_and(|s| s.automation)
+}
+
+/// Lets quests, Warriv and errands pick a local model by themselves, or
+/// stops them. A command.
+pub fn set_automation(on: bool) -> Result<(), String> {
+    change(|s| {
+        s.automation = on;
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+/// What an automated or worker job should run on: the model chosen for
+/// new sessions, else the largest model that calls tools on the first
+/// server that is up. None when nothing is up to run on. It looks for
+/// itself where no watcher runs, so it can block for about a second.
+pub fn best_choice() -> Option<Choice> {
+    best_of(&servers().unwrap_or_default(), &seen())
+}
+
+fn best_of(saved: &Servers, found: &[Found]) -> Option<Choice> {
+    if let Some(chosen) = &saved.default {
+        return Some(chosen.clone());
+    }
+    found.iter().find_map(|f| {
+        let mut able: Vec<Model> = f.chat_models();
+        able.retain(calls_tools);
+        // A model whose size is not said counts as the smallest, and the
+        // first listed wins among equals.
+        let size = |m: &Model| billions(&m.detail).unwrap_or(0.0);
+        let best = able
+            .iter()
+            .reduce(|best, m| match size(m) > size(best) {
+                true => m,
+                false => best,
+            })?;
+        Some(Choice {
+            server: f.server.url.clone(),
+            model: best.name.clone(),
+        })
+    })
+}
+
 /// Adds a server typed by hand (address normalised), with an optional
 /// token kept in Credential Manager. Gives the normalised address. No
 /// token given leaves a kept one alone; an empty one forgets it.
@@ -270,22 +309,6 @@ fn keep_token(server: &str, token: &str) -> Result<(), String> {
 
 // The HTTP.
 
-/// The address a request is sent to. Windows tries `localhost` over IPv6
-/// first, where none of these servers listen, and waits out that try
-/// before the one that answers.
-fn dial(url: &str) -> String {
-    for scheme in ["http://", "https://"] {
-        let rest = url
-            .strip_prefix(scheme)
-            .and_then(|r| r.strip_prefix("localhost"))
-            .filter(|r| r.is_empty() || r.starts_with([':', '/']));
-        if let Some(rest) = rest {
-            return format!("{scheme}127.0.0.1{rest}");
-        }
-    }
-    url.to_string()
-}
-
 /// One request to a server, never following a redirect: it carries the
 /// token, and a redirect would hand that to whatever host the answer
 /// names.
@@ -311,7 +334,7 @@ fn send(
     let bytes = body.map(|b| b.to_string().into_bytes()).unwrap_or_default();
     net::request_within(
         method,
-        &format!("{}{path}", dial(server)),
+        &format!("{}{path}", rules::dial(server)),
         &headers,
         &bytes,
         LIMIT,
@@ -477,7 +500,7 @@ fn survey(ms: i32, longest: Duration) -> Vec<Found> {
 /// with a short wait of its own. True for a named host, which is not
 /// looked up here: WinHTTP does that, with the proxy settings it knows.
 fn listening(url: &str) -> bool {
-    let Some(parts) = horadric_core::release::split_url(&dial(url)) else {
+    let Some(parts) = horadric_core::release::split_url(&rules::dial(url)) else {
         return false;
     };
     let host = parts.host.trim_matches(['[', ']']);
@@ -541,6 +564,7 @@ fn probe(url: &str, token: Option<&str>, ms: i32) -> Option<Found> {
     if ollama {
         abilities(url, token, &listing, &mut models);
     }
+    models.retain(|m| !rules::is_derived(&m.name));
     Some(Found {
         server: Server {
             url: url.to_string(),
@@ -548,9 +572,22 @@ fn probe(url: &str, token: Option<&str>, ms: i32) -> Option<Found> {
             added_by_hand: false,
         },
         models,
-        contexts: state.map_or_else(Vec::new, |b| rules::parse_contexts(&b)),
+        contexts: state.map_or_else(Vec::new, |b| shown_contexts(rules::parse_contexts(&b))),
         answered_at: now(),
     })
+}
+
+/// The loaded contexts under the names the human sees: a copy that is
+/// loaded is its model being loaded.
+fn shown_contexts(loaded: Vec<(String, u64)>) -> Vec<(String, u64)> {
+    let mut shown: Vec<(String, u64)> = Vec::new();
+    for (name, context) in loaded {
+        let name = shown_name(&name);
+        if !shown.iter().any(|(known, _)| *known == name) {
+            shown.push((name, context));
+        }
+    }
+    shown
 }
 
 /// The kind of a server that is not Ollama, from its OpenAI style list
@@ -662,11 +699,13 @@ fn kind_of(server: &str) -> Kind {
 /// What a session on this backend starts with: looks up the model (the
 /// `--model` in `own_args`, else the saved default choice for that server,
 /// else the server's first chat model), its context, the token and the
-/// picker rows, then calls `backend::launch`. For `Backend::Claude` it is
-/// `backend::launch` straight.
+/// picker rows, then calls `backend::launch_as`. For `Backend::Claude` it
+/// is `backend::launch` straight.
 ///
 /// A `--model` the server does not list is one of Claude's names left in
-/// the arguments, and gives way to the saved choice.
+/// the arguments, and gives way to the saved choice. One that names a
+/// copy made by [`ready`] is the model it was made from. On Ollama the
+/// launch names the copies, for the session and every picker row.
 pub fn launch_for(backend: &Backend, own_args: &[String]) -> Launch {
     let Some(server) = backend.server() else {
         return backend::launch(backend, None, None, None, &[], own_args);
@@ -675,31 +714,45 @@ pub fn launch_for(backend: &Backend, own_args: &[String]) -> Launch {
         .iter()
         .find(|f| f.server.url == server)
         .cloned();
-    let rows = seen.as_ref().map(|f| f.models.clone()).unwrap_or_default();
+    let rows = seen.as_ref().map(Found::chat_models).unwrap_or_default();
     // A file that does not read has no choice to offer. The session stays
     // on its server either way, so nothing of it goes anywhere else.
     let saved = servers().unwrap_or_default();
+    let asked = asked_model(own_args).map(shown_name);
     let model = model_for(
         server,
-        asked_model(own_args),
+        asked.as_deref(),
         saved.default.as_ref(),
         seen.as_ref(),
     );
-    let context = seen
+    let kind = kind_of(server);
+    let reported = seen
         .as_ref()
         .zip(model.as_deref())
         .and_then(|(f, m)| f.context_of(m));
     // Unreadable is sent as none: the server then refuses the session,
     // which goes nowhere else for it.
     let token = token_or_why(server).ok().flatten();
-    backend::launch(
+    backend::launch_as(
         backend,
+        kind,
         model.as_deref(),
-        context,
+        Some(context_for(kind, reported)),
         token.as_deref(),
         &rows,
         own_args,
     )
+}
+
+/// The window a session is told it has. On Ollama it is what the copies
+/// are made with, whatever happens to be loaded now. Elsewhere it is
+/// what the server reports, and a guess on the low side when it reports
+/// nothing, since a session told nothing assumes a million tokens.
+fn context_for(kind: Kind, reported: Option<u32>) -> u32 {
+    match kind {
+        Kind::Ollama => rules::DERIVED_CONTEXT,
+        _ => reported.unwrap_or(rules::UNKNOWN_CONTEXT),
+    }
 }
 
 /// The model the arguments name, the last one when there are several, as
@@ -740,91 +793,122 @@ fn model_for(
         .map(str::to_string)
 }
 
-/// Makes sure `model` is loaded on `server` with a context a session can
-/// work in, and gives that context, None when the server does not say.
-/// Blocks for as long as a model takes to load, so call it off the UI
-/// thread, before [`launch_for`], which then starts the session with the
-/// context found here.
+/// Makes sure a session can start on `model` at `server`, and gives the
+/// context it will have. Blocks for about a second at most, so call it
+/// off the UI thread, before the session starts. `model` is either of
+/// its names. Nothing is loaded here: the session's first turn does that.
+///
+/// On Ollama it makes the copies sessions run on (see [`run_name`]), of
+/// this model and of every other the picker offers, since the human can
+/// switch to any of them and they share the session's one context.
+/// Elsewhere it reads what the server has the model loaded with.
 pub fn ready(server: &str, model: &str) -> Result<Option<u32>, String> {
     let token = token_or_why(server)?;
     let token = token.as_deref();
-    let context = match kind_of(server) {
-        Kind::Ollama => ollama_ready(server, model, token)?,
-        _ => fetch(server, rules::CONTEXT_PATHS[1], token, PROBE_MS)
-            .map(|b| rules::parse_contexts(&b))
-            .and_then(|all| all.into_iter().find(|(name, _)| name == model))
-            .map(|(_, n)| u32::try_from(n).unwrap_or(u32::MAX)),
-    };
+    if kind_of(server) == Kind::Ollama {
+        return ollama_ready(server, &shown_name(model), token).map(Some);
+    }
+    let context = fetch(server, rules::CONTEXT_PATHS[1], token, PROBE_MS)
+        .map(|b| rules::parse_contexts(&b))
+        .and_then(|all| all.into_iter().find(|(name, _)| name == model))
+        .map(|(_, n)| u32::try_from(n).unwrap_or(u32::MAX));
     if let Some(n) = context {
         note_context(server, model, n);
     }
     Ok(context)
 }
 
-/// Ollama loads a model with a few thousand tokens unless told otherwise,
-/// which Claude Code's own prompt overflows without a word. So a model
-/// not loaded with enough is loaded again with the largest context tried
-/// that still fits the GPU, since one spilling into main memory answers
-/// many times slower.
-fn ollama_ready(server: &str, model: &str, token: Option<&str>) -> Result<Option<u32>, String> {
-    let running = || -> Result<Option<Running>, String> {
-        let (status, body) = send("GET", server, rules::CONTEXT_PATHS[0], token, None, PROBE_MS)?;
-        match status {
-            200 => Ok(running_of(&body, model)),
-            _ => Err(said(status, &body)),
-        }
-    };
-    let mut now = running()?;
-    if now.is_some_and(|r| r.context >= WORKABLE) {
-        return Ok(now.map(|r| r.context));
+/// Ollama takes no context with a request on the Messages API, and a
+/// model warmed with one through its own API is loaded again with the
+/// small default at the next turn. Only a context written into a model
+/// holds, so each model gets a copy that says it. Making one takes under
+/// a second and no room, as it shares the weights. A copy is made again
+/// when its model was pulled anew since, or it would run the old weights.
+/// Failing to make another row's copy is not this session's trouble.
+fn ollama_ready(server: &str, model: &str, token: Option<&str>) -> Result<u32, String> {
+    let (status, listing) = send("GET", server, rules::MODEL_PATHS[0], token, None, PROBE_MS)?;
+    if status != 200 {
+        return Err(said(status, &listing));
     }
-    for context in CONTEXTS {
-        let load = json!({
-            "model": model,
-            "prompt": "",
-            "keep_alive": "30m",
-            "options": { "num_ctx": context },
+    for base in copies_to_make(&listing, model) {
+        let copy = json!({
+            "model": run_name(Kind::Ollama, &base),
+            "from": base,
+            "parameters": { "num_ctx": rules::DERIVED_CONTEXT },
+            "stream": false,
         });
-        let (status, body) = send("POST", server, "/api/generate", token, Some(&load), LOAD_MS)?;
-        if status != 200 {
-            return Err(said(status, &body));
-        }
-        now = running()?;
-        if now.is_some_and(|r| r.on_gpu) {
-            break;
+        let made = send("POST", server, "/api/create", token, Some(&copy), CREATE_MS)
+            .and_then(|(status, body)| match status {
+                200 => Ok(()),
+                _ => Err(said(status, &body)),
+            });
+        if base == model {
+            made?;
         }
     }
-    Ok(now.map(|r| r.context))
+    Ok(rules::DERIVED_CONTEXT)
 }
 
-/// A model Ollama has loaded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How long Ollama may take to write a copy's few lines.
+const CREATE_MS: i32 = 20_000;
+
+/// The models of Ollama's list that need their copy made: `model` first,
+/// whether listed or not, so its own failure is the one reported.
+fn copies_to_make(listing: &[u8], model: &str) -> Vec<String> {
+    let v: Value = serde_json::from_slice(listing).unwrap_or_default();
+    let changed: HashMap<&str, &str> = (v.get("models").and_then(Value::as_array))
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let name = m.get("name").or_else(|| m.get("model"))?.as_str()?;
+            Some((name, m.get("modified_at").and_then(Value::as_str).unwrap_or("")))
+        })
+        .collect();
+    // Both times are the one server's, written the same way, so they
+    // compare as text.
+    let lacks = |base: &str| match changed.get(run_name(Kind::Ollama, base).as_str()) {
+        Some(copied) => changed.get(base).is_some_and(|pulled| pulled > copied),
+        None => true,
+    };
+    let listed = rules::parse_models(listing).unwrap_or_default();
+    let others = listed
+        .iter()
+        .filter(|m| !m.embedding && !rules::is_derived(&m.name) && m.name != model)
+        .map(|m| m.name.as_str());
+    [model]
+        .into_iter()
+        .chain(others)
+        .filter(|base| lacks(base))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A model Ollama has loaded, under the name it runs on.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Running {
+    name: String,
     context: u32,
-    /// All of it is in the GPU's memory. True when Ollama does not say.
-    on_gpu: bool,
 }
 
-/// `model` in Ollama's `/api/ps`, when it is loaded.
+/// `model` in Ollama's `/api/ps`, when it or its copy is loaded.
 fn running_of(ps: &[u8], model: &str) -> Option<Running> {
     let v: Value = serde_json::from_slice(ps).ok()?;
-    let m = v.get("models")?.as_array()?.iter().find(|m| {
-        ["name", "model"]
+    let shown = shown_name(model);
+    v.get("models")?.as_array()?.iter().find_map(|m| {
+        let name = ["name", "model"]
             .iter()
-            .any(|k| m.get(k).and_then(Value::as_str) == Some(model))
-    })?;
-    let number = |k: &str| m.get(k).and_then(Value::as_u64);
-    Some(Running {
-        context: u32::try_from(number("context_length")?).unwrap_or(u32::MAX),
-        on_gpu: match (number("size"), number("size_vram")) {
-            (Some(size), Some(vram)) => vram >= size,
-            _ => true,
-        },
+            .filter_map(|k| m.get(k).and_then(Value::as_str))
+            .find(|name| shown_name(name) == shown)?;
+        let context = m.get("context_length").and_then(Value::as_u64)?;
+        Some(Running {
+            name: name.to_string(),
+            context: u32::try_from(context).unwrap_or(u32::MAX),
+        })
     })
 }
 
-/// Tells the last look what a model was just loaded with, so a session
-/// started right after does not wait for the next look to know.
+/// Tells the last look what a model is loaded with, so a session started
+/// right after does not wait for the next look to know.
 fn note_context(server: &str, model: &str, context: u32) {
     let mut look = held(&LOOK);
     if let Some(f) = look.iter_mut().find(|f| f.server.url == server) {
@@ -845,12 +929,30 @@ pub fn ask(system: &str, prompt: &str, longest: Duration) -> Option<String> {
     // has loaded can still answer.
     let saved = servers().unwrap_or_default();
     let on = helper_choice(&saved, &seen())?;
-    ask_on(&on.server, &on.model, system, prompt, HELPER_TOKENS, longest).ok()
+    let question = Question {
+        system,
+        prompt,
+        max_tokens: HELPER_TOKENS,
+        // A title needs no room, and a small context loads fastest.
+        cold_context: None,
+    };
+    put(&on.server, &on.model, &question, longest).ok()
+}
+
+/// What is asked, and how much room the answer and the material get.
+struct Question<'a> {
+    system: &'a str,
+    prompt: &'a str,
+    max_tokens: u32,
+    /// The context Ollama loads the model with when it is not loaded.
+    /// None is its small default.
+    cold_context: Option<u32>,
 }
 
 /// The same, on a named server and model, for a worker sized question.
 /// `longest` bounds each step of the exchange, the wait for the answer
-/// being the one that counts.
+/// being the one that counts. On Ollama a model that is not loaded is
+/// loaded with the context [`ready`] promises, as a session's would be.
 pub fn ask_on(
     server: &str,
     model: &str,
@@ -859,17 +961,27 @@ pub fn ask_on(
     max_tokens: u32,
     longest: Duration,
 ) -> Result<String, String> {
+    let question = Question {
+        system,
+        prompt,
+        max_tokens,
+        cold_context: Some(rules::DERIVED_CONTEXT),
+    };
+    put(server, model, &question, longest)
+}
+
+fn put(server: &str, model: &str, q: &Question, longest: Duration) -> Result<String, String> {
     let token = token_or_why(server)?;
     let token = token.as_deref();
     let ms = i32::try_from(longest.as_millis())
         .unwrap_or(i32::MAX)
         .max(1);
     if kind_of(server) == Kind::Ollama {
-        if let Some(answer) = ask_ollama(server, model, system, prompt, max_tokens, token, ms) {
+        if let Some(answer) = ask_ollama(server, model, q, token, ms) {
             return answer;
         }
     }
-    let body = messages_body(model, system, prompt, max_tokens);
+    let body = messages_body(model, q.system, q.prompt, q.max_tokens);
     let (status, reply) = send(
         "POST",
         server,
@@ -884,21 +996,24 @@ pub fn ask_on(
 /// Ollama's own chat, for two things its Messages API cannot say: not to
 /// think before a five word title, and which context to answer in.
 /// Without the second Ollama loads the model again with its small
-/// default, under a session that was running on it with more. None when
-/// what answers has no such path, a proxy in front of something else.
+/// default, under a session that was running on it with more. So a
+/// model that is loaded, as itself or as its copy, is asked under that
+/// name with that context. None when what answers has no such path, a
+/// proxy in front of something else.
 fn ask_ollama(
     server: &str,
     model: &str,
-    system: &str,
-    prompt: &str,
-    max_tokens: u32,
+    q: &Question,
     token: Option<&str>,
     ms: i32,
 ) -> Option<Result<String, String>> {
     let loaded = fetch(server, rules::CONTEXT_PATHS[0], token, PROBE_MS)
-        .and_then(|ps| running_of(&ps, model))
-        .map(|r| r.context);
-    let body = chat_body(model, system, prompt, max_tokens, loaded);
+        .and_then(|ps| running_of(&ps, model));
+    let (name, context) = match &loaded {
+        Some(r) => (r.name.as_str(), Some(r.context)),
+        None => (model, q.cold_context),
+    };
+    let body = chat_body(name, q.system, q.prompt, q.max_tokens, context);
     let (status, reply) = match send("POST", server, "/api/chat", token, Some(&body), ms) {
         Ok(answer) => answer,
         Err(why) => return Some(Err(why)),
@@ -1399,26 +1514,90 @@ mod tests {
     }
 
     #[test]
-    fn a_running_model_says_its_context_and_whether_it_fits_the_gpu() {
+    fn a_running_model_is_found_as_itself_or_as_its_copy() {
         let ps = br#"{"models":[
-            {"name":"a:1","model":"a:1","size":100,"size_vram":100,"context_length":65536},
-            {"name":"b:1","size":100,"size_vram":60,"context_length":32768},
-            {"name":"c:1","context_length":4096}]}"#;
-        let on = |context, on_gpu| Some(Running { context, on_gpu });
-        assert_eq!(running_of(ps, "a:1"), on(65_536, true));
-        assert_eq!(running_of(ps, "b:1"), on(32_768, false));
-        assert_eq!(running_of(ps, "c:1"), on(4096, true));
+            {"name":"a:1-hd64k","model":"a:1-hd64k","context_length":65536},
+            {"name":"b:1","context_length":4096},
+            {"name":"c:1"}]}"#;
+        let on = |name: &str, context| {
+            Some(Running {
+                name: name.into(),
+                context,
+            })
+        };
+        assert_eq!(running_of(ps, "a:1"), on("a:1-hd64k", 65_536));
+        assert_eq!(running_of(ps, "a:1-hd64k"), on("a:1-hd64k", 65_536));
+        assert_eq!(running_of(ps, "b:1"), on("b:1", 4096));
+        assert_eq!(running_of(ps, "b:1-hd64k"), on("b:1", 4096));
+        assert_eq!(running_of(ps, "c:1"), None);
         assert_eq!(running_of(ps, "gone"), None);
         assert_eq!(running_of(br#"{"models":[]}"#, "a:1"), None);
+        assert_eq!(
+            shown_contexts(vec![
+                ("a:1-hd64k".into(), 65_536),
+                ("a:1".into(), 4096),
+                ("b:1".into(), 4096)
+            ]),
+            [("a:1".to_string(), 65_536), ("b:1".to_string(), 4096)]
+        );
     }
 
     #[test]
-    fn localhost_is_dialled_by_number() {
-        assert_eq!(dial("http://localhost:11434"), "http://127.0.0.1:11434");
-        assert_eq!(dial("http://localhost"), "http://127.0.0.1");
-        assert_eq!(dial("https://localhost/llm"), "https://127.0.0.1/llm");
-        assert_eq!(dial("http://localhost.lan:80"), "http://localhost.lan:80");
-        assert_eq!(dial(BOX), BOX);
+    fn every_model_the_picker_offers_gets_its_copy_once() {
+        let tags = br#"{"models":[
+            {"name":"a:1","modified_at":"2026-05-29T06:41:24+02:00"},
+            {"name":"a:1-hd64k","modified_at":"2026-12-29T12:00:00+01:00"},
+            {"name":"b:1","modified_at":"2026-12-29T13:00:00+01:00"},
+            {"name":"b:1-hd64k","modified_at":"2026-12-29T12:00:00+01:00"},
+            {"name":"c:1","modified_at":"2026-05-29T06:41:24+02:00"},
+            {"name":"nomic-embed-text:latest","capabilities":["embedding"]}]}"#;
+        // b was pulled anew after its copy was made, c has none.
+        assert_eq!(copies_to_make(tags, "a:1"), ["b:1", "c:1"]);
+        assert_eq!(copies_to_make(tags, "c:1"), ["c:1", "b:1"]);
+        // A model the list does not have is still tried, so Ollama says
+        // why it cannot be run.
+        assert_eq!(copies_to_make(tags, "gone:1"), ["gone:1", "b:1", "c:1"]);
+        assert_eq!(copies_to_make(b"{}", "a:1"), ["a:1"]);
+    }
+
+    #[test]
+    fn a_session_is_told_a_window_whatever_the_server_says() {
+        assert_eq!(context_for(Kind::Ollama, None), 65_536);
+        assert_eq!(context_for(Kind::Ollama, Some(4096)), 65_536);
+        assert_eq!(context_for(Kind::LmStudio, Some(131_072)), 131_072);
+        assert_eq!(context_for(Kind::LlamaCpp, None), 32_768);
+        assert_eq!(context_for(Kind::Other, None), 32_768);
+    }
+
+    #[test]
+    fn an_unwatched_job_runs_on_the_chosen_model_or_the_largest_with_tools() {
+        let up = [
+            found(
+                OLLAMA,
+                &[
+                    ("small:4b", "4.2B, vision"),
+                    ("big:31b", "31.3B"),
+                    ("huge:70b", "70B, no tools"),
+                    ("odd", ""),
+                ],
+                &[],
+            ),
+            found(BOX, &[("m", "120B")], &[]),
+        ];
+        let none = Servers::default();
+        assert_eq!(best_of(&none, &up), Some(choice(OLLAMA, "big:31b")));
+        let chosen = Servers {
+            default: Some(choice(BOX, "m")),
+            ..Servers::default()
+        };
+        assert_eq!(best_of(&chosen, &up), Some(choice(BOX, "m")));
+        assert_eq!(best_of(&chosen, &[]), Some(choice(BOX, "m")));
+        assert_eq!(best_of(&none, &[]), None);
+        // A server with nothing to run is passed over for the next.
+        let empty_first = [found(OLLAMA, &[("x", "no tools")], &[]), up[1].clone()];
+        assert_eq!(best_of(&none, &empty_first), Some(choice(BOX, "m")));
+        let unsized_only = [found(BOX, &[("p", ""), ("q", "")], &[])];
+        assert_eq!(best_of(&none, &unsized_only), Some(choice(BOX, "p")));
     }
 
     #[test]
@@ -1444,6 +1623,24 @@ mod tests {
         println!("{} up in {:?}", all.len(), started.elapsed());
     }
 
+    /// Makes the copies on this PC's Ollama, which loads nothing and
+    /// takes no room, and reads one back.
+    #[test]
+    #[ignore = "talks to the model servers on this PC"]
+    fn readies_this_pcs_ollama() {
+        let model = std::env::var("HORADRIC_TEST_MODEL").expect("HORADRIC_TEST_MODEL");
+        let started = Instant::now();
+        let context = ollama_ready(rules::OLLAMA, &model, None);
+        println!("{context:?} in {:?}", started.elapsed());
+        assert_eq!(context, Ok(rules::DERIVED_CONTEXT));
+        let again = Instant::now();
+        assert_eq!(ollama_ready(rules::OLLAMA, &model, None), context);
+        println!("again in {:?}", again.elapsed());
+        let seen = probe(rules::OLLAMA, None, QUICK_MS).unwrap();
+        assert!(seen.models.iter().all(|m| !rules::is_derived(&m.name)));
+        assert!(seen.models.iter().any(|m| m.name == model));
+    }
+
     /// Asks a model named in `HORADRIC_TEST_MODEL` on this PC's Ollama.
     /// It loads that model when it is not loaded, so name a small one.
     #[test]
@@ -1451,15 +1648,13 @@ mod tests {
     fn asks_this_pcs_ollama() {
         let model = std::env::var("HORADRIC_TEST_MODEL").expect("HORADRIC_TEST_MODEL");
         let started = Instant::now();
-        let answer = ask_ollama(
-            rules::OLLAMA,
-            &model,
-            "Give a title of at most five words. Only the title.",
-            "help me fix the flaky login test in our CI",
-            HELPER_TOKENS,
-            None,
-            60_000,
-        );
+        let question = Question {
+            system: "Give a title of at most five words. Only the title.",
+            prompt: "help me fix the flaky login test in our CI",
+            max_tokens: HELPER_TOKENS,
+            cold_context: None,
+        };
+        let answer = ask_ollama(rules::OLLAMA, &model, &question, None, 60_000);
         println!("{answer:?} in {:?}", started.elapsed());
         assert!(answer.unwrap().is_ok());
     }
