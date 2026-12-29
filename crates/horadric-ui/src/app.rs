@@ -4073,6 +4073,7 @@ fn account_menu() {
     const CLAUDE: usize = 4;
     const AUTOMATION: usize = 5;
     const HELPERS: usize = 6;
+    const CONNECTORS: usize = 7;
     const PICK: usize = 100;
     const FORGET: usize = 200;
     const MODEL: usize = 300;
@@ -4156,6 +4157,7 @@ fn account_menu() {
     // Only with a file that reads: the switch is kept in it.
     let automation = crate::local_llm::automation();
     let helpers = crate::local_llm::helpers();
+    let connectors = crate::local_llm::connectors();
     if chosen.is_ok() {
         items.push(Item::Action {
             id: AUTOMATION,
@@ -4170,6 +4172,13 @@ fn account_menu() {
             checked: helpers,
             bold: false,
         });
+        // Off, a local session loads Horadric's tools alone.
+        items.push(Item::Action {
+            id: CONNECTORS,
+            label: "Local sessions load my other connectors".into(),
+            checked: connectors,
+            bold: false,
+        });
     }
     items.push(Item::action(ADD_SERVER, "Add a model server..."));
     let picked = menu::popup(&items);
@@ -4177,6 +4186,7 @@ fn account_menu() {
         Some(ADD_SERVER) => add_model_server(),
         Some(AUTOMATION) => crate::local_llm::set_automation(!automation),
         Some(HELPERS) => crate::local_llm::set_helpers(!helpers),
+        Some(CONNECTORS) => crate::local_llm::set_connectors(!connectors),
         Some(CLAUDE) => crate::local_llm::choose_default(None),
         Some(i) if (MODEL..MODEL + models.len()).contains(&i) => {
             crate::local_llm::choose_default(Some(models[i - MODEL].0.clone()))
@@ -6564,6 +6574,9 @@ impl App {
         }
         let config = self.mcp_config.as_ref().map(|p| p.to_string_lossy());
         extra.extend(Agent::Claude.mcp_args(config.as_deref()));
+        // On a model server, what keeps the session lean. Beside the
+        // file they are about, and never among its own arguments.
+        extra.extend(launch.flags.iter().cloned());
         // Before the task's flags, whose system prompt ends them: a list
         // of folders takes every word up to the next flag, a prompt too.
         if town::is(&folder_key(&cwd.to_string_lossy())) {

@@ -257,6 +257,23 @@ pub fn set_helpers(on: bool) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// Whether a local session loads the human's other MCP servers, their
+/// own and their plugins', beside Horadric's. A file that does not read
+/// says no, which is the lean start.
+pub fn connectors() -> bool {
+    servers().is_ok_and(|s| s.connectors)
+}
+
+/// Lets local sessions load the human's other MCP servers, or keeps them
+/// to Horadric's. It holds from the next start or resume. A command.
+pub fn set_connectors(on: bool) -> Result<(), String> {
+    change(|s| {
+        s.set_connectors(on);
+        Ok(())
+    })
+    .map(|_| ())
+}
+
 /// What an automated or worker job should run on: the model chosen for
 /// new sessions, else, on the first server that is up, the largest model
 /// that calls tools and fits the graphics card. None when nothing is up
@@ -989,7 +1006,7 @@ pub fn launch_for(backend: &Backend, own_args: &[String]) -> Launch {
     // Unreadable is sent as none: the server then refuses the session,
     // which goes nowhere else for it.
     let token = token_or_why(server).ok().flatten();
-    backend::launch_as(
+    let launch = backend::launch_as(
         backend,
         kind,
         model.as_deref(),
@@ -997,7 +1014,11 @@ pub fn launch_for(backend: &Backend, own_args: &[String]) -> Launch {
         token.as_deref(),
         &rows,
         own_args,
-    )
+    );
+    match saved.connectors {
+        true => launch.with_connectors(),
+        false => launch,
+    }
 }
 
 /// The window a session is told it has. On Ollama it is what the copies

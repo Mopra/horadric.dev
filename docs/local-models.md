@@ -44,6 +44,37 @@ model never comes back on Claude by itself.
 Everything the backend decides (model, environment, settings) comes from
 one place, `App::claude_start`, through `local_llm::launch_for`.
 
+## What a local session loads
+
+A local session starts lean. A local model's window is small, and the
+tools of the human's own MCP servers and of their plugins' can fill most
+of it before the first word: measured on one PC, 56k tokens of a 64k
+window, so the session compacted on every turn. With Horadric's server
+alone the first request is about 23k.
+
+- **MCP servers: Horadric's only.** The session gets `--strict-mcp-config`
+  beside the `--mcp-config` that names Horadric's server, which leaves
+  out the servers in the human's own configuration and the ones plugins
+  bring (tried on Claude Code 2.1.358). Plugins, skills and hooks load
+  as in any session, so the tiles follow it as before.
+- **No `WebSearch`.** Claude Code's own web search is run by Anthropic's
+  servers and only answers that it is unavailable. It is taken away with
+  `--disallowedTools`, and Horadric's `web_search` is there in its place.
+
+The Account menu has the choice: "Local sessions load my other
+connectors", off unless the human turns it on (`connectors` in
+`local-llm.json`, `local_llm::connectors`, `set_connectors`). On, a local
+session loads every MCP server a Claude session would. It holds from the
+next start or resume, since the flag is decided at each start and never
+saved with the session.
+
+A session whose own arguments carry `--mcp-config` or
+`--strict-mcp-config` chose its servers itself and keeps them. One that
+already takes tools away gets `WebSearch` added to its own list.
+
+The pure part is `backend::launch_as` (`Launch::flags`,
+`Launch::with_connectors`). `App::claude_start` passes the flags on.
+
 ## Discovery
 
 Nothing is set up by hand. A thread looks at the usual addresses on this

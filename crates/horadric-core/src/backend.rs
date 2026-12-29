@@ -136,6 +136,12 @@ pub struct Servers {
     /// may end in the same mark.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<Copied>,
+    /// Whether a local session loads the human's other MCP servers, their
+    /// own and their plugins', beside Horadric's. Off unless they say so:
+    /// those servers' tools can fill most of a local model's window
+    /// before the first word.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub connectors: bool,
 }
 
 /// A copy of a model Horadric made on a server, see
@@ -194,6 +200,11 @@ impl Servers {
     pub fn set_helpers(&mut self, on: bool) {
         self.helpers = on;
         self.helpers_decided = true;
+    }
+
+    /// Lets local sessions load the human's other MCP servers, or not.
+    pub fn set_connectors(&mut self, on: bool) {
+        self.connectors = on;
     }
 }
 
@@ -305,6 +316,23 @@ pub const LOCAL_ENV: &[&str] = &[
 /// Claude's names to a server that does not know it.
 const MODEL_FLAGS: [&str; 2] = ["--model", "--fallback-model"];
 
+/// Makes Claude Code load the MCP servers of `--mcp-config` alone, which
+/// is Horadric's: none of the human's own, and none a plugin brings.
+/// Plugins, skills and hooks load as ever (tried on 2.1.358).
+pub const STRICT_MCP: &str = "--strict-mcp-config";
+
+/// A session whose own arguments carry one of these chose its MCP
+/// servers itself, and keeps them.
+const MCP_FLAGS: [&str; 2] = ["--mcp-config", STRICT_MCP];
+
+/// Claude Code's own web search is run by Anthropic's servers, so on a
+/// model server it only ever answers that it is unavailable. Horadric's
+/// `web_search` is there in its place.
+pub const NO_WEB_SEARCH: &str = "WebSearch";
+
+/// The two spellings of the flag that takes tools away.
+const DISALLOW_FLAGS: [&str; 2] = ["--disallowedTools", "--disallowed-tools"];
+
 /// How to start `claude` for a session.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Launch {
@@ -312,8 +340,20 @@ pub struct Launch {
     /// Taken out of the environment the process would inherit.
     pub env_remove: Vec<&'static str>,
     pub args: Vec<String>,
+    /// Flags for this start alone, never saved with the session: what
+    /// they say is decided anew at every start.
+    pub flags: Vec<String>,
     /// Settings to hand over with `--settings`, empty when there are none.
     pub settings: Map<String, Value>,
+}
+
+impl Launch {
+    /// The launch with the human's other MCP servers loaded too, as
+    /// [`Servers::connectors`] asks for.
+    pub fn with_connectors(mut self) -> Launch {
+        self.flags.retain(|f| f != STRICT_MCP);
+        self
+    }
 }
 
 /// How a session on `backend` starts. `own_args` are what the session
@@ -333,6 +373,11 @@ pub struct Launch {
 /// With no `model` named, the first chat model of `picker` is run. With
 /// none there either, no model is named at all and the launch still
 /// carries no name of Claude's.
+///
+/// A local launch is lean: [`STRICT_MCP`] is among its `flags` unless the
+/// session's own arguments choose its MCP servers, see
+/// [`Launch::with_connectors`]. And it is without [`NO_WEB_SEARCH`], by a
+/// flag of its own or in the session's own list of tools taken away.
 pub fn launch(
     backend: &Backend,
     model: Option<&str>,
@@ -385,6 +430,13 @@ pub fn launch_as(
         .copied()
         .filter(|name| !env_set.iter().any(|(k, _)| k == name))
         .collect();
+    let mut flags = Vec::new();
+    if !MCP_FLAGS.iter().any(|f| brings(&args, f)) {
+        flags.push(STRICT_MCP.to_string());
+    }
+    if !disallow(&mut args, NO_WEB_SEARCH) {
+        flags.push(format!("{}={NO_WEB_SEARCH}", DISALLOW_FLAGS[0]));
+    }
     let mut settings = Map::new();
     settings.insert("skipWebFetchPreflight".into(), Value::Bool(true));
     if let Some(picker) = model_picker(kind, &rows, model) {
@@ -394,8 +446,44 @@ pub fn launch_as(
         env_set,
         env_remove,
         args,
+        flags,
         settings,
     }
+}
+
+/// Whether `args` carry `flag`, in the `--flag value` or `--flag=value`
+/// form.
+fn brings(args: &[String], flag: &str) -> bool {
+    args.iter()
+        .any(|a| a == flag || a.strip_prefix(flag).is_some_and(|rest| rest.starts_with('=')))
+}
+
+/// Adds `tool` to the tools `args` take away, where they take any away:
+/// Claude Code reads the flag's values as one list, split at commas and
+/// spaces, in either form (tried on 2.1.358). False when `args` have no
+/// such flag, and the caller passes one of its own.
+fn disallow(args: &mut Vec<String>, tool: &str) -> bool {
+    let named = |list: &str| list.split([',', ' ']).any(|t| t == tool);
+    for i in 0..args.len() {
+        if DISALLOW_FLAGS.contains(&args[i].as_str()) {
+            let values = args[i + 1..].iter().take_while(|v| !v.starts_with('-'));
+            if !values.into_iter().any(|v| named(v)) {
+                args.insert(i + 1, tool.to_string());
+            }
+            return true;
+        }
+        let list = DISALLOW_FLAGS
+            .iter()
+            .find_map(|f| args[i].strip_prefix(f)?.strip_prefix('='));
+        if let Some(list) = list {
+            if !named(list) {
+                let sep = if list.is_empty() { "" } else { "," };
+                args[i] = format!("{}{sep}{tool}", args[i]);
+            }
+            return true;
+        }
+    }
+    false
 }
 
 /// `args` without any flag that names a model, in the `--flag value` and
@@ -756,6 +844,66 @@ mod tests {
     }
 
     #[test]
+    fn a_local_launch_is_lean_unless_the_session_or_the_human_says_otherwise() {
+        let lean = launch(&local(), Some("m"), None, None, &[], &args(&["--effort", "high"]));
+        assert_eq!(lean.flags, ["--strict-mcp-config", "--disallowedTools=WebSearch"]);
+        // Never among what is saved with the session, or turning the
+        // connectors on would not reach a session that started lean.
+        assert_eq!(lean.args, ["--model=m", "--effort", "high"]);
+        assert_eq!(lean.with_connectors().flags, ["--disallowedTools=WebSearch"]);
+        for own in [
+            args(&["--mcp-config", "own.json"]),
+            args(&["--mcp-config=own.json"]),
+            args(&["--strict-mcp-config"]),
+        ] {
+            let l = launch(&local(), Some("m"), None, None, &[], &own);
+            assert_eq!(l.flags, ["--disallowedTools=WebSearch"], "{own:?}");
+            assert_eq!(l.args[1..], own[..]);
+        }
+        let claude = launch(&Backend::Claude, None, None, None, &[], &[]);
+        assert!(claude.flags.is_empty());
+    }
+
+    #[test]
+    fn web_search_joins_the_tools_a_session_already_takes_away() {
+        for (own, want) in [
+            (
+                args(&["--disallowedTools=Bash,Edit", "--verbose"]),
+                args(&["--disallowedTools=Bash,Edit,WebSearch", "--verbose"]),
+            ),
+            (
+                args(&["--disallowed-tools", "Bash", "Edit", "--verbose"]),
+                args(&["--disallowed-tools", "WebSearch", "Bash", "Edit", "--verbose"]),
+            ),
+            (args(&["--disallowedTools="]), args(&["--disallowedTools=WebSearch"])),
+            (args(&["--disallowedTools"]), args(&["--disallowedTools", "WebSearch"])),
+            // Said already, in either form: nothing is said twice.
+            (
+                args(&["--disallowedTools=Bash,WebSearch"]),
+                args(&["--disallowedTools=Bash,WebSearch"]),
+            ),
+            (
+                args(&["--disallowedTools", "Bash WebSearch"]),
+                args(&["--disallowedTools", "Bash WebSearch"]),
+            ),
+        ] {
+            let l = launch(&local(), Some("m"), None, None, &[], &own);
+            assert_eq!(l.args[1..], want[..], "{own:?}");
+            assert_eq!(l.flags, ["--strict-mcp-config"], "{own:?}");
+        }
+    }
+
+    #[test]
+    fn the_connectors_choice_is_saved_only_when_it_is_on() {
+        let mut s = Servers::default();
+        assert!(!to_text(&s).contains("connectors"));
+        s.set_connectors(true);
+        let back = parse(&to_text(&s)).unwrap();
+        assert!(back.connectors);
+        assert!(!parse("{}").unwrap().connectors);
+    }
+
+    #[test]
     fn a_copy_is_never_a_model_of_its_own() {
         let mut models = listed();
         models.push(model("qwen3:14b-hd64k", "14.8B", false));
@@ -892,6 +1040,7 @@ mod tests {
                 server: URL.into(),
                 model: "qwen3:14b-hd64k".into(),
             }],
+            connectors: true,
         };
         assert_eq!(parse(&to_text(&s)), Ok(s.clone()));
         assert_eq!(s.default_backend(), local());
