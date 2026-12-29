@@ -306,7 +306,7 @@ pub fn reading_prompt(command: &str, output: &str, code: i32, most: usize) -> St
     s
 }
 
-/// A local model's reply as it is shown above the digest, under a line
+/// A local model's reply as it is shown below the digest, under a line
 /// that says whose reading it is: the agent must know it is a guess and
 /// the digest the facts. None for an empty reply.
 pub fn reading(reply: &str) -> Option<String> {
@@ -320,7 +320,7 @@ pub fn reading(reply: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "horadric heavy: a local model's reading of the failure, check it against the lines below:\n{}\n\n",
+        "\nhoradric heavy: a local model's reading of the failure, check it against the lines above:\n{}\n",
         lines.join("\n")
     ))
 }
@@ -373,7 +373,9 @@ mod tests {
     fn a_reading_is_ten_lines_at_most_under_its_heading() {
         let reply = (1..=30).map(|i| format!("line {i}\n\n")).collect::<String>();
         let shown = reading(&reply).unwrap();
-        assert!(shown.starts_with("horadric heavy: a local model's reading"));
+        // It comes after the digest, which nothing waits for.
+        assert!(shown.starts_with("\nhoradric heavy: a local model's reading"));
+        assert!(shown.contains("the lines above"));
         assert_eq!(shown.lines().filter(|l| l.starts_with("line ")).count(), READING_LINES);
         assert!(!shown.contains("line 11"));
         assert_eq!(reading(" \n\n"), None);

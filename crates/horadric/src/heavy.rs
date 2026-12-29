@@ -206,6 +206,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     // The slot stays held throughout, so the one rerun runs by itself.
     let mut code = 0;
+    let mut failed = None;
     for attempt in 0..2 {
         wait_for_memory();
         code = start(words, kept.as_deref())?;
@@ -219,40 +220,52 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         if let Some(kept) = &kept {
             let shown = heavy::digest(&output, code, &kept.to_string_lossy());
-            let read = if code == 0 {
-                None
-            } else {
-                local_reading(&me.command, &output, code)
-            };
             let mut stdout = std::io::stdout().lock();
-            let _ = stdout.write_all(read.unwrap_or_default().as_bytes());
             let _ = stdout.write_all(shown.as_bytes());
             let _ = stdout.flush();
+            failed = (code != 0).then_some(output);
         }
         break;
     }
     let _ = fs::remove_file(&holder_path);
     drop(lock);
+    // Only now, with the slot given up: a model server that hangs must
+    // not hold every other session's build behind this one's failure.
+    if let Some(read) = failed.and_then(|output| local_reading(me.command, output, code)) {
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(read.as_bytes());
+        let _ = stdout.flush();
+    }
     std::process::exit(code)
 }
 
-/// How long a local model gets to read a failure. The digest waits for
-/// it, so it is short.
+/// How long a local model gets to read a failure, in all. The command's
+/// caller waits for it, so it is short.
 const READING_LONGEST: Duration = Duration::from_secs(20);
 
 /// What a local model makes of a failed command's output, when one is up
 /// and answers in time. The digest is line heuristics and shows what
 /// looks like an error; a model can say which of it is the failure.
+/// Nothing is asked, and no server looked for, where none is saved or
+/// the helper jobs are off. The asking is on a thread of its own, since
+/// its bound is on each step of the exchange and not on the whole.
 #[cfg(not(target_os = "linux"))]
-fn local_reading(command: &str, output: &str, code: i32) -> Option<String> {
-    let prompt = heavy::reading_prompt(command, output, code, heavy::READING_INPUT);
-    let reply = horadric_ui::local_llm::ask(heavy::READING_SYSTEM, &prompt, READING_LONGEST)?;
-    heavy::reading(&reply)
+fn local_reading(command: String, output: String, code: i32) -> Option<String> {
+    use horadric_ui::local_llm;
+    if !local_llm::servers().is_ok_and(|s| s.helpers && !s.servers.is_empty()) {
+        return None;
+    }
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        let prompt = heavy::reading_prompt(&command, &output, code, heavy::READING_INPUT);
+        let _ = tell.send(local_llm::ask(heavy::READING_SYSTEM, &prompt, READING_LONGEST));
+    });
+    heavy::reading(&told.recv_timeout(READING_LONGEST).ok()??)
 }
 
 /// A node has no UI crate and so nobody to ask locally.
 #[cfg(target_os = "linux")]
-fn local_reading(_command: &str, _output: &str, _code: i32) -> Option<String> {
+fn local_reading(_command: String, _output: String, _code: i32) -> Option<String> {
     None
 }
 
