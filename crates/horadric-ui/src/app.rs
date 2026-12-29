@@ -1299,6 +1299,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             warming: HashMap::new(),
             warm_ok: HashSet::new(),
             warmed: Arc::default(),
+            warm_turn: 0,
             local_talks: store::local_talks(),
             move_asked: None,
             carry_first: None,
@@ -4719,13 +4720,15 @@ struct App {
     /// is not Claude, until its tile is registered and holds it.
     new_backends: HashMap<String, Backend>,
     /// Paused sessions that start once their model server has their model
-    /// loaded, each with whether it is then shown. Saved as running.
-    warming: HashMap<String, bool>,
+    /// loaded. Saved as running.
+    warming: HashMap<String, Warming>,
     /// The session whose model was just seen to, so its resume goes
     /// through instead of waiting again.
     warm_ok: HashSet<String>,
-    /// The sessions whose wait is over, from the threads that waited.
-    warmed: Arc<Mutex<Vec<String>>>,
+    /// The waits that are over, from the threads that waited.
+    warmed: Arc<Mutex<Vec<Warmed>>>,
+    /// Numbers the waits, see [`Warming::turn`].
+    warm_turn: u64,
     /// Which conversations were held on a model server, for History.
     local_talks: store::Talks,
     /// A chat's move to Anthropic that waits for the human's yes.
@@ -6074,9 +6077,17 @@ impl App {
         // One on a model server waits, paused, until its model is loaded,
         // and comes back through here once.
         if !self.warm_ok.contains(id) {
-            if let Some(shown) = self.warming.get_mut(id) {
-                *shown |= show;
-                return Ok(());
+            if let Some(w) = self.warming.get_mut(id) {
+                w.show |= show;
+                let (turn, waited) = (w.turn, w.since.elapsed());
+                // The word that the wait is over is a posted message, and
+                // one posted while the app was busy never came. So it is
+                // looked for here too, or the tile would load for good.
+                let over = self.warm_taken(id, turn);
+                return match warm_goes(over.is_some(), waited, show) {
+                    true => self.warm_over(id, over.flatten()),
+                    false => Ok(()),
+                };
             }
             let cold = (self.paused.get(id)).and_then(|p| self.cold(&p.backend, &p.args));
             if let Some((server, model)) = cold {
@@ -6550,43 +6561,84 @@ impl App {
     /// session's own pane. Never a start on Claude instead, since the
     /// model server may have been chosen to keep the conversation here.
     fn warm(&mut self, id: &str, show: bool, server: String, model: String) {
-        let waits = self.warming.insert(id.to_string(), show).is_some();
-        if waits {
+        if let Some(w) = self.warming.get_mut(id) {
+            w.show |= show;
             return;
         }
+        self.warm_turn += 1;
+        let turn = self.warm_turn;
+        let waits = Warming {
+            show,
+            since: Instant::now(),
+            turn,
+        };
+        self.warming.insert(id.to_string(), waits);
         if let Ok(mut r) = self.shared.registry.lock() {
             if let Some(s) = r.get_mut(id) {
                 s.last_line = format!("Loading {model}");
             }
         }
-        let (id, warmed, notify) = (id.to_string(), Arc::clone(&self.warmed), self.notify.0 as isize);
+        let mut done = WarmDone {
+            said: Some(Warmed {
+                id: id.to_string(),
+                turn,
+                failed: Some("the wait for its model broke off".into()),
+            }),
+            warmed: Arc::clone(&self.warmed),
+            notify: self.notify.0 as isize,
+        };
         thread::spawn(move || {
-            if let Err(e) = crate::local_llm::ready(&server, &model) {
-                eprintln!("horadric: {model} on {server} is not ready, {id} starts anyway: {e}");
+            let failed = crate::local_llm::ready(&server, &model).err();
+            if let Some(said) = &mut done.said {
+                said.failed = failed.map(|e| format!("{model} on {server} is not ready: {e}"));
             }
-            if let Ok(mut w) = warmed.lock() {
-                w.push(id);
-            }
-            post(notify, WM_HORADRIC_WARMED, 0);
         });
     }
 
-    /// Starts the sessions whose model server has answered.
+    /// Takes the word that wait `turn` of session `id` is over out of
+    /// what the threads left, when it is there: Some with why the model
+    /// is not ready, where it is not.
+    fn warm_taken(&mut self, id: &str, turn: u64) -> Option<Option<String>> {
+        let mut left = self.warmed.lock().ok()?;
+        let at = left.iter().position(|w| w.id == id && w.turn == turn)?;
+        Some(left.remove(at).failed)
+    }
+
+    /// Starts the sessions whose model server has answered. Asked by the
+    /// posted message, and by the clock for a message that never came.
     fn warm_step(&mut self) {
         let ready = (self.warmed.lock())
             .map(|mut w| std::mem::take(&mut *w))
             .unwrap_or_default();
-        for id in ready {
-            let Some(show) = self.warming.remove(&id) else {
+        if ready.is_empty() {
+            return;
+        }
+        for Warmed { id, turn, failed } in ready {
+            // A wait given up, by a click, leaves its thread running.
+            if self.warming.get(&id).is_none_or(|w| w.turn != turn) {
                 continue;
-            };
-            self.warm_ok.insert(id.clone());
-            if let Err(e) = self.resume(&id, show) {
+            }
+            if let Err(e) = self.warm_over(&id, failed) {
                 eprintln!("horadric: cannot start {id}: {e}");
             }
-            self.warm_ok.remove(&id);
         }
         self.reconcile(true);
+    }
+
+    /// The wait of session `id` for its model is over, or given up:
+    /// starts it, however the wait went. `failed` is why the model is not
+    /// ready, which is then for the CLI to say in the session's own pane.
+    fn warm_over(&mut self, id: &str, failed: Option<String>) -> Result<(), String> {
+        let Some(waited) = self.warming.remove(id) else {
+            return Ok(());
+        };
+        if let Some(why) = &failed {
+            eprintln!("horadric: {id} starts anyway: {why}");
+        }
+        self.warm_ok.insert(id.to_string());
+        let started = self.resume(id, waited.show);
+        self.warm_ok.remove(id);
+        started
     }
 
     /// Gives a new session on a model server its tile, paused, and starts
@@ -10806,6 +10858,9 @@ impl App {
     /// ages, save what changed.
     fn tick(&mut self) {
         self.tend_silent();
+        if !self.warming.is_empty() {
+            self.warm_step();
+        }
         self.hireling_doer_tend();
         self.hireling_goals_tend();
         self.takeover_orb_tend();
@@ -12803,6 +12858,51 @@ fn local_mode(mode: &str) -> &str {
     }
 }
 
+/// A paused session that waits for its model.
+struct Warming {
+    /// Shown on the stage once it starts.
+    show: bool,
+    since: Instant,
+    /// Which wait this is. A thread that outlived a wait given up must
+    /// not end the next wait of the same session.
+    turn: u64,
+}
+
+/// A wait that is over, as its thread says it.
+struct Warmed {
+    id: String,
+    turn: u64,
+    /// Why the model is not ready, where it is not.
+    failed: Option<String>,
+}
+
+/// Says a wait is over as it is dropped, so a thread that panics while
+/// it asks the server says so too and its tile does not load for good.
+struct WarmDone {
+    said: Option<Warmed>,
+    warmed: Arc<Mutex<Vec<Warmed>>>,
+    notify: isize,
+}
+
+impl Drop for WarmDone {
+    fn drop(&mut self) {
+        if let (Some(said), Ok(mut left)) = (self.said.take(), self.warmed.lock()) {
+            left.push(said);
+        }
+        post(self.notify, WM_HORADRIC_WARMED, 0);
+    }
+}
+
+/// How long a tile loads its model before a click starts it anyway. A
+/// model is asked for in about a second, so this is a wait gone wrong.
+const WARM_PATIENCE: Duration = Duration::from_secs(120);
+
+/// Whether a session that waits for its model starts now: the wait is
+/// `over`, or the human `clicked` a tile that has `waited` too long.
+fn warm_goes(over: bool, waited: Duration, clicked: bool) -> bool {
+    over || (clicked && waited > WARM_PATIENCE)
+}
+
 /// A session's own arguments as a model server can take them: without an
 /// effort, and with accept edits where they ask for the auto mode. The
 /// flags that name a model are `backend::launch`'s to replace.
@@ -12995,6 +13095,39 @@ fn spelled_as(key: &str, canonical: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tile_that_loads_too_long_starts_at_a_click() {
+        let (short, long) = (Duration::from_secs(5), WARM_PATIENCE + Duration::from_secs(1));
+        assert!(warm_goes(true, short, false));
+        assert!(!warm_goes(false, short, true));
+        // Only the human gives the wait up, never a resume made for them.
+        assert!(!warm_goes(false, long, false));
+        assert!(warm_goes(false, long, true));
+    }
+
+    #[test]
+    fn a_wait_that_breaks_off_still_says_it_is_over() {
+        let warmed: Arc<Mutex<Vec<Warmed>>> = Arc::default();
+        let done = WarmDone {
+            said: Some(Warmed {
+                id: "a".into(),
+                turn: 3,
+                failed: Some("broke off".into()),
+            }),
+            warmed: Arc::clone(&warmed),
+            notify: 0,
+        };
+        let waited = thread::spawn(move || {
+            let _held = done;
+            panic!("the server's answer could not be read");
+        });
+        assert!(waited.join().is_err());
+        let left = warmed.lock().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!((left[0].id.as_str(), left[0].turn), ("a", 3));
+        assert_eq!(left[0].failed.as_deref(), Some("broke off"));
+    }
 
     #[test]
     fn a_local_session_drops_what_only_claude_takes() {
