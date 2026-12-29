@@ -40,7 +40,7 @@ fn entries(chat: &Chat) -> Vec<(Choice, Does)> {
         out.extend(m.items.iter().map(|i| (i.label.clone(), m.kind, i.clone())));
     }
     for (kind, under) in LISTS {
-        for item in picker_items(chat, kind) {
+        for item in (picker_items(chat, kind).into_iter()).filter(|i| !i.heading) {
             // Those rows only open the lists above.
             if kind == MenuKind::Settings
                 && matches!(item.value.as_str(), "mode" | "model" | "effort" | "tasks")

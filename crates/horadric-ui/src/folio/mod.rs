@@ -119,6 +119,8 @@ struct Chat {
     inbox: Arc<Mutex<VecDeque<Event>>>,
     /// A wake is queued for the router, so a chatty stream posts once.
     posted: Arc<AtomicBool>,
+    /// The `--model` it was started with, until the CLI says what it runs.
+    started_on: Option<String>,
     ended: bool,
     error: Option<String>,
     view: Option<HWND>,
@@ -207,6 +209,7 @@ impl Chat {
             hosted: None,
             inbox: Arc::default(),
             posted: Arc::default(),
+            started_on: tag.model.clone(),
             ended: false,
             error: None,
             view: None,
@@ -243,6 +246,11 @@ impl Chat {
             quest: false,
             compaction: Watch::default(),
         }
+    }
+
+    /// The model it runs on. The CLI names it with the first turn.
+    fn model(&self) -> Option<&str> {
+        self.folio.model.as_deref().or(self.started_on.as_deref())
     }
 
     /// Its claude can be let go without losing a turn or an ask.

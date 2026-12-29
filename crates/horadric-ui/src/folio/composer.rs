@@ -729,6 +729,15 @@ pub(super) fn send(chat: &mut Chat, now: bool) {
         }
         return;
     }
+    // The CLI would draw its own list, which knows nothing of the models
+    // on this PC.
+    if text == "/model" {
+        chat.input.ed.clear();
+        chat.input.menu = None;
+        chat.input.save();
+        open_picker(chat, MenuKind::Model);
+        return;
+    }
     // Before the session's own checks: a login is what one that ended
     // for want of it needs.
     if let Some(name) = native_command(&text) {
@@ -1272,6 +1281,13 @@ fn pick(chat: &mut Chat, how: How) -> bool {
                 follow_menu(chat);
                 return true;
             }
+            // Tab puts it in, to be given a name.
+            if how == How::Enter && item.value == "model" {
+                chat.input.ed.replace(menu.start, caret, "");
+                chat.input.edited();
+                open_picker(chat, MenuKind::Model);
+                return true;
+            }
             let needs_words = picker::native_hint(&item.value).is_some_and(|(_, n)| n);
             if let Some(name) = native_command(&format!("/{}", item.value)).filter(|_| !needs_words)
             {
@@ -1414,8 +1430,8 @@ fn effort_levels(chat: &Chat) -> Vec<String> {
     let m = current
         .and_then(|p| models.iter().find(|m| m.value == p))
         .or_else(|| {
-            let id = chat.folio.model.as_deref()?;
-            models.iter().find(|m| m.resolved == id)
+            let id = chat.model()?;
+            models.iter().find(|m| m.resolved == id || m.value == id)
         })
         .or_else(|| models.iter().find(|m| m.value == "default"));
     m.map(|m| m.effort_levels.clone()).unwrap_or_default()
@@ -1443,7 +1459,7 @@ fn settings_items(chat: &Chat) -> Vec<Item> {
     let mode = if mode.is_empty() { "default" } else { mode };
     let model = controls::model_label(
         &chat.backend,
-        chat.folio.model.as_deref(),
+        chat.model(),
         chat.input.model.as_deref(),
         &chat.folio.info.models,
     );
@@ -1520,6 +1536,28 @@ fn open_picker(chat: &mut Chat, kind: MenuKind) {
     }
     let items = picker_items(chat, kind);
     chat.input.menu = Some(Menu::new(kind, items, 0));
+    if kind == MenuKind::Model {
+        // A server started since the last look shows within seconds.
+        crate::local_llm::refresh();
+    }
+}
+
+/// Rebuilds the open model list when what it offers has changed: a server
+/// answered, or the CLI said its own models only now.
+fn follow_models(chat: &mut Chat) {
+    let open = (chat.input.menu.as_ref()).filter(|m| m.kind == MenuKind::Model);
+    let Some(open) = open else {
+        return;
+    };
+    let items = picker_items(chat, MenuKind::Model);
+    if items == open.items {
+        return;
+    }
+    let on = open.picked().map(|i| (i.value.clone(), i.over.clone()));
+    let at = (items.iter()).position(|i| Some((i.value.clone(), i.over.clone())) == on);
+    let mut menu = Menu::new(MenuKind::Model, items, 0);
+    menu.selected = at.unwrap_or(menu.selected);
+    chat.input.menu = Some(menu);
 }
 
 /// The rows of a picker under the header's button.
@@ -1542,19 +1580,23 @@ fn picker_items(chat: &Chat, kind: MenuKind) -> Vec<Item> {
                 .collect()
         }
         MenuKind::Model => {
-            let mut divide = true;
-            model_rows(chat)
-                .into_iter()
-                .map(|r| Item {
-                    divided: r.over.is_some() && std::mem::take(&mut divide),
+            let mut items = Vec::new();
+            for (name, rows) in models::grouped(&chat.backend, model_rows(chat)) {
+                items.extend(name.map(|label| Item {
+                    label,
+                    heading: true,
+                    ..Default::default()
+                }));
+                items.extend(rows.into_iter().map(|r| Item {
                     label: r.label,
                     detail: r.detail,
                     value: r.value,
                     current: r.current,
                     over: r.over,
                     ..Default::default()
-                })
-                .collect()
+                }));
+            }
+            items
         }
         MenuKind::Settings => settings_items(chat),
         MenuKind::Tasks => (chat.folio.background.iter())
@@ -1587,7 +1629,7 @@ fn model_rows(chat: &Chat) -> Vec<models::Row> {
         &chat.backend,
         &chat.folio.info.models,
         chat.input.model.as_deref(),
-        chat.folio.model.as_deref(),
+        chat.model(),
     );
     // A hireling's transcript and a session not yet up have none to move.
     if chat.watch.is_none() && chat.input.key.is_some() {
@@ -2679,6 +2721,12 @@ impl View {
             follow_menu(chat);
         }
         chat.input.menu_at = None;
+        follow_models(chat);
+        // Claude alone lists more models than the other menus show rows.
+        let room = ((chat.input.top - 6.0 - 6.0 - 8.0) / MENU_ROW) as usize;
+        if let Some(m) = (chat.input.menu.as_mut()).filter(|m| m.kind == MenuKind::Model) {
+            m.fit(room.max(3));
+        }
         let Some(menu) = &chat.input.menu else {
             return;
         };
@@ -2699,7 +2747,7 @@ impl View {
         } else {
             (cx, cw)
         };
-        let rows = menu.items.len().clamp(1, picker::SHOWN);
+        let rows = menu.items.len().clamp(1, menu.rows);
         let mh = rows as f32 * MENU_ROW + 8.0;
         let y = if picker {
             6.0
@@ -2730,9 +2778,18 @@ impl View {
         for (row, (i, item)) in menu.shown().enumerate() {
             let y = r.y + 4.0 + row as f32 * MENU_ROW;
             let line = Rect::new(r.x + 4.0, y, w - 8.0, MENU_ROW);
-            if item.divided && row > 0 {
-                let rule = Rect::new(line.x + 8.0, y - 0.5, line.w - 16.0, 1.0);
-                gfx.fill_round(&rule, 0.0, pal.fg.with_alpha(0.16));
+            if item.heading {
+                if row > 0 {
+                    let rule = Rect::new(line.x + 8.0, y + 2.0, line.w - 16.0, 1.0);
+                    gfx.fill_round(&rule, 0.0, pal.fg.with_alpha(0.16));
+                }
+                gfx.text_in(
+                    &item.label,
+                    &gfx.small,
+                    &Rect::new(line.x + 10.0, y + 2.0, line.w - 20.0, MENU_ROW),
+                    pal.faint,
+                );
+                continue;
             }
             if i == menu.selected {
                 gfx.fill_round(&line, 8.0, pal.accent.with_alpha(0.2));
@@ -2776,6 +2833,13 @@ impl View {
                 );
             }
             hits.push((line, Hit::Input(Act::Pick(i))));
+        }
+        let row = |n: usize| n as f32 * MENU_ROW;
+        let track = mh - 16.0;
+        let bar = crate::folio_look::thumb(row(menu.top), row(menu.items.len()), row(rows), track);
+        if let Some((at, len)) = bar {
+            let thumb = Rect::new(r.right() - 5.0, r.y + 8.0 + at, 3.0, len);
+            gfx.fill_round(&thumb, 1.5, pal.fg.with_alpha(0.35));
         }
     }
 

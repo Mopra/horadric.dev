@@ -1,6 +1,7 @@
-//! The list of models for new sessions: Claude's and the local ones in
-//! one place, the switches for local models under them, and what the
-//! rows naming the choice say. What a pick does is the app's.
+//! The list of models for new sessions, Claude's and the local ones in
+//! one place, the row that hands Horadric the choice of a local model for
+//! the work around them, and what the rows naming those choices say. What
+//! a pick does is the app's.
 
 use horadric_core::backend::{Choice, Found, Servers};
 use horadric_core::local_llm as rules;
@@ -9,11 +10,8 @@ use horadric_core::Setting;
 use crate::local_llm;
 use crate::menu::Item;
 
-const AUTOMATION: usize = 1;
-const HELPERS: usize = 2;
-const CONNECTORS: usize = 3;
-const ADD_SERVER: usize = 4;
-const KEEP: usize = 5;
+const ADD_SERVER: usize = 1;
+const KEEP: usize = 2;
 const CLAUDE: usize = 100;
 const LOCAL: usize = 1000;
 
@@ -27,10 +25,6 @@ pub enum Pick {
     /// One of Claude's models, None for Claude Code's own default.
     Claude(Option<String>),
     Local(Choice),
-    /// The switches, each with what it is to become.
-    Automation(bool),
-    Helpers(bool),
-    Connectors(bool),
     AddServer,
     /// The choice as it stands.
     Keep,
@@ -41,9 +35,6 @@ pub enum Pick {
 pub struct List {
     pub items: Vec<Item>,
     locals: Vec<Choice>,
-    automation: bool,
-    helpers: bool,
-    connectors: bool,
 }
 
 impl List {
@@ -86,39 +77,16 @@ impl List {
             items.extend(local);
         }
         items.push(Item::Separator);
-        let s = saved.as_ref().cloned().unwrap_or_default();
-        // The switches are kept in the file, and say nothing on a PC that
-        // has never met a model server.
-        if saved.is_ok() && !(s.servers.is_empty() && found.is_empty() && chosen.is_none()) {
-            items.push(Item::Submenu(
-                "Local models".into(),
-                vec![
-                    action(AUTOMATION, "Quests may use local models".into(), s.automation),
-                    action(HELPERS, "Small jobs use a local model".into(), s.helpers),
-                    action(
-                        CONNECTORS,
-                        "Local sessions load my other connectors".into(),
-                        s.connectors,
-                    ),
-                ],
-            ));
-        }
         items.push(Item::action(ADD_SERVER, "Add a model server..."));
         List {
             items,
             locals: models.into_iter().map(|(c, _)| c).collect(),
-            automation: s.automation,
-            helpers: s.helpers,
-            connectors: s.connectors,
         }
     }
 
     /// What the line with this id does.
     pub fn pick(&self, id: usize) -> Option<Pick> {
         Some(match id {
-            AUTOMATION => Pick::Automation(!self.automation),
-            HELPERS => Pick::Helpers(!self.helpers),
-            CONNECTORS => Pick::Connectors(!self.connectors),
             ADD_SERVER => Pick::AddServer,
             KEEP => Pick::Keep,
             LOCAL.. => Pick::Local(self.locals.get(id - LOCAL)?.clone()),
@@ -127,6 +95,50 @@ impl List {
         })
     }
 }
+
+/// The choices of the "Local models" row, in its list's order.
+pub const AUTO: [&str; 2] = ["Auto", "Off"];
+
+/// What the "Local models" row says, None where it has no place: a PC
+/// that never met a model server shows nothing of them.
+pub fn auto_row() -> Option<String> {
+    auto_value(&local_llm::servers(), &local_llm::found())
+}
+
+fn auto_value(saved: &Result<Servers, String>, found: &[Found]) -> Option<String> {
+    let s = match saved {
+        Ok(s) => s,
+        Err(_) => return Some(UNREAD.into()),
+    };
+    let known = !s.servers.is_empty() || !found.is_empty() || s.default.is_some();
+    Some(match (s.automation, s.helpers) {
+        (true, true) => AUTO[0].into(),
+        (false, false) if known => AUTO[1].into(),
+        (false, false) => return None,
+        // From when the two were switches of their own. A pick settles
+        // both, and until then the row does not claim either.
+        _ => "Partly on".into(),
+    })
+}
+
+/// The "Local models" row's list, each line's id its place in [`AUTO`].
+pub fn auto_items(saved: &Result<Servers, String>) -> Vec<Item> {
+    let s = match saved {
+        Ok(s) => s,
+        Err(why) => return vec![Item::Disabled(why.clone())],
+    };
+    let checked = [s.auto(), !s.automation && !s.helpers];
+    (AUTO.iter().zip(checked).enumerate())
+        .map(|(id, (label, checked))| Item::Action {
+            id,
+            label: label.to_string(),
+            checked,
+            bold: false,
+        })
+        .collect()
+}
+
+const UNREAD: &str = "Cannot be read";
 
 /// What new sessions start on, as the rows naming it show it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -160,7 +172,7 @@ impl StartsOn {
     pub fn value(&self, setting: Setting, name: &str) -> String {
         match (self, setting) {
             (StartsOn::Local(_), Setting::Model) => self.local().unwrap_or_default(),
-            (StartsOn::Unread, Setting::Model) => "Cannot be read".into(),
+            (StartsOn::Unread, Setting::Model) => UNREAD.into(),
             (StartsOn::Local(_), Setting::Effort) => format!("{name}, Claude only"),
             _ => name.to_string(),
         }
@@ -315,7 +327,6 @@ mod tests {
         let rest = [
             "big:70b on localhost:11434, larger than the graphics card, slow",
             "-",
-            "Local models >",
             "Add a model server...",
         ];
         let l = List::new(None, &saved(None), &two());
@@ -343,7 +354,6 @@ mod tests {
                 "-",
                 "*gone:1b on localhost:11434, not answering",
                 "-",
-                "Local models >",
                 "Add a model server...",
             ]
         );
@@ -387,8 +397,40 @@ mod tests {
         assert_eq!(l.pick(CLAUDE + 1), Some(Pick::Claude(Some(id.into()))));
         assert_eq!(l.pick(LOCAL + 1), Some(Pick::Local(choice("big:70b"))));
         assert_eq!(l.pick(LOCAL + 2), None);
-        assert_eq!(l.pick(HELPERS), Some(Pick::Helpers(true)));
         assert_eq!(l.pick(ADD_SERVER), Some(Pick::AddServer));
+    }
+
+    #[test]
+    fn auto_has_a_row_only_where_a_server_is_known() {
+        let with = |automation, helpers| {
+            saved(None).map(|s| Servers {
+                automation,
+                helpers,
+                ..s
+            })
+        };
+        let row = |s: &Result<Servers, String>| auto_value(s, &[]);
+        assert_eq!(row(&Ok(Servers::default())), None);
+        assert_eq!(auto_value(&Ok(Servers::default()), &two()).as_deref(), Some("Off"));
+        assert_eq!(row(&with(false, false)).as_deref(), Some("Off"));
+        assert_eq!(row(&with(true, true)).as_deref(), Some("Auto"));
+        // On, it shows with no server either, to be turned off.
+        let mut alone = Servers::default();
+        alone.set_auto(true);
+        assert_eq!(row(&Ok(alone)).as_deref(), Some("Auto"));
+        // One of the two old switches is neither.
+        assert_eq!(row(&with(false, true)).as_deref(), Some("Partly on"));
+        assert_eq!(row(&Err("why".into())).as_deref(), Some("Cannot be read"));
+
+        let checked = |s: &Result<Servers, String>| -> Vec<bool> {
+            (auto_items(s).iter())
+                .map(|i| matches!(i, Item::Action { checked: true, .. }))
+                .collect()
+        };
+        assert_eq!(checked(&with(true, true)), [true, false]);
+        assert_eq!(checked(&with(false, false)), [false, true]);
+        assert_eq!(checked(&with(true, false)), [false, false]);
+        assert!(matches!(&auto_items(&Err("why".into()))[..], [Item::Disabled(w)] if w == "why"));
     }
 
     #[test]

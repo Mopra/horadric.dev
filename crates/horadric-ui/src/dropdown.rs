@@ -53,6 +53,8 @@ pub(crate) const DROP: f32 = 4.0;
 pub enum Whose {
     /// A session default in the usage window.
     Default(Setting),
+    /// The usage window's "Local models" row, whose list is a menu.
+    LocalModels,
     /// A row of the Settings window.
     Settings(Field),
 }
@@ -325,6 +327,7 @@ impl Dropdown {
                     .map(|v| v.map(str::to_string));
                 app::push(Input::Picked(setting, value));
             }
+            Whose::LocalModels => app::push(Input::SettingsPicked(Field::LocalModels, pick)),
             Whose::Settings(field) => app::push(Input::SettingsPicked(field, pick)),
         }
     }

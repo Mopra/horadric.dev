@@ -47,7 +47,12 @@ pub fn own_rows(
             value: m.value.clone(),
             current: match picked {
                 Some(p) => p == m.value,
-                None => running == Some(m.resolved.as_str()) && m.value != "default",
+                None => match running {
+                    // `--model` may have named the row by its alias.
+                    Some(r) => m.value != "default" && (m.resolved == r || m.value == r),
+                    // Not yet said, which on Claude's side is the default.
+                    None => m.value == "default" && !backend.is_local(),
+                },
             },
             over: None,
         })
@@ -60,14 +65,13 @@ pub fn own_rows(
 pub fn other_rows(backend: &Backend, found: &[Found], claude: &[(String, String)]) -> Vec<Row> {
     let mut rows = Vec::new();
     for f in found.iter().filter(|f| Some(f.server.url.as_str()) != backend.server()) {
-        let host = local_llm::host_of(&f.server.url);
         // A copy Horadric made of a model is never the human's to pick.
         for m in (f.chat_models().into_iter()).filter(|m| !local_llm::is_derived(&m.name)) {
-            let place = format!("{} on {host}", f.server.kind.name());
+            let place = f.server.kind.name();
             rows.push(Row {
                 label: local_llm::shown_name(&m.name),
                 detail: match m.detail.as_str() {
-                    "" => place,
+                    "" => place.to_string(),
                     detail => format!("{place}, {detail}"),
                 },
                 value: m.name,
@@ -93,6 +97,38 @@ pub fn other_rows(backend: &Backend, found: &[Found], claude: &[(String, String)
         }));
     }
     rows
+}
+
+/// The rows by where the models run, with what to call each place: this
+/// PC's first, then other machines' and Claude's last. Claude lists more
+/// than a list shows at once, so after them the local ones would be out
+/// of sight. One place alone needs no name.
+pub fn grouped(backend: &Backend, rows: Vec<Row>) -> Vec<(Option<String>, Vec<Row>)> {
+    let place = |r: &Row| match r.over.as_ref().unwrap_or(backend).server() {
+        None => (2, "Claude".to_string()),
+        Some(url) if on_this_pc(url) => (0, "On this PC".to_string()),
+        Some(url) => (1, format!("On {}", local_llm::host_of(url))),
+    };
+    let mut groups: Vec<((u8, String), Vec<Row>)> = Vec::new();
+    for row in rows {
+        let at = place(&row);
+        match groups.iter_mut().find(|(have, _)| *have == at) {
+            Some((_, of)) => of.push(row),
+            None => groups.push((at, vec![row])),
+        }
+    }
+    groups.sort_by_key(|((rank, _), _)| *rank);
+    let named = groups.len() > 1;
+    (groups.into_iter())
+        .map(|((_, name), rows)| (named.then_some(name), rows))
+        .collect()
+}
+
+fn on_this_pc(url: &str) -> bool {
+    let host = local_llm::host_of(url);
+    ["localhost", "127.0.0.1", "[::1]"].iter().any(|own| {
+        (host.strip_prefix(own)).is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+    })
 }
 
 /// The row `/model <name>` means: one of the session's own first, as the
@@ -418,8 +454,8 @@ mod tests {
                 ("qwen/qwen3-coder-30b", Some(&local(OTHER))),
             ]
         );
-        assert_eq!(rows[0].detail, "Ollama on localhost:11434, 14.8B");
-        assert_eq!(rows[1].detail, "LM Studio on 192.168.1.20:1234");
+        assert_eq!(rows[0].detail, "Ollama, 14.8B");
+        assert_eq!(rows[1].detail, "LM Studio");
     }
 
     #[test]
@@ -456,6 +492,39 @@ mod tests {
         assert_eq!(current, ["opus"]);
         let rows = own_rows(&Backend::Claude, &offered, Some("sonnet"), Some("claude-opus-5-5"));
         assert_eq!(rows.iter().position(|r| r.current), Some(2));
+        // Before the first turn: what it was started with, else the default.
+        let rows = own_rows(&Backend::Claude, &offered, None, Some("sonnet"));
+        assert_eq!(rows.iter().position(|r| r.current), Some(2));
+        let rows = own_rows(&Backend::Claude, &offered, None, None);
+        assert_eq!(rows.iter().position(|r| r.current), Some(0));
+        let rows = own_rows(&local(OLLAMA), &offered, None, None);
+        assert_eq!(rows.iter().position(|r| r.current), None);
+    }
+
+    #[test]
+    fn local_models_stand_before_claudes_long_list() {
+        let own: Vec<ModelInfo> = (0..15).map(|i| info(&i.to_string(), "", "")).collect();
+        let chat = |on: &Backend, own: &[ModelInfo], found: &[Found]| {
+            let mut rows = own_rows(on, own, None, None);
+            rows.extend(other_rows(on, found, &claude()));
+            (grouped(on, rows).into_iter())
+                .map(|(name, rows)| (name.unwrap_or_default(), rows.len()))
+                .collect::<Vec<_>>()
+        };
+        let named = |all: &[(&str, usize)]| -> Vec<(String, usize)> {
+            all.iter().map(|(n, c)| (n.to_string(), *c)).collect()
+        };
+        assert_eq!(
+            chat(&Backend::Claude, &own, &found()),
+            named(&[("On this PC", 1), ("On 192.168.1.20:1234", 1), ("Claude", 15)])
+        );
+        assert_eq!(chat(&Backend::Claude, &own, &[]), named(&[("", 15)]));
+        assert_eq!(
+            chat(&local(OLLAMA), &own[..1], &found()),
+            named(&[("On this PC", 1), ("On 192.168.1.20:1234", 1), ("Claude", 3)])
+        );
+        assert!(on_this_pc("http://127.0.0.1:1234"));
+        assert!(!on_this_pc("http://localhost.example:1234"));
     }
 
     #[test]

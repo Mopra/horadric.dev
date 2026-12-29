@@ -307,6 +307,10 @@ pub fn usage(hit: UsageHit, row: Option<Row>, locked: bool) -> Option<&'static s
         (UsageHit::Limits, _) => "Fold or unfold the limits",
         (UsageHit::Setting(_), Some(Row::Model)) => "Pick the model new sessions start with",
         (UsageHit::Setting(_), Some(Row::Effort)) => "Pick how hard new sessions think",
+        (UsageHit::Setting(_), Some(Row::LocalModels)) => {
+            "Auto: Horadric gives small jobs and simple quests to the model on this PC when that \
+             fits, and keeps the rest on Claude"
+        }
         (UsageHit::Setting(_), Some(Row::Permissions)) => {
             "Pick what new sessions may do without asking"
         }
@@ -322,6 +326,7 @@ pub fn usage(hit: UsageHit, row: Option<Row>, locked: bool) -> Option<&'static s
 pub enum Row {
     Model,
     Effort,
+    LocalModels,
     Permissions,
     Account,
     Version,

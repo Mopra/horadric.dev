@@ -140,6 +140,7 @@ fn also(field: Field) -> &'static str {
         Field::Default(Setting::Model) => "default new sessions claude",
         Field::Default(Setting::Workflow) => "default new sessions workflows subagents",
         Field::TerminalSessions => "chat folio default",
+        Field::LocalModels => "auto ollama gemma save tokens quests small jobs",
         Field::SwitchAccounts => "accounts automatic limit",
         Field::Theme => "colours colors look skin dark light",
         Field::Font => "typeface",
@@ -510,10 +511,10 @@ fn change(w: &Wanted, reply: &Reply) -> Result<Option<(String, bool)>, String> {
                 let at = pick_value(&all, &w.value)
                     .map_err(|why| format!("{} takes no such value. {why}", e.label))?;
                 // The pick has nobody to tell that it could not be saved.
-                if let (Field::Default(Setting::Model), Some(why)) =
-                    (field, crate::local_llm::trouble())
-                {
-                    return Err(why);
+                if let Field::Default(Setting::Model) | Field::LocalModels = field {
+                    if let Some(why) = crate::local_llm::trouble() {
+                        return Err(why);
+                    }
                 }
                 app(|a| a.settings_picked(*field, Some(at)))?;
                 match field {

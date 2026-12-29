@@ -194,8 +194,8 @@ pub struct Item {
     pub current: bool,
     /// A model on another backend: picking it moves the session there.
     pub over: Option<horadric_core::backend::Backend>,
-    /// The first of another group, with a line above it.
-    pub divided: bool,
+    /// Names the rows under it, and is none itself.
+    pub heading: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -205,18 +205,23 @@ pub struct Menu {
     pub selected: usize,
     /// The first item shown.
     pub top: usize,
+    /// How many are shown at once.
+    pub rows: usize,
     /// Where the `/` or `@` it completes starts in the text.
     pub start: usize,
 }
 
 impl Menu {
     pub fn new(kind: MenuKind, items: Vec<Item>, start: usize) -> Menu {
-        let selected = items.iter().position(|i| i.current).unwrap_or(0);
+        let selected = (items.iter().position(|i| i.current))
+            .or_else(|| items.iter().position(|i| !i.heading))
+            .unwrap_or(0);
         let mut m = Menu {
             kind,
             items,
             selected,
             top: 0,
+            rows: SHOWN,
             start,
         };
         m.keep_in_view();
@@ -224,44 +229,67 @@ impl Menu {
     }
 
     pub fn up(&mut self) {
-        if !self.items.is_empty() {
-            self.selected = (self.selected + self.items.len() - 1) % self.items.len();
-            self.keep_in_view();
-        }
+        self.step(self.items.len().saturating_sub(1));
     }
 
     pub fn down(&mut self) {
-        if !self.items.is_empty() {
-            self.selected = (self.selected + 1) % self.items.len();
+        self.step(1);
+    }
+
+    /// Moves the pick by `by`, wrapping, and on past any heading.
+    fn step(&mut self, by: usize) {
+        for _ in 0..self.items.len() {
+            self.selected = (self.selected + by) % self.items.len();
+            if !self.items[self.selected].heading {
+                break;
+            }
+        }
+        self.keep_in_view();
+    }
+
+    /// Shows `rows` at once, for a list as tall as its pane allows.
+    pub fn fit(&mut self, rows: usize) {
+        if std::mem::replace(&mut self.rows, rows.max(1)) != self.rows {
+            self.top = 0;
             self.keep_in_view();
         }
     }
 
     fn keep_in_view(&mut self) {
-        if self.selected < self.top {
-            self.top = self.selected;
-        } else if self.selected >= self.top + SHOWN {
-            self.top = self.selected + 1 - SHOWN;
+        // With the heading over it, or the first group's never comes back.
+        let above = self.selected.checked_sub(1);
+        let from = above.filter(|&i| self.rows > 1 && self.items[i].heading);
+        let from = from.unwrap_or(self.selected);
+        if from < self.top {
+            self.top = from;
+        } else if self.selected >= self.top + self.rows {
+            self.top = self.selected + 1 - self.rows;
         }
     }
 
     /// Scrolls the list `rows` down (up when negative), as the wheel
     /// does, taking the pick along so Enter never picks what is hidden.
     pub fn scroll(&mut self, rows: isize) {
-        let most = self.items.len().saturating_sub(SHOWN);
+        let most = self.items.len().saturating_sub(self.rows);
         self.top = self.top.saturating_add_signed(rows).min(most);
-        self.selected = self
-            .selected
-            .clamp(self.top, (self.top + SHOWN).saturating_sub(1));
+        let last = (self.top + self.rows).min(self.items.len()).saturating_sub(1);
+        self.selected = self.selected.clamp(self.top.min(last), last);
+        if self.picked().is_none() {
+            let shown = self.shown().map(|(i, item)| (i, item.heading));
+            let near = shown.filter(|(_, heading)| !heading);
+            if let Some((i, _)) = near.min_by_key(|(i, _)| i.abs_diff(self.selected)) {
+                self.selected = i;
+            }
+        }
     }
 
     pub fn picked(&self) -> Option<&Item> {
-        self.items.get(self.selected)
+        self.items.get(self.selected).filter(|i| !i.heading)
     }
 
     /// The items drawn, with their index.
     pub fn shown(&self) -> impl Iterator<Item = (usize, &Item)> {
-        self.items.iter().enumerate().skip(self.top).take(SHOWN)
+        self.items.iter().enumerate().skip(self.top).take(self.rows)
     }
 }
 
@@ -645,5 +673,38 @@ mod tests {
         m.scroll(-100);
         assert_eq!(m.top, 0);
         assert_eq!(m.selected, SHOWN - 1);
+    }
+
+    #[test]
+    fn a_heading_is_shown_and_never_picked() {
+        let row = |heading| Item {
+            heading,
+            ..Default::default()
+        };
+        let mut items = vec![row(true), row(false), row(false), row(true)];
+        items.extend((0..15).map(|_| row(false)));
+        let mut m = Menu::new(MenuKind::Model, items.clone(), 0);
+        assert_eq!((m.selected, m.top), (1, 0));
+        m.down();
+        m.down();
+        assert_eq!(m.selected, 4);
+        m.up();
+        assert_eq!(m.selected, 2);
+        // Wrapping back to the first row brings its heading along.
+        m.up();
+        m.up();
+        assert_eq!((m.selected, m.top), (18, 19 - SHOWN));
+        m.down();
+        assert_eq!((m.selected, m.top), (1, 0));
+        m.scroll(3);
+        assert_eq!(m.top, 3);
+        assert!(m.picked().is_some());
+
+        items[4].current = true;
+        let mut m = Menu::new(MenuKind::Model, items, 0);
+        m.fit(3);
+        assert_eq!((m.selected, m.top), (4, 2));
+        m.fit(30);
+        assert_eq!((m.selected, m.top, m.shown().count()), (4, 0, 19));
     }
 }

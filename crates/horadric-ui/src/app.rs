@@ -295,6 +295,9 @@ const WM_HORADRIC_STONE: u32 = WM_APP + 29;
 const WM_HORADRIC_STONE_MENU: u32 = WM_APP + 30;
 /// Do what [`outside`] was given, outside the app's borrow.
 const WM_HORADRIC_ACT: u32 = WM_APP + 52;
+/// Drop the "Local models" list from the row in the app's
+/// `local_models_for`.
+const WM_HORADRIC_LOCAL_MODELS: u32 = WM_APP + 66;
 /// Drop the list for the row of the Settings window the app's
 /// `settings_list_for` names.
 const WM_HORADRIC_SETTINGS_LIST: u32 = WM_APP + 31;
@@ -626,6 +629,9 @@ pub(crate) enum Input {
     /// A list setting in the usage window clicked: drop its list under its
     /// row, given in screen pixels.
     SettingMenu(Setting, RECT),
+    /// The usage window's "Local models" row clicked, where it is on
+    /// screen.
+    LocalModelsMenu(RECT),
     /// Town Portal's key on the stage's caption clicked.
     PortalKey,
     /// The usage window's Account row clicked: the accounts to switch to.
@@ -1222,6 +1228,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             status_settings,
             mcp_config,
             setting_menu_for: None,
+            local_models_for: None,
             dropdown: None,
             settings_window: None,
             settings_list_for: None,
@@ -1775,6 +1782,12 @@ unsafe extern "system" fn app_proc(
             }
             return LRESULT(0);
         }
+        WM_HORADRIC_LOCAL_MODELS => {
+            if let Some(row) = with_app(|app| app.local_models_for.take()).flatten() {
+                local_models_menu(Whose::LocalModels, row);
+            }
+            return LRESULT(0);
+        }
         WM_HORADRIC_SETTINGS_LIST => {
             // Outside the app's borrow, as a setting's list is opened.
             let want = with_app(|app| {
@@ -1786,6 +1799,8 @@ unsafe extern "system" fn app_proc(
             .flatten();
             if let Some((_, field @ Field::Default(Setting::Model), _, row, _)) = want {
                 model_menu(Some((Whose::Settings(field), row)));
+            } else if let Some((_, field @ Field::LocalModels, _, row, _)) = want {
+                local_models_menu(Whose::Settings(field), row);
             } else if let Some((shared, field, list, row, dpi)) = want {
                 let SettingsList {
                     note,
@@ -4163,12 +4178,14 @@ pub(crate) fn model_menu(under: Option<(Whose, RECT)>) {
             with_app(|app| app.set_default(Setting::Model, value)).unwrap_or(Ok(()))
         }
         Pick::Local(choice) => crate::local_llm::choose_default(Some(choice)),
-        Pick::Automation(on) => crate::local_llm::set_automation(on),
-        Pick::Helpers(on) => crate::local_llm::set_helpers(on),
-        Pick::Connectors(on) => crate::local_llm::set_connectors(on),
         Pick::AddServer => add_model_server(),
         Pick::Keep => Ok(()),
     };
+    said_not_changed(done);
+    with_app(|app| app.show_defaults());
+}
+
+fn said_not_changed(done: Result<(), String>) {
     if let Err(why) = done {
         ask(&Dialog {
             tone: Tone::Error,
@@ -4179,7 +4196,19 @@ pub(crate) fn model_menu(under: Option<(Whose, RECT)>) {
             check: None,
         });
     }
-    with_app(|app| app.show_defaults());
+}
+
+/// Whether Horadric decides by itself when a local model does the work,
+/// dropped from the row `under`.
+fn local_models_menu(whose: Whose, under: RECT) {
+    let items = model_list::auto_items(&crate::local_llm::servers());
+    with_app(|app| app.light_row(Some(whose)));
+    let picked = menu::popup_under(&items, under);
+    with_app(|app| app.light_row(None));
+    if let Some(i) = picked {
+        said_not_changed(crate::local_llm::set_auto(i == 0));
+        with_app(|app| app.show_defaults());
+    }
 }
 
 /// A chat's pick of a model on another backend, see [`App::folio_move`].
@@ -4523,6 +4552,7 @@ struct App {
     mcp_config: Option<PathBuf>,
     /// The setting whose list is about to drop, and its row on screen.
     setting_menu_for: Option<(Setting, RECT)>,
+    local_models_for: Option<RECT>,
     /// A setting's list, while it is dropped down.
     dropdown: Option<Box<Dropdown>>,
     /// The Settings window, while it is open.
@@ -5108,6 +5138,13 @@ impl App {
                 self.reload_when_ready();
                 self.portal_check();
                 self.portal_show();
+                // The first model server found, or the last one gone,
+                // brings or takes a row.
+                if let Some(u) = self.usage_window.as_ref().filter(|u| u.outdated()) {
+                    if u.fit() {
+                        self.arrange();
+                    }
+                }
                 self.far_check();
                 self.handing_tick();
                 self.keeping_tick();
@@ -7430,13 +7467,8 @@ impl App {
 
     /// Lights the row whose list is open, None once it has closed.
     fn light_row(&self, whose: Option<Whose>) {
-        let i = match whose {
-            Some(Whose::Default(setting)) => Setting::ALL.iter().position(|s| *s == setting),
-            _ => None,
-        };
         if let Some(u) = &self.usage_window {
-            u.open.set(i);
-            u.invalidate();
+            u.light(whose);
         }
         if let Some(w) = &self.settings_window {
             w.set_open(match whose {
@@ -7499,6 +7531,7 @@ impl App {
             terminal_sessions: !self.chat_sessions,
             defaults: self.shared.defaults(),
             starts_on: model_list::StartsOn::now(),
+            local_models: model_list::auto_row(),
             autostart: (!horadric_hooks::dev()).then(autostart::is_enabled),
             explorer: (!horadric_hooks::dev()).then(explorer::is_installed),
             discord: self.discord,
@@ -8201,6 +8234,11 @@ impl App {
                     current,
                 })
             }
+            Field::LocalModels => list(
+                "Small jobs and simple quests",
+                model_list::AUTO.map(String::from).to_vec(),
+                usize::from(!crate::local_llm::auto()),
+            ),
             Field::Project => {
                 let projects = self.settings_projects();
                 let key = self.settings_key();
@@ -8243,6 +8281,7 @@ impl App {
             | Field::DictationModel
             | Field::DictationLanguage
             | Field::Discord
+            | Field::LocalModels
             | Field::Default(_)
             | Field::Project
             | Field::Colour
@@ -8557,6 +8596,12 @@ impl App {
                 if let Some(value) = default_picked(setting, i) {
                     self.set_default_or_log(setting, value);
                 }
+            }
+            Field::LocalModels => {
+                if let Err(e) = crate::local_llm::set_auto(i == 0) {
+                    eprintln!("horadric: cannot change the use of local models: {e}");
+                }
+                self.show_defaults();
             }
             Field::Project => {
                 if let Some((key, _)) = self.settings_projects().into_iter().nth(i) {
@@ -10005,6 +10050,22 @@ impl App {
         args: &[String],
         show: bool,
     ) -> Result<String, String> {
+        // A chat has a conversation's id from its first moment, and the
+        // conversation itself from its first prompt. Resumed before that,
+        // claude.exe would find nothing and end.
+        let unwritten = |c: &String| horadric_hooks::transcript::unwritten(&dir.to_string_lossy(), c);
+        let resume = match (&id, resume) {
+            (Some(id), Some(c)) if unwritten(&c) => {
+                if let Ok(mut r) = self.shared.registry.lock() {
+                    if let Some(s) = r.get_mut(id) {
+                        s.claude_session_id = None;
+                        s.prompted = false;
+                    }
+                }
+                None
+            }
+            (_, resume) => resume,
+        };
         // A tile carried on keeps its own backend and model. A
         // conversation in a new tile, from History, comes back on what it
         // was held on.
@@ -10307,6 +10368,7 @@ impl App {
             ];
             options.program = Some(console::host_program());
         }
+        let model = horadric_core::usage::model_of(&options.args).map(str::to_string);
         let tag = crate::folio::Tag {
             key,
             name: name.to_string(),
@@ -10314,6 +10376,7 @@ impl App {
             history: 0,
             at: rewound.and_then(|(r, _)| r.keep),
             backend: self.backend_of(id),
+            model,
         };
         if let Some((to, said)) = self.moved.remove(id) {
             if to == tag.backend {
@@ -12072,13 +12135,16 @@ impl App {
                     self.setting_menu_for = Some((s, row));
                     post(self.notify.0 as isize, WM_HORADRIC_SETTING_MENU, 0);
                 }
+                Input::LocalModelsMenu(row) => {
+                    self.local_models_for = Some(row);
+                    post(self.notify.0 as isize, WM_HORADRIC_LOCAL_MODELS, 0);
+                }
                 Input::Picked(setting, pick) => {
                     if let Some(d) = self.dropdown.take() {
                         d.destroy();
                     }
                     if let Some(u) = &self.usage_window {
-                        u.open.set(None);
-                        u.invalidate();
+                        u.light(None);
                     }
                     if let Some(value) = pick {
                         self.set_default_or_log(setting, value);

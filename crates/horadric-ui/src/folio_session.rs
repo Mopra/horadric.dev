@@ -38,6 +38,10 @@ pub struct Tag {
     /// reads its backlog knowing a model server's lists are not Claude's.
     #[serde(default, skip_serializing_if = "Backend::is_claude")]
     pub backend: Backend,
+    /// The `--model` it was started with. The CLI names its model only
+    /// with the first turn, and the model list marks one before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// What the app hears of a Folio, for its tile's phase.
@@ -422,6 +426,7 @@ mod tests {
             history: 42,
             at: None,
             backend: Backend::Claude,
+            model: None,
         };
         let json = serde_json::to_string(&tag).unwrap();
         assert!(!json.contains("backend"));

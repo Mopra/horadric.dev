@@ -1685,6 +1685,7 @@ fn reach(input: &Input) -> Reach {
         Input::Spotlight => Reach::Internal,
         Input::SettingMenu(Setting::Model, _) => Reach::Menu(Group::Models),
         Input::SettingMenu(..)
+        | Input::LocalModelsMenu(_)
         | Input::Picked(..)
         | Input::SettingsClick(..)
         | Input::SettingsPicked(..)

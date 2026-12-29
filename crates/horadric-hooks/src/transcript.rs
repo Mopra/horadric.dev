@@ -165,6 +165,18 @@ pub fn path(cwd: &str, id: &str) -> Option<PathBuf> {
     path_in(&root, cwd, id)
 }
 
+/// Whether the conversation `id` of `cwd` was never written: Claude Code
+/// names one as it starts and writes it from the first prompt on, and
+/// ends when told to resume one it cannot find. False where its projects
+/// folder cannot be read, which says nothing of what is in it.
+pub fn unwritten(cwd: &str, id: &str) -> bool {
+    root_for(cwd).is_some_and(|root| unwritten_in(&root, cwd, id))
+}
+
+fn unwritten_in(root: &Path, cwd: &str, id: &str) -> bool {
+    std::fs::read_dir(root).is_ok() && path_in(root, cwd, id).is_none()
+}
+
 fn path_in(root: &Path, cwd: &str, id: &str) -> Option<PathBuf> {
     // An id is a file name, never a way out of the folder.
     if id.is_empty() || id.contains(['/', '\\', '.']) {

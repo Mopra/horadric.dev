@@ -84,7 +84,7 @@ fn label(
     };
     if let Some(m) = models
         .iter()
-        .find(|m| m.resolved == id && m.value != "default")
+        .find(|m| (m.resolved == id || m.value == id) && m.value != "default")
     {
         return short_name(&m.display_name);
     }

@@ -202,12 +202,11 @@ fn named(choice: &Option<Choice>) -> Result<(), String> {
 }
 
 /// Makes this model the default for new sessions (None gives them back to
-/// Claude). The first local model chosen turns the helper jobs on with
-/// it, see [`helpers`]. A command.
+/// Claude). A command.
 pub fn choose_default(choice: Option<Choice>) -> Result<(), String> {
     named(&choice)?;
     change(|s| {
-        s.choose_default(choice);
+        s.default = choice;
         Ok(())
     })
     .map(|_| ())
@@ -230,11 +229,17 @@ pub fn automation() -> bool {
     servers().is_ok_and(|s| s.automation)
 }
 
-/// Lets quests, Warriv and errands pick a local model by themselves, or
-/// stops them. A command.
-pub fn set_automation(on: bool) -> Result<(), String> {
+/// Whether Horadric decides by itself when a local model does the work
+/// around the human's sessions: both [`automation`] and [`helpers`].
+pub fn auto() -> bool {
+    servers().is_ok_and(|s| s.auto())
+}
+
+/// Sets both at once, so no reader of the file ever sees half of it. A
+/// command.
+pub fn set_auto(on: bool) -> Result<(), String> {
     change(|s| {
-        s.automation = on;
+        s.set_auto(on);
         Ok(())
     })
     .map(|_| ())
@@ -247,31 +252,12 @@ pub fn helpers() -> bool {
     servers().is_ok_and(|s| s.helpers)
 }
 
-/// Lets the helper jobs ask a local model, or stops them. Said by hand,
-/// it holds whatever is chosen for new sessions later. A command.
-pub fn set_helpers(on: bool) -> Result<(), String> {
-    change(|s| {
-        s.set_helpers(on);
-        Ok(())
-    })
-    .map(|_| ())
-}
-
 /// Whether a local session loads the human's other MCP servers, their
-/// own and their plugins', beside Horadric's. A file that does not read
-/// says no, which is the lean start.
+/// own and their plugins', beside Horadric's. Only someone who wrote it
+/// into the file has it on. A file that does not read says no, which is
+/// the lean start.
 pub fn connectors() -> bool {
     servers().is_ok_and(|s| s.connectors)
-}
-
-/// Lets local sessions load the human's other MCP servers, or keeps them
-/// to Horadric's. It holds from the next start or resume. A command.
-pub fn set_connectors(on: bool) -> Result<(), String> {
-    change(|s| {
-        s.set_connectors(on);
-        Ok(())
-    })
-    .map(|_| ())
 }
 
 /// What an automated or worker job should run on: the model chosen for
@@ -2391,6 +2377,25 @@ mod tests {
         let started = Instant::now();
         let all = seen();
         println!("{} up in {:?}", all.len(), started.elapsed());
+    }
+
+    /// The watcher's own looks at this PC, as the pickers read them: what
+    /// answered must still be there after the next look. It writes the
+    /// saved list, so it runs as the dev instance only.
+    #[test]
+    #[ignore = "talks to the model servers on this PC"]
+    fn the_pickers_find_what_the_watcher_saw() {
+        assert!(horadric_hooks::dev(), "set HORADRIC_DEV=1");
+        for asked_for in [false, false, true] {
+            look(asked_for);
+            for f in super::found() {
+                println!("{} {:?}", f.server.url, f.server.kind);
+                for m in f.chat_models() {
+                    println!("  {}: {}", m.name, m.detail);
+                }
+            }
+            assert!(!super::found().is_empty(), "no model server is up on this PC");
+        }
     }
 
     /// What an unwatched job would run on with this PC's card and

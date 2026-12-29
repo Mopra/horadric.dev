@@ -44,7 +44,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::app::{self, Input};
 use crate::finder::{Anchor, Search};
 use crate::layout::{self, Rect, UsageHit, UsageLayout};
-use crate::model_list::StartsOn;
+use crate::dropdown::Whose;
+use crate::model_list::{self, StartsOn};
 use crate::render::{SettingLook, Target, UsageScene};
 use crate::tip;
 use crate::window::Shared;
@@ -69,7 +70,9 @@ pub struct UsageWindow {
     pressed: Cell<Option<UsageHit>>,
     tracking: Cell<bool>,
     /// The setting whose list is dropped down, set by the app.
-    pub open: Cell<Option<usize>>,
+    open: Cell<Option<usize>>,
+    /// Whether the row for local models is there.
+    local: Cell<bool>,
     /// A slider held down: its setting and the stop it is at so far. It is
     /// set when let go.
     slide: Cell<Option<(usize, usize)>>,
@@ -82,6 +85,9 @@ pub struct UsageWindow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
     Setting(Setting),
+    /// Whether Horadric gives the work around the sessions to a model on
+    /// this PC by itself.
+    LocalModels,
     /// Names the account in use, and opens the ones to switch to.
     Account,
     /// Says which Horadric this is.
@@ -89,17 +95,20 @@ enum Row {
 }
 
 /// The rows, in order: the settings, then the account and the version.
-fn rows() -> Vec<Row> {
-    Setting::ALL
-        .iter()
-        .map(|&s| Row::Setting(s))
-        .chain([Row::Account, Row::Version])
-        .collect()
+/// With `local` the row for local models stands after the model's own two.
+fn rows(local: bool) -> Vec<Row> {
+    let mut rows: Vec<Row> = Setting::ALL.iter().map(|&s| Row::Setting(s)).collect();
+    if local {
+        let effort = rows.iter().position(|r| *r == Row::Setting(Setting::Effort));
+        rows.insert(effort.map_or(0, |i| i + 1), Row::LocalModels);
+    }
+    rows.extend([Row::Account, Row::Version]);
+    rows
 }
 
 /// Which rows are sliders.
-fn scales() -> Vec<bool> {
-    rows()
+fn scales(local: bool) -> Vec<bool> {
+    rows(local)
         .iter()
         .map(|r| matches!(r, Row::Setting(s) if s.is_scale()))
         .collect()
@@ -166,7 +175,8 @@ impl UsageWindow {
         x: i32,
         y: i32,
     ) -> Result<Box<Self>> {
-        let initial = layout::usage(&shared.metrics, 0, &scales(), collapsed);
+        let local = model_list::auto_row().is_some();
+        let initial = layout::usage(&shared.metrics, 0, &scales(local), collapsed);
         let mut win = Box::new(UsageWindow {
             hwnd: HWND::default(),
             collapsed: Cell::new(collapsed),
@@ -180,6 +190,7 @@ impl UsageWindow {
             pressed: Cell::new(None),
             tracking: Cell::new(false),
             open: Cell::new(None),
+            local: Cell::new(local),
             slide: Cell::new(None),
             update: RefCell::new(None),
         });
@@ -294,13 +305,36 @@ impl UsageWindow {
         crate::town::limit_rows(self.shared.usage_now().as_ref()).len()
     }
 
+    /// Lights the row whose list is open, None once it has closed.
+    pub fn light(&self, whose: Option<Whose>) {
+        let row = match whose {
+            Some(Whose::Default(setting)) => Some(Row::Setting(setting)),
+            Some(Whose::LocalModels) => Some(Row::LocalModels),
+            _ => None,
+        };
+        let i = row.and_then(|r| self.rows().iter().position(|have| *have == r));
+        self.open.set(i);
+        self.invalidate();
+    }
+
+    /// Whether the row for local models came or went since the last
+    /// [`UsageWindow::fit`].
+    pub fn outdated(&self) -> bool {
+        self.local.get() != model_list::auto_row().is_some()
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        rows(self.local.get())
+    }
+
     /// Lays out again for the limits known now and resizes to fit. True
     /// when the size changed, so the stack needs arranging again.
     pub fn fit(&self) -> bool {
+        self.local.set(model_list::auto_row().is_some());
         let l = layout::usage(
             &self.shared.metrics,
             self.limits(),
-            &scales(),
+            &scales(self.local.get()),
             self.collapsed.get(),
         );
         *self.layout.borrow_mut() = l;
@@ -360,7 +394,8 @@ impl UsageWindow {
             empty: EMPTY,
             usage: usage.as_ref(),
             now,
-            settings: rows()
+            settings: self
+                .rows()
                 .into_iter()
                 .enumerate()
                 .map(|(i, row)| match row {
@@ -380,6 +415,12 @@ impl UsageWindow {
                             list: true,
                         }
                     }
+                    Row::LocalModels => SettingLook {
+                        label: "Local models",
+                        value: model_list::auto_row().unwrap_or_default(),
+                        stop: None,
+                        list: true,
+                    },
                     Row::Account => SettingLook {
                         label: "Account",
                         value: account_name(self.shared.account.borrow().as_deref()),
@@ -421,10 +462,11 @@ impl UsageWindow {
     /// which row of the screen showing it is.
     fn tip(&self, hot: UsageHit) -> Option<&'static str> {
         let row = match hot {
-            UsageHit::Setting(i) => rows().get(i).map(|r| match r {
+            UsageHit::Setting(i) => self.rows().get(i).map(|r| match r {
                 Row::Setting(Setting::Model | Setting::Workflow) => tip::Row::Model,
                 Row::Setting(Setting::Effort) => tip::Row::Effort,
                 Row::Setting(Setting::Permissions) => tip::Row::Permissions,
+                Row::LocalModels => tip::Row::LocalModels,
                 Row::Account => tip::Row::Account,
                 Row::Version => tip::Row::Version,
             }),
@@ -519,7 +561,12 @@ impl UsageWindow {
                 self.fit();
                 app::push(Input::Arrange);
             }
-            UsageHit::Setting(i) => match rows().get(i) {
+            UsageHit::Setting(i) => match self.rows().get(i) {
+                Some(Row::LocalModels) => {
+                    if let Some(row) = self.row_on_screen(i) {
+                        app::push(Input::LocalModelsMenu(row));
+                    }
+                }
                 Some(Row::Account) => app::push(Input::AccountMenu),
                 Some(Row::Version) => app::push(Input::Version),
                 Some(&Row::Setting(s)) => {
@@ -604,7 +651,7 @@ impl UsageWindow {
 
     /// The setting on row `i` of the screen shown, if that row is one.
     fn setting_at(&self, i: usize) -> Option<Setting> {
-        match rows().get(i)? {
+        match self.rows().get(i)? {
             Row::Setting(s) => Some(*s),
             _ => None,
         }
@@ -831,13 +878,14 @@ mod tests {
         assert_eq!(all.first(), Some(&None));
         assert_eq!(all.last(), Some(&Some("max")));
         assert_eq!(all.len(), Setting::Effort.choices().len() + 1);
-        assert_eq!(scales(), [false, true, false, false, false]);
+        assert_eq!(scales(false), [false, true, false, false, false]);
+        assert_eq!(scales(true), [false, true, false, false, false, false]);
     }
 
     #[test]
     fn the_settings_come_before_the_account_and_version() {
         assert_eq!(
-            rows(),
+            rows(false),
             [
                 Row::Setting(Setting::Model),
                 Row::Setting(Setting::Effort),
@@ -846,6 +894,13 @@ mod tests {
                 Row::Version,
             ]
         );
+        let local = rows(true);
+        assert_eq!(local[1..4], [
+            Row::Setting(Setting::Effort),
+            Row::LocalModels,
+            Row::Setting(Setting::Permissions),
+        ]);
+        assert_eq!(local.len(), rows(false).len() + 1);
     }
 
     #[test]

@@ -32,13 +32,19 @@ model never comes back on Claude by itself.
   when none is saved. The menu that starts it can say otherwise.
 - The choice is made in the usage window's Model row, or the Settings
   window's, which opens the same list (`model_list::List`): Claude's
-  models, then every local one that calls tools, then the "Local models"
-  submenu with the three switches and "Add a model server...". Picking
-  one of Claude's models takes new sessions off the local one. The row
+  models, then every local one that calls tools, then "Add a model
+  server...". Picking one of Claude's models takes new sessions off the local one. The row
   names a local default with "local" behind it, and the Effort row says
   "Claude only" then, since an effort means nothing to a local model.
 - A pick there is for new sessions. It types nothing into a running one,
   whose model is changed in its own chat.
+- A chat's own model list (its header's settings, `/model`) has the local
+  models first under "On this PC", then other machines' and Claude's
+  (`folio::models::grouped`). Claude lists more models than fit a short
+  list, so after them the local ones were never seen. A pick there moves
+  that chat alone. One with no prompt yet has no conversation on disk to
+  resume, so it starts anew on the other model (`App::start_folio`,
+  `transcript::unwritten`).
 - A session keeps the model it names. When the server no longer lists
   that model, the session starts on it anyway and the CLI says it is
   missing: nothing is swapped in. Only a session that names no model
@@ -70,10 +76,10 @@ alone the first request is about 23k.
   servers and only answers that it is unavailable. It is taken away with
   `--disallowedTools`, and Horadric's `web_search` is there in its place.
 
-The Model list's "Local models" submenu has the choice: "Local sessions
-load my other connectors", off unless the human turns it on (`connectors` in
-`local-llm.json`, `local_llm::connectors`, `set_connectors`). On, a local
-session loads every MCP server a Claude session would. It holds from the
+Someone who wants the other servers there anyway writes `"connectors":
+true` into `local-llm.json` by hand (`local_llm::connectors`); nothing in
+the interface offers it. A local session then loads every MCP server a
+Claude session would. It holds from the
 next start or resume, since the flag is decided at each start and never
 saved with the session.
 
@@ -151,13 +157,20 @@ may end in `-hd64k` too.
   of files to the local model so only its short answer costs tokens.
 - **`Model: local` quests**, see the next section.
 
+One choice governs what Horadric gives a local model by itself: the
+"Local models" row, Auto or Off, in the usage window under Model and
+Effort and in the Settings window. Auto turns on both `automation` (the
+quests, see "Who decides under Auto") and `helpers` in `local-llm.json`,
+Off turns both off, in one write (`local_llm::set_auto`). It is Off until
+the human picks Auto: a PC that happens to run Ollama did not ask for its
+models to be loaded, and a local model for new sessions does not turn it
+on. The row shows only where a model server is known, or while it is on.
+A file from when they were two switches may have one of them on. It keeps
+working as it says, the row reads "Partly on", and a pick settles both.
+
 The small helper jobs (titles, dictation tidy, the overlap check, the
-`heavy` reading) ask a local model only while `helpers` in
-`local-llm.json` is on (`local_llm::helpers`, `set_helpers`). It is off
-on a fresh install: a PC that happens to run Ollama did not ask for its
-models to be loaded. Choosing a local model for new sessions the first
-time turns it on, and turning it off by hand sticks. While it is on, the
-jobs ask a local model first and fall back to Claude only where the
+`heavy` reading) ask a local model only while `helpers` is on
+(`local_llm::helpers`). While it is on, the jobs ask a local model first and fall back to Claude only where the
 privacy rules below allow it. A helper is never a model under about a
 billion parameters, unless the human named it.
 

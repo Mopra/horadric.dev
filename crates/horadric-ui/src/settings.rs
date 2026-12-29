@@ -183,6 +183,9 @@ pub enum Field {
     /// A default for the sessions Horadric starts, the same value the
     /// usage window's rows show.
     Default(Setting),
+    /// Whether Horadric picks a local model for small work by itself, the
+    /// same choice as the usage window's row.
+    LocalModels,
     /// Whether a usage limit switches to the account with the most left.
     SwitchAccounts,
     /// Whether new Claude sessions open in a terminal, not a chat.
@@ -258,6 +261,7 @@ impl Field {
             }
             Field::Default(Setting::Model) => "The model new sessions start on",
             Field::Default(Setting::Effort) => "How long new sessions think before they answer",
+            Field::LocalModels => "Auto gives small jobs and simple quests to the model on this PC when that fits",
             Field::Default(Setting::Permissions) => "What new sessions may do without asking",
             Field::Default(Setting::Workflow) => "The model of the agents a workflow starts",
             Field::HirelingTalker => "Answers you and does the quick things; from its next start",
@@ -515,6 +519,8 @@ pub struct Values {
     /// Whose model new sessions start on: Claude's default above, or a
     /// local one in its place.
     pub starts_on: crate::model_list::StartsOn,
+    /// What the "Local models" row says, None where it has no place.
+    pub local_models: Option<String>,
     /// Claude Code switches account by itself when one runs out.
     pub switch_accounts: bool,
     /// New Claude sessions open in a terminal, not as a Folio, a chat.
@@ -791,6 +797,14 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                     line(Field::Default(*s), s.label(), &value, Control::List)
                 })
                 .collect();
+            if let Some(value) = &v.local_models {
+                let after = Field::Default(Setting::Effort);
+                let at = rows.iter().position(|l| l.field == after);
+                rows.insert(
+                    at.map_or(0, |i| i + 1),
+                    line(Field::LocalModels, "Local models", value, Control::List),
+                );
+            }
             let (word, c) = switch(v.switch_accounts);
             rows.push(line(
                 Field::SwitchAccounts,
@@ -2457,6 +2471,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             starts_on: Default::default(),
+            local_models: None,
             switch_accounts: false,
             terminal_sessions: false,
             autostart: Some(true),

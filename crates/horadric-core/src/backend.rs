@@ -123,12 +123,13 @@ pub struct Servers {
     pub automation: bool,
     /// Whether the small helper jobs (titles, dictation tidy, the quest
     /// judge, the `heavy` reading) may ask a local model. Off until the
-    /// human picks a local model or says so: a PC that happens to run a
-    /// model server did not ask for its models to be loaded.
+    /// human says so: a PC that happens to run a model server did not ask
+    /// for its models to be loaded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub helpers: bool,
-    /// `helpers` was set once, by the first choice of a local model or by
-    /// hand, so a later choice never turns it back on.
+    /// `helpers` was set by hand. Written for a Horadric up to 0.51 that
+    /// reads this file: there the first choice of a local model turned
+    /// the helpers on unless this said it was decided.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub helpers_decided: bool,
     /// The copies Horadric made on Ollama servers, under the names they
@@ -139,7 +140,8 @@ pub struct Servers {
     /// Whether a local session loads the human's other MCP servers, their
     /// own and their plugins', beside Horadric's. Off unless they say so:
     /// those servers' tools can fill most of a local model's window
-    /// before the first word.
+    /// before the first word. Nothing in the interface sets it, it is
+    /// read for whoever wrote it into the file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub connectors: bool,
 }
@@ -185,26 +187,17 @@ impl Servers {
         }
     }
 
-    /// The choice of a default for new sessions. The first local model
-    /// chosen turns the helper jobs on with it, once: someone who turned
-    /// them off since keeps them off.
-    pub fn choose_default(&mut self, choice: Option<Choice>) {
-        if choice.is_some() && !self.helpers_decided {
-            self.helpers = true;
-            self.helpers_decided = true;
-        }
-        self.default = choice;
+    /// Whether Horadric decides by itself when a local model does the
+    /// work around the human's sessions: the quests and the small jobs.
+    pub fn auto(&self) -> bool {
+        self.automation && self.helpers
     }
 
-    /// Lets the helper jobs ask a local model, or stops them, by hand.
-    pub fn set_helpers(&mut self, on: bool) {
+    /// Hands Horadric that decision, or keeps it all on Claude.
+    pub fn set_auto(&mut self, on: bool) {
+        self.automation = on;
         self.helpers = on;
         self.helpers_decided = true;
-    }
-
-    /// Lets local sessions load the human's other MCP servers, or not.
-    pub fn set_connectors(&mut self, on: bool) {
-        self.connectors = on;
     }
 }
 
@@ -897,7 +890,7 @@ mod tests {
     fn the_connectors_choice_is_saved_only_when_it_is_on() {
         let mut s = Servers::default();
         assert!(!to_text(&s).contains("connectors"));
-        s.set_connectors(true);
+        s.connectors = true;
         let back = parse(&to_text(&s)).unwrap();
         assert!(back.connectors);
         assert!(!parse("{}").unwrap().connectors);
@@ -973,30 +966,23 @@ mod tests {
     }
 
     #[test]
-    fn the_first_local_choice_turns_the_helpers_on_once() {
-        let pick = || {
-            Some(Choice {
-                server: URL.into(),
-                model: "m".into(),
-            })
-        };
+    fn auto_is_both_switches_and_no_choice_of_a_model_touches_them() {
         let mut s = Servers::default();
-        assert!(!s.helpers);
-        // Going back to Claude decides nothing.
-        s.choose_default(None);
-        assert!(!s.helpers && !s.helpers_decided);
-        s.choose_default(pick());
-        assert!(s.helpers && s.helpers_decided);
-        s.set_helpers(false);
-        s.choose_default(None);
-        s.choose_default(pick());
-        assert!(!s.helpers, "turned off by hand, it stays off");
-        // Turned off before any choice, the first choice leaves it off.
-        let mut s = Servers::default();
-        s.set_helpers(false);
-        s.choose_default(pick());
-        assert!(!s.helpers);
-        assert_eq!(s.default, pick());
+        assert!(!s.auto());
+        s.default = Some(Choice {
+            server: URL.into(),
+            model: "m".into(),
+        });
+        assert!(!s.automation && !s.helpers, "a default is no Auto");
+        s.set_auto(true);
+        assert!(s.automation && s.helpers && s.auto());
+        // As an older Horadric and the other readers of the file see it.
+        let back = parse(&to_text(&s)).unwrap();
+        assert!(back.automation && back.helpers && back.helpers_decided);
+        s.set_auto(false);
+        assert!(!s.automation && !s.helpers);
+        let one = parse(r#"{"helpers":true}"#).unwrap();
+        assert!(one.helpers && !one.auto());
     }
 
     #[test]
