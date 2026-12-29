@@ -241,6 +241,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
 /// How long a local model gets to read a failure, in all. The command's
 /// caller waits for it, so it is short.
+#[cfg(not(target_os = "linux"))]
 const READING_LONGEST: Duration = Duration::from_secs(20);
 
 /// What a local model makes of a failed command's output, when one is up
