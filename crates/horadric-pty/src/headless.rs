@@ -43,10 +43,14 @@ pub const FLAGS: &[&str] = &[
 
 /// Taken out of the environment: the API key variables would bill the API
 /// instead of the human's subscription, and the rest name a parent Claude
-/// session the new one is not part of.
+/// session the new one is not part of. The base address goes with the
+/// token it belongs to: left behind alone, Claude Code would send the
+/// subscription login to that gateway. A local session sets its own
+/// address after these are removed.
 pub const ENV_REMOVE: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_SESSION_ID",
@@ -488,6 +492,13 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gateways_address_goes_with_its_token() {
+        let goes = |name: &str| ENV_REMOVE.contains(&name);
+        assert!(goes("ANTHROPIC_AUTH_TOKEN") && goes("ANTHROPIC_API_KEY"));
+        assert!(goes("ANTHROPIC_BASE_URL"));
+    }
 
     #[test]
     fn flags_take_their_values_after_an_equals_sign() {
