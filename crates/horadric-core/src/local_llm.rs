@@ -4,8 +4,6 @@
 //! it from its environment alone, so a session needs no flag, and its
 //! hooks and MCP servers run in the client as before.
 
-use serde::{Deserialize, Serialize};
-
 use crate::usage::Defaults;
 
 /// Where it is kept, in Horadric's state folder.
@@ -19,129 +17,71 @@ pub const MODEL_PATHS: [&str; 2] = ["/api/tags", "/v1/models"];
 /// The path Claude Code sends every turn to.
 pub const MESSAGES_PATH: &str = "/v1/messages";
 
-/// What the test posts there: no model and no `max_tokens`, so a server
-/// that speaks the API refuses it at once, without loading a model to
-/// answer, and the refusal shows it is there.
-pub const MESSAGES_PROBE: &str = "{}";
-
 /// The token sent when the server asks for none. Claude Code will not
 /// start without one, and a server that checks none takes any.
 pub const NO_TOKEN: &str = "local";
 
-/// The kinds of server the guide knows, each with where it usually is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Preset {
-    /// LM Studio's server on this PC, on the port this machine's copy
-    /// was set to (LM Studio's own default is 1234).
-    LmStudio,
-    Ollama,
-    /// Any other address, typed whole.
-    Custom,
+/// Where a server says what context its loaded models run with: Ollama's
+/// running models, then LM Studio's richer list. Both only read, so
+/// asking loads no model.
+pub const CONTEXT_PATHS: [&str; 2] = ["/api/ps", "/api/v0/models"];
+
+/// The smallest window `CLAUDE_CODE_AUTO_COMPACT_WINDOW` takes as given:
+/// Claude Code raises a smaller one to this.
+pub const AUTO_COMPACT_MIN: u64 = 100_000;
+
+/// Where each kind of server usually is on this PC, for a look that finds
+/// them without the human typing an address.
+pub const OLLAMA: &str = "http://localhost:11434";
+pub const LM_STUDIO: &str = "http://localhost:1234";
+/// llama.cpp's own server, then the port its router mode uses.
+pub const LLAMA_CPP: [&str; 2] = ["http://localhost:8080", "http://localhost:9931"];
+
+/// What a quest's run on `model` is recorded as launched on, and its
+/// `Outcome:` line says: no Claude model, so Warriv leaves it out of what
+/// it learns of each. One word, as that line reads it.
+pub fn launch_name(model: &str) -> String {
+    format!("local:{}", model.replace([' ', ','], "_"))
 }
 
-impl Preset {
-    pub const ALL: [Preset; 3] = [Preset::LmStudio, Preset::Ollama, Preset::Custom];
-
-    /// The port a bare host gets. None leaves it to the scheme.
-    pub fn port(self) -> Option<u16> {
-        match self {
-            Preset::LmStudio => Some(1235),
-            Preset::Ollama => Some(11434),
-            Preset::Custom => None,
+/// What a Claude Code session starts with to use `model` on the server at
+/// `url`. Every model alias points at the one model, so background work
+/// (titles, summaries, subagents on Haiku) stays on the server instead of
+/// reaching for Anthropic. The experimental betas are off because a server
+/// that does not know a beta field answers 400, and the nonessential
+/// traffic is off because it goes to Anthropic. An empty API key
+/// hides one from the user's own environment, which would win.
+///
+/// A known context sets the window Claude Code assumes for the model,
+/// which it compacts at, whatever its size. The auto-compact window is
+/// set too where it can be, at 100k or more, so a window saved with
+/// `/autocompact` cannot outgrow the server.
+pub fn env(
+    url: &str,
+    model: &str,
+    context: Option<u64>,
+    token: Option<&str>,
+) -> Vec<(String, String)> {
+    let token = token.map(str::trim).filter(|t| !t.is_empty());
+    let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+    let mut env = vec![
+        pair("ANTHROPIC_BASE_URL", url),
+        pair("ANTHROPIC_AUTH_TOKEN", token.unwrap_or(NO_TOKEN)),
+        pair("ANTHROPIC_API_KEY", ""),
+        pair("ANTHROPIC_MODEL", model),
+    ];
+    for alias in ["OPUS", "SONNET", "HAIKU"] {
+        env.push(pair(&format!("ANTHROPIC_DEFAULT_{alias}_MODEL"), model));
+    }
+    env.push(pair("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1"));
+    env.push(pair("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"));
+    if let Some(n) = context {
+        env.push(pair("CLAUDE_CODE_MAX_CONTEXT_TOKENS", &n.to_string()));
+        if n >= AUTO_COMPACT_MIN {
+            env.push(pair("CLAUDE_CODE_AUTO_COMPACT_WINDOW", &n.to_string()));
         }
     }
-
-    /// What the address field starts with.
-    pub fn address(self) -> &'static str {
-        match self {
-            Preset::LmStudio => "localhost:1235",
-            Preset::Ollama => "localhost:11434",
-            Preset::Custom => "",
-        }
-    }
-
-    /// The button that picks it.
-    pub fn button(self) -> &'static str {
-        match self {
-            Preset::LmStudio => "LM Studio",
-            Preset::Ollama => "Ollama",
-            Preset::Custom => "Other",
-        }
-    }
-
-    /// Which a kept address most likely came from, so changing it starts
-    /// on the same button. With none kept, LM Studio on this PC, the one
-    /// that needs nothing set up on another machine.
-    pub fn of(url: &str) -> Preset {
-        let host = host_of(url);
-        if url.is_empty() {
-            Preset::LmStudio
-        } else if host.ends_with(":11434") {
-            Preset::Ollama
-        } else if host == Preset::LmStudio.address() || host == "127.0.0.1:1235" {
-            Preset::LmStudio
-        } else {
-            Preset::Custom
-        }
-    }
-}
-
-/// The server and model, and whether sessions use them. Turned off, both
-/// are kept, so going back to the local model is one click.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LocalLlm {
-    #[serde(default)]
-    pub enabled: bool,
-    /// Normalised by [`normalize`]: scheme, host and port, no slash after.
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub model: String,
-}
-
-impl LocalLlm {
-    /// Whether sessions start on it: on, with somewhere to go and
-    /// something to ask for.
-    pub fn active(&self) -> bool {
-        self.enabled && self.saved()
-    }
-
-    /// Whether a server and model are kept, on or off.
-    pub fn saved(&self) -> bool {
-        !self.url.is_empty() && !self.model.is_empty()
-    }
-
-    /// "qwen3.5:9b @ 192.168.1.104:11434", as the Account menu shows it.
-    pub fn label(&self) -> String {
-        format!("{} @ {}", self.model, host_of(&self.url))
-    }
-
-    /// What a Claude Code session starts with to use it. Every model alias
-    /// points at the one model, so background work (titles, summaries,
-    /// subagents on Haiku) stays on the server instead of reaching for
-    /// Anthropic. The experimental betas are off because a server that
-    /// does not know a beta field answers 400, and the nonessential
-    /// traffic is off because it goes to Anthropic. An empty API key
-    /// hides one from the user's own environment, which would win.
-    pub fn env(&self, token: Option<&str>) -> Vec<(String, String)> {
-        let token = token.map(str::trim).filter(|t| !t.is_empty());
-        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
-        let mut env = vec![
-            pair("ANTHROPIC_BASE_URL", &self.url),
-            pair("ANTHROPIC_AUTH_TOKEN", token.unwrap_or(NO_TOKEN)),
-            pair("ANTHROPIC_API_KEY", ""),
-            pair("ANTHROPIC_MODEL", &self.model),
-        ];
-        for alias in ["OPUS", "SONNET", "HAIKU"] {
-            env.push(pair(
-                &format!("ANTHROPIC_DEFAULT_{alias}_MODEL"),
-                &self.model,
-            ));
-        }
-        env.push(pair("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1"));
-        env.push(pair("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"));
-        env
-    }
+    env
 }
 
 /// The usage window's defaults for a session on the local model: its
@@ -155,8 +95,7 @@ pub fn without_models(d: &Defaults) -> Defaults {
     }
 }
 
-/// The server's address from what was typed: a bare host gets the
-/// preset's port, no scheme means `http`, and a path copied from a docs
+/// The server's address from what was typed: a bare host gets `port`, no scheme means `http`, and a path copied from a docs
 /// page (`/v1`, `/v1/messages`) is dropped, since Claude Code adds its
 /// own. Why not, when it cannot be an address.
 pub fn normalize(typed: &str, port: Option<u16>) -> Result<String, String> {
@@ -170,7 +109,11 @@ pub fn normalize(typed: &str, port: Option<u16>) -> Result<String, String> {
         Some((s, _)) => return Err(format!("{s}:// is not http or https.")),
         None => ("http", typed),
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
     if authority.contains('@') {
         return Err("Put the token in its own field, not in the address.".into());
     }
@@ -196,10 +139,24 @@ pub fn normalize(typed: &str, port: Option<u16>) -> Result<String, String> {
         return Err(format!("{typed} names no host."));
     }
     let host = host.to_ascii_lowercase();
+    let base = base_path(path);
     Ok(match given.or(port) {
-        Some(p) => format!("{scheme}://{host}:{p}"),
-        None => format!("{scheme}://{host}"),
+        Some(p) => format!("{scheme}://{host}:{p}{base}"),
+        None => format!("{scheme}://{host}{base}"),
     })
+}
+
+/// The path a server sits under, behind a proxy say, with what Claude Code
+/// adds itself taken off the end: `/v1` or `/v1/messages`, copied with
+/// the address. No slash at the end, so paths join on.
+fn base_path(path: &str) -> &str {
+    let path = path.trim_end_matches('/');
+    let lower = path.to_ascii_lowercase();
+    let cut = ["/v1/messages", "/v1"]
+        .iter()
+        .find(|end| lower.ends_with(*end))
+        .map_or(0, |end| end.len());
+    path[..path.len() - cut].trim_end_matches('/')
 }
 
 /// The host and port of a normalised address, for a label.
@@ -285,153 +242,37 @@ fn detail_of(m: &serde_json::Value) -> String {
     }
 }
 
-/// What one request of the test came to: the status and body, or why it
-/// never answered.
-pub type Reply = Result<(u32, Vec<u8>), String>;
-
-/// Whether the server answers the Anthropic Messages API Claude Code
-/// speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Messages {
-    /// It refused the empty request the way Anthropic's API does.
-    Native,
-    /// It has no such path: an OpenAI compatible server only.
-    Missing,
-    /// Something answered there, but not as the API does.
-    Unclear,
-}
-
-/// What a test that reached a model server found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Found {
-    /// The models to pick from, embedding ones left out.
-    pub models: Vec<Model>,
-    /// How many embedding models were left out.
-    pub hidden: usize,
-    pub messages: Messages,
-}
-
-/// How the server took the empty request to [`MESSAGES_PATH`]. A 4xx in
-/// Anthropic's error shape means the path is there and only the request
-/// was wrong, which it was on purpose.
-pub fn messages_of(reply: &Reply) -> Messages {
-    let Ok((status, body)) = reply else {
-        return Messages::Unclear;
+/// The context each loaded model runs with, from Ollama's `/api/ps`
+/// (`context_length`) or LM Studio's `/api/v0/models`
+/// (`loaded_context_length` of a loaded model). Not the largest context
+/// a model was trained for, which both also report: a server runs it with
+/// less, and that is the limit a session meets.
+pub fn parse_contexts(body: &[u8]) -> Vec<(String, u64)> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
     };
-    if *status == 404 || *status == 405 {
-        return Messages::Missing;
-    }
-    let shaped = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .is_some_and(|v| {
-            v.get("type").and_then(|t| t.as_str()) == Some("error") && v.get("error").is_some()
-        });
-    match (*status, shaped) {
-        (200..=299, _) => Messages::Native,
-        (400..=499, true) => Messages::Native,
-        _ => Messages::Unclear,
-    }
-}
-
-/// What the test came to: the models found and whether the server speaks
-/// Claude Code's API, or why it cannot be used with what to do. `lists`
-/// are the replies to [`MODEL_PATHS`] tried, in order, the first that
-/// lists models winning; `messages` the reply from [`MESSAGES_PATH`],
-/// None when the server was never reached.
-pub fn verdict(url: &str, lists: &[Reply], messages: Option<&Reply>) -> Result<Found, String> {
-    let host = host_of(url);
-    let listed = lists
-        .iter()
-        .flatten()
-        .filter(|(s, _)| *s == 200)
-        .find_map(|(_, b)| parse_models(b));
-    let refused = lists
-        .iter()
-        .chain(messages)
-        .flatten()
-        .map(|(s, _)| *s)
-        .find(|s| *s == 401 || *s == 403);
-    if let Some(status) = refused {
-        return Err(format!(
-            "{host} refused the token ({status}). Check the token, or leave it \
-             empty if the server asks for none."
-        ));
-    }
-    let Some(all) = listed else {
-        if lists.iter().chain(messages).any(|r| r.is_ok()) {
-            return Err(format!(
-                "Something answers at {host}, but not with a model list, so it is \
-                 not an LM Studio or Ollama server. Check the port: LM Studio's is \
-                 set in its Developer tab, Ollama uses 11434."
-            ));
+    let ollama = v.get("models").and_then(|m| m.as_array());
+    let lm_studio = v.get("data").and_then(|m| m.as_array());
+    let mut found = Vec::new();
+    for m in ollama.into_iter().flatten() {
+        let name = m.get("name").or_else(|| m.get("model"));
+        let n = m.get("context_length").and_then(|n| n.as_u64());
+        if let (Some(name), Some(n)) = (name.and_then(|x| x.as_str()), n) {
+            found.push((name.to_string(), n));
         }
-        let why = lists
-            .iter()
-            .find_map(|r| r.as_ref().err())
-            .map_or(String::new(), |e| format!(" ({e})"));
-        return Err(format!(
-            "Nothing answers at {host}{why}. Is the server running? In LM Studio, \
-             start it in the Developer tab. A server on another PC must listen on \
-             the network, not only on its own machine (Ollama needs \
-             OLLAMA_HOST=0.0.0.0, LM Studio \"Serve on Local Network\"), and that \
-             PC's firewall must let the port in."
-        ));
-    };
-    let hidden = all.iter().filter(|m| m.embedding).count();
-    let models: Vec<Model> = all.into_iter().filter(|m| !m.embedding).collect();
-    if models.is_empty() {
-        let only = match hidden {
-            0 => "no models".to_string(),
-            _ => "only embedding models".to_string(),
-        };
-        return Err(format!(
-            "{host} answered, but has {only}. Download a chat model first (in \
-             LM Studio's Discover tab, or `ollama pull qwen3.5:9b`), then test again."
-        ));
     }
-    Ok(Found {
-        models,
-        hidden,
-        messages: messages.map_or(Messages::Unclear, messages_of),
-    })
-}
-
-/// What to tell the human when the server lists models but may not speak
-/// Claude Code's API. None when it does.
-pub fn messages_warning(host: &str, m: Messages) -> Option<String> {
-    match m {
-        Messages::Native => None,
-        Messages::Missing => Some(format!(
-            "{host} lists models but has no {MESSAGES_PATH}: it only speaks the \
-             OpenAI API, and Claude Code needs Anthropic's. Update the server \
-             (Ollama 0.14 or later, LM Studio 0.4 or later), or put a proxy \
-             such as LiteLLM in front of it."
-        )),
-        Messages::Unclear => Some(format!(
-            "{host} lists models, but its {MESSAGES_PATH} did not answer the way \
-             Anthropic's API does, so Claude Code may not work with it."
-        )),
+    for m in lm_studio.into_iter().flatten() {
+        if m.get("state").and_then(|s| s.as_str()) != Some("loaded") {
+            continue;
+        }
+        let name = m.get("id").and_then(|x| x.as_str());
+        let n = m.get("loaded_context_length").and_then(|n| n.as_u64());
+        if let (Some(name), Some(n)) = (name, n) {
+            found.push((name.to_string(), n));
+        }
     }
-}
-
-/// The models whose name holds `typed`, ignoring case, at most `most`.
-pub fn matching<'a>(models: &'a [Model], typed: &str, most: usize) -> Vec<&'a Model> {
-    let typed = typed.trim().to_lowercase();
-    models
-        .iter()
-        .filter(|m| m.name.to_lowercase().contains(&typed))
-        .take(most)
-        .collect()
-}
-
-/// Parses what [`FILE`] holds. A broken file is no local model rather
-/// than an error: Claude is what sessions fall back on.
-pub fn parse(text: &str) -> LocalLlm {
-    serde_json::from_str(text).unwrap_or_default()
-}
-
-pub fn to_text(l: &LocalLlm) -> String {
-    serde_json::to_string_pretty(l).unwrap_or_default()
+    found.retain(|(_, n)| *n > 0);
+    found
 }
 
 #[cfg(test)]
@@ -439,17 +280,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_bare_host_gets_the_presets_port_and_http() {
+    fn a_bare_host_gets_the_port_asked_for_and_http() {
         assert_eq!(
-            normalize("192.168.1.104", Preset::Ollama.port()).unwrap(),
+            normalize("192.168.1.104", Some(11434)).unwrap(),
             "http://192.168.1.104:11434"
         );
         assert_eq!(
-            normalize(" LocalHost ", Preset::LmStudio.port()).unwrap(),
-            "http://localhost:1235"
+            normalize(" LocalHost ", Some(1234)).unwrap(),
+            "http://localhost:1234"
         );
         assert_eq!(
-            normalize("gpu-box", Preset::Custom.port()).unwrap(),
+            normalize("gpu-box", None).unwrap(),
             "http://gpu-box"
         );
     }
@@ -467,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copied_path_is_dropped() {
+    fn what_claude_code_adds_is_dropped_from_a_copied_path() {
         assert_eq!(
             normalize("http://10.0.0.5:8080/v1/messages", None).unwrap(),
             "http://10.0.0.5:8080"
@@ -475,6 +316,30 @@ mod tests {
         assert_eq!(
             normalize("localhost:1235/v1", None).unwrap(),
             "http://localhost:1235"
+        );
+        assert_eq!(
+            normalize("localhost:1235/V1/", None).unwrap(),
+            "http://localhost:1235"
+        );
+    }
+
+    #[test]
+    fn a_base_path_is_kept() {
+        assert_eq!(
+            normalize("https://gw.lan/llm/anthropic", None).unwrap(),
+            "https://gw.lan/llm/anthropic"
+        );
+        assert_eq!(
+            normalize("https://gw.lan/llm/anthropic/v1/messages", None).unwrap(),
+            "https://gw.lan/llm/anthropic"
+        );
+        assert_eq!(
+            normalize("gw:8000/proxy/v1/?beta=true", None).unwrap(),
+            "http://gw:8000/proxy"
+        );
+        assert_eq!(
+            normalize("gw:8000/api/v10", None).unwrap(),
+            "http://gw:8000/api/v10"
         );
     }
 
@@ -510,21 +375,6 @@ mod tests {
     fn the_host_is_the_address_without_its_scheme() {
         assert_eq!(host_of("http://gpu:8000"), "gpu:8000");
         assert_eq!(host_of("gpu:8000"), "gpu:8000");
-    }
-
-    #[test]
-    fn a_kept_address_finds_its_preset() {
-        assert_eq!(Preset::of("http://localhost:1235"), Preset::LmStudio);
-        assert_eq!(Preset::of("http://192.168.1.104:11434"), Preset::Ollama);
-        assert_eq!(Preset::of("http://gpu:8000"), Preset::Custom);
-        assert_eq!(Preset::of(""), Preset::LmStudio);
-        for p in Preset::ALL {
-            assert!(!p.button().is_empty());
-            if p != Preset::Custom {
-                let url = normalize(p.address(), p.port()).unwrap();
-                assert_eq!(Preset::of(&url), p);
-            }
-        }
     }
 
     /// Ollama 0.34's `/api/tags`, cut down.
@@ -580,142 +430,94 @@ mod tests {
         assert_eq!(parse_models(br#"{"models":[]}"#), Some(vec![]));
     }
 
-    fn ok(status: u32, body: &str) -> Reply {
-        Ok((status, body.as_bytes().to_vec()))
+    #[test]
+    fn ollamas_running_models_give_their_context() {
+        let ps = br#"{"models":[{"name":"qwen3.5:9b","model":"qwen3.5:9b","size":6014380276,"context_length":16384}]}"#;
+        assert_eq!(parse_contexts(ps), [("qwen3.5:9b".to_string(), 16384)]);
+        assert!(parse_contexts(br#"{"models":[]}"#).is_empty());
     }
 
-    const ANTHROPIC_400: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"model is required"}}"#;
-
     #[test]
-    fn an_anthropic_shaped_refusal_means_the_api_is_there() {
-        assert_eq!(messages_of(&ok(400, ANTHROPIC_400)), Messages::Native);
+    fn lm_studio_gives_the_loaded_context_not_the_trained_one() {
+        let list = br#"{"data":[
+            {"id":"meta/muse-glimmer-1.5","state":"loaded","max_context_length":1048576,"loaded_context_length":131072},
+            {"id":"text-embedding-nomic-embed-text-v1.5","state":"not-loaded","max_context_length":2048}
+        ],"object":"list"}"#;
         assert_eq!(
-            messages_of(&ok(404, "404 page not found")),
-            Messages::Missing
+            parse_contexts(list),
+            [("meta/muse-glimmer-1.5".to_string(), 131_072)]
         );
-        assert_eq!(messages_of(&ok(405, "")), Messages::Missing);
-        assert_eq!(
-            messages_of(&ok(
-                400,
-                r#"{"error":{"message":"bad","type":"invalid_request_error"}}"#
-            )),
-            Messages::Unclear
-        );
-        assert_eq!(messages_of(&ok(500, ANTHROPIC_400)), Messages::Unclear);
-        assert_eq!(messages_of(&Err("timed out".into())), Messages::Unclear);
     }
 
     #[test]
-    fn lm_studio_is_found_through_its_second_list() {
-        let lists = [
-            ok(
-                200,
-                r#"{"error":"Unexpected endpoint or method. (GET /api/tags)"}"#,
-            ),
-            ok(200, LM_STUDIO_MODELS),
-        ];
-        let found = verdict(
-            "http://localhost:1235",
-            &lists,
-            Some(&ok(400, ANTHROPIC_400)),
-        )
-        .unwrap();
-        assert_eq!(found.models.len(), 1);
-        assert_eq!(found.models[0].name, "meta/muse-glimmer-1.5");
-        assert_eq!(found.hidden, 1);
-        assert_eq!(found.messages, Messages::Native);
+    fn a_reply_without_contexts_gives_none() {
+        for body in [
+            &b"not json"[..],
+            b"{}",
+            br#"{"error":"not found"}"#,
+            br#"{"data":[{"id":"m"}]}"#,
+        ] {
+            assert!(parse_contexts(body).is_empty());
+        }
     }
+
+    const URL: &str = "http://localhost:1235";
+    const MODEL: &str = "meta/muse-glimmer-1.5";
 
     #[test]
-    fn ollama_is_found_through_its_own_list() {
-        let found = verdict(
-            "http://192.168.1.104:11434",
-            &[ok(200, OLLAMA_TAGS)],
-            Some(&ok(400, ANTHROPIC_400)),
-        )
-        .unwrap();
-        assert_eq!(found.models.len(), 2);
-        assert_eq!(found.hidden, 1);
-    }
-
-    #[test]
-    fn an_openai_only_server_is_found_but_warned_about() {
-        let found = verdict(
-            "http://h:8000",
-            &[ok(404, ""), ok(200, r#"{"data":[{"id":"m"}]}"#)],
-            Some(&ok(404, "")),
-        )
-        .unwrap();
-        assert_eq!(found.messages, Messages::Missing);
-        let w = messages_warning("h:8000", found.messages).unwrap();
-        assert!(w.contains("OpenAI"), "{w}");
-        assert!(messages_warning("h", Messages::Unclear).is_some());
-        assert!(messages_warning("h", Messages::Native).is_none());
-    }
-
-    #[test]
-    fn an_empty_list_says_to_download_a_model() {
-        let why = verdict("http://h:11434", &[ok(200, r#"{"models":[]}"#)], None).unwrap_err();
-        assert!(why.contains("has no models"), "{why}");
-        let embed = r#"{"data":[{"id":"text-embedding-x"}]}"#;
-        let why = verdict("http://h:1", &[ok(200, embed)], None).unwrap_err();
-        assert!(why.contains("only embedding models"), "{why}");
-    }
-
-    #[test]
-    fn a_refused_token_says_so() {
-        let why = verdict("http://h:8000", &[ok(401, ""), ok(401, "")], None).unwrap_err();
-        assert!(why.contains("refused the token (401)"), "{why}");
-        let why = verdict(
-            "http://h:8000",
-            &[ok(200, LM_STUDIO_MODELS)],
-            Some(&ok(403, "")),
-        )
-        .unwrap_err();
-        assert!(why.contains("token"), "{why}");
-    }
-
-    #[test]
-    fn something_else_on_the_port_is_not_a_model_server() {
-        let why = verdict("http://h:80", &[ok(404, ""), ok(200, "<html>")], None).unwrap_err();
-        assert!(why.contains("not with a model list"), "{why}");
-    }
-
-    #[test]
-    fn nothing_answering_says_how_to_reach_the_server() {
-        let lists = [Err("cannot connect".to_string())];
-        let why = verdict("http://h:11434", &lists, None).unwrap_err();
-        assert!(
-            why.contains("Nothing answers at h:11434 (cannot connect)"),
-            "{why}"
-        );
-        assert!(why.contains("OLLAMA_HOST"), "{why}");
-    }
-
-    #[test]
-    fn typing_narrows_the_models() {
-        let m = parse_models(OLLAMA_TAGS.as_bytes()).unwrap();
-        let names = |t: &str, n| -> Vec<String> {
-            matching(&m, t, n).iter().map(|m| m.name.clone()).collect()
-        };
-        assert_eq!(names("LLAMA", 6), ["hf.co/acon96/Home-Llama-3.2-3B:q8_0"]);
-        assert_eq!(names("", 2).len(), 2);
-        assert!(names("gpt", 6).is_empty());
-    }
-
-    fn on() -> LocalLlm {
-        LocalLlm {
-            enabled: true,
-            url: "http://localhost:1235".into(),
-            model: "meta/muse-glimmer-1.5".into(),
+    fn the_usual_addresses_are_already_normalised() {
+        for url in [OLLAMA, LM_STUDIO, LLAMA_CPP[0], LLAMA_CPP[1]] {
+            assert_eq!(normalize(url, None).unwrap(), url);
         }
     }
 
     #[test]
+    fn a_local_run_is_recorded_apart_from_claudes_models() {
+        assert_eq!(launch_name("qwen3.5:9b"), "local:qwen3.5:9b");
+        assert_eq!(launch_name("my model, v2"), "local:my_model__v2");
+        let run = crate::escalate::Run {
+            model: launch_name("qwen3.5:9b"),
+            escalated: false,
+            minutes: Some(3),
+            ending: crate::escalate::Ending::Blocked,
+            tokens: None,
+        };
+        let back = crate::escalate::Run::read(&run.line()).unwrap();
+        assert_eq!(back.model, "local:qwen3.5:9b");
+    }
+
+    #[test]
+    fn a_known_context_sets_the_window_and_compaction_where_allowed() {
+        let get = |context: Option<u64>, k: &str| {
+            env(URL, MODEL, context, None)
+                .into_iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v)
+        };
+        let big = Some(131_072);
+        assert_eq!(
+            get(big, "CLAUDE_CODE_MAX_CONTEXT_TOKENS").as_deref(),
+            Some("131072")
+        );
+        assert_eq!(
+            get(big, "CLAUDE_CODE_AUTO_COMPACT_WINDOW").as_deref(),
+            Some("131072")
+        );
+        let small = Some(65_536);
+        assert_eq!(
+            get(small, "CLAUDE_CODE_MAX_CONTEXT_TOKENS").as_deref(),
+            Some("65536")
+        );
+        assert_eq!(get(small, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"), None);
+        assert_eq!(get(None, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"), None);
+        assert_eq!(get(None, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"), None);
+    }
+
+    #[test]
     fn the_env_points_claude_code_and_every_alias_at_the_server() {
-        let env = on().env(Some(" secret "));
+        let env = env(URL, MODEL, None, Some(" secret "));
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-        assert_eq!(get("ANTHROPIC_BASE_URL"), Some("http://localhost:1235"));
+        assert_eq!(get("ANTHROPIC_BASE_URL"), Some(URL));
         assert_eq!(get("ANTHROPIC_AUTH_TOKEN"), Some("secret"));
         assert_eq!(get("ANTHROPIC_API_KEY"), Some(""));
         for k in [
@@ -724,7 +526,7 @@ mod tests {
             "ANTHROPIC_DEFAULT_SONNET_MODEL",
             "ANTHROPIC_DEFAULT_HAIKU_MODEL",
         ] {
-            assert_eq!(get(k), Some("meta/muse-glimmer-1.5"), "{k}");
+            assert_eq!(get(k), Some(MODEL), "{k}");
         }
         assert_eq!(get("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"), Some("1"));
         assert_eq!(get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"), Some("1"));
@@ -733,42 +535,16 @@ mod tests {
 
     #[test]
     fn a_name_with_slashes_and_colons_goes_through_as_it_is() {
-        let l = LocalLlm {
-            model: "hf.co/acon96/Home-Llama-3.2-3B:q8_0".into(),
-            ..on()
-        };
-        assert!(l.env(None).contains(&(
-            "ANTHROPIC_MODEL".into(),
-            "hf.co/acon96/Home-Llama-3.2-3B:q8_0".into()
-        )));
-        assert_eq!(
-            l.label(),
-            "hf.co/acon96/Home-Llama-3.2-3B:q8_0 @ localhost:1235"
-        );
+        let name = "hf.co/acon96/Home-Llama-3.2-3B:q8_0";
+        assert!(env(URL, name, None, None).contains(&("ANTHROPIC_MODEL".into(), name.into())));
     }
 
     #[test]
     fn no_token_sends_a_placeholder() {
         for token in [None, Some(""), Some("  ")] {
-            let env = on().env(token);
+            let env = env(URL, MODEL, None, token);
             assert!(env.contains(&("ANTHROPIC_AUTH_TOKEN".into(), NO_TOKEN.into())));
         }
-    }
-
-    #[test]
-    fn it_is_active_only_when_on_and_complete() {
-        assert!(on().active());
-        let off = LocalLlm {
-            enabled: false,
-            ..on()
-        };
-        assert!(!off.active());
-        assert!(off.saved());
-        assert!(!LocalLlm {
-            model: String::new(),
-            ..on()
-        }
-        .active());
     }
 
     #[test]
@@ -787,12 +563,5 @@ mod tests {
         assert_eq!(kept.permission_mode.as_deref(), Some("plan"));
         assert!(kept.flags(&[]).iter().all(|f| f != "--model"));
         assert!(kept.env().is_empty());
-    }
-
-    #[test]
-    fn the_file_round_trips_and_a_broken_one_is_off() {
-        assert_eq!(parse(&to_text(&on())), on());
-        assert_eq!(parse("not json"), LocalLlm::default());
-        assert_eq!(parse("{}"), LocalLlm::default());
     }
 }
