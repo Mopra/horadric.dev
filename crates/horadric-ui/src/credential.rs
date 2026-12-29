@@ -4,7 +4,7 @@
 //! and every other secret Horadric keeps goes through [`write`].
 
 use windows::core::{HRESULT, HSTRING, PWSTR};
-use windows::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, FILETIME};
+use windows::Win32::Foundation::{ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, FILETIME};
 use windows::Win32::Security::Credentials::{
     CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_FLAGS,
     CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
@@ -12,9 +12,20 @@ use windows::Win32::Security::Credentials::{
 
 /// The user name and secret stored under `target`, if any.
 pub fn read(target: &str) -> Option<(String, Vec<u8>)> {
+    read_or_why(target).ok().flatten()
+}
+
+/// [`read`], telling a secret that is not there (None) from one that is
+/// there but cannot be read, with why.
+pub fn read_or_why(target: &str) -> Result<Option<(String, Vec<u8>)>, String> {
     unsafe {
         let mut found: *mut CREDENTIALW = std::ptr::null_mut();
-        CredReadW(&HSTRING::from(target), CRED_TYPE_GENERIC, None, &mut found).ok()?;
+        if let Err(e) = CredReadW(&HSTRING::from(target), CRED_TYPE_GENERIC, None, &mut found) {
+            return match e.code() == ERROR_NOT_FOUND.to_hresult() {
+                true => Ok(None),
+                false => Err(format!("cannot read {target} from Credential Manager: {e}")),
+            };
+        }
         let c = &*found;
         let user = if c.UserName.is_null() {
             String::new()
@@ -27,7 +38,7 @@ pub fn read(target: &str) -> Option<(String, Vec<u8>)> {
             std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
         };
         CredFree(found as *const _);
-        Some((user, secret))
+        Ok(Some((user, secret)))
     }
 }
 

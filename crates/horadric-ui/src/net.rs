@@ -46,7 +46,7 @@ pub fn get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
 /// [`get`], telling `got` how many bytes have come so far as they come,
 /// for a download the human waits on.
 pub fn get_counting(url: &str, limit: usize, got: &dyn Fn(usize)) -> Result<Vec<u8>, String> {
-    let answer = exchange("GET", url, &[], &[], limit, got)?;
+    let answer = exchange("GET", url, &[], &[], limit, got, MINUTE_MS, Redirects::Follow)?;
     if answer.status != 200 {
         return Err(format!("{url} answered {}", answer.status));
     }
@@ -72,9 +72,46 @@ pub fn request(
     body: &[u8],
     limit: usize,
 ) -> Result<Answer, String> {
-    exchange(method, url, headers, body, limit, &|_| {})
+    exchange(
+        method,
+        url,
+        headers,
+        body,
+        limit,
+        &|_| {},
+        MINUTE_MS,
+        Redirects::Follow,
+    )
 }
 
+/// How long a slow server may take over each step before it is given up.
+const MINUTE_MS: i32 = 60_000;
+
+/// Whether a GET goes where a redirect sends it. Nothing else ever does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Redirects {
+    Follow,
+    /// For a request that carries a token: a redirect would hand it to
+    /// whatever host the answer names.
+    Refuse,
+}
+
+/// [`request`], giving up after `ms` milliseconds at each step: a look at
+/// a server on this PC or the local network should not keep anyone
+/// waiting as long as a download may.
+pub fn request_within(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    limit: usize,
+    ms: i32,
+    redirects: Redirects,
+) -> Result<Answer, String> {
+    exchange(method, url, headers, body, limit, &|_| {}, ms, redirects)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn exchange(
     method: &str,
     url: &str,
@@ -82,6 +119,8 @@ fn exchange(
     body: &[u8],
     limit: usize,
     got: &dyn Fn(usize),
+    ms: i32,
+    redirects: Redirects,
 ) -> Result<Answer, String> {
     let parts = split_url(url).ok_or_else(|| format!("`{url}` is not an http or https URL"))?;
     let agent = format!("Horadric/{}", env!("CARGO_PKG_VERSION"));
@@ -102,7 +141,7 @@ fn exchange(
             ),
             "WinHttpOpen",
         )?;
-        WinHttpSetTimeouts(session.0, 10_000, 10_000, 60_000, 60_000)
+        WinHttpSetTimeouts(session.0, ms.min(10_000), ms.min(10_000), ms, ms)
             .map_err(|e| format!("WinHttpSetTimeouts: {e}"))?;
         let connection = Handle::new(
             WinHttpConnect(
@@ -130,7 +169,7 @@ fn exchange(
             ),
             "WinHttpOpenRequest",
         )?;
-        if method != "GET" {
+        if method != "GET" || redirects == Redirects::Refuse {
             let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
             WinHttpSetOption(
                 Some(request.0),
