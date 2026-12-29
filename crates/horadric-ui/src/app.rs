@@ -2394,6 +2394,9 @@ fn tile_menu(id: &str) {
         return;
     }
     if let Some(i) = picked {
+        if !handing::confirm_local(id, i) {
+            return;
+        }
         if with_app(|app| app.handoff_picked(id, i)) == Some(true) {
             return;
         }

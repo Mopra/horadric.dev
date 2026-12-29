@@ -113,6 +113,67 @@ struct State {
     /// Brothers' sessions this PC asked their owner to hand on, by the
     /// tile's id here, to say why when the owner refuses.
     asked: HashMap<String, String>,
+    /// Sessions on a model server the human said may go on on Claude on
+    /// another machine, see [`LOCAL_STAYS`].
+    local_ok: HashSet<String>,
+}
+
+/// Why a session on a model server is not handed off unasked: the model
+/// server is not on the other machine, so it goes on on Claude there,
+/// and the whole conversation is sent to Anthropic. Only the human's yes
+/// at its tile lets it go.
+const LOCAL_STAYS: &str = "it runs on a local model, and on the other machine it would go on on \
+                           Claude, which sends the conversation to Anthropic. Hand it off from \
+                           its tile's menu on its own PC to allow that";
+
+/// The question before a session on a model server is handed to `to`.
+fn local_leaves_text(to: &str) -> String {
+    format!(
+        "This session runs on a local model, and nothing of its conversation has left your \
+         network. {to} does not have that model server, so the session goes on on Claude \
+         there, which sends all of the conversation to Anthropic: every message, and every \
+         file and command output in it."
+    )
+}
+
+/// What the toast says once leaving is over: `stuck` sessions failed to
+/// go, and `local` ones stayed because nobody said they may leave their
+/// model server.
+fn left_text(stuck: usize, local: usize) -> String {
+    let mut text = match stuck {
+        0 if local == 0 => return "Every session has gone. This PC can be shut down.".to_string(),
+        0 => String::new(),
+        n => format!("{n} could not be handed off and stayed here. "),
+    };
+    if local > 0 {
+        text.push_str(&format!(
+            "{local} on a local model stayed here: elsewhere they would go on on Claude. Hand \
+             one off from its tile's menu to allow that."
+        ));
+    }
+    text.trim_end().to_string()
+}
+
+/// Asks whether session `id`, picked to be handed off in its tile's menu,
+/// may go on on Claude, where it runs on a model server. True where
+/// there is nothing to ask or the human said yes. Outside the app's
+/// borrow, as every dialog.
+pub(crate) fn confirm_local(id: &str, picked: usize) -> bool {
+    let Some(to) = with_app(|app| app.handoff_leaves(id, picked)).flatten() else {
+        return true;
+    };
+    let yes = super::ask(&Dialog {
+        tone: Tone::Warning,
+        title: "Send this conversation to Anthropic?",
+        text: &local_leaves_text(&to),
+        buttons: &["Cancel", "Hand it off"],
+        default: 0,
+        check: None,
+    }) == Some(1);
+    if yes {
+        with(|s| s.local_ok.insert(id.to_string()));
+    }
+    yes
 }
 
 thread_local! {
@@ -387,14 +448,34 @@ impl App {
         true
     }
 
+    /// The brother a pick in session `id`'s handoff menu hands it to,
+    /// by name, when the session runs on a model server and the human
+    /// has not yet said it may go on on Claude.
+    fn handoff_leaves(&self, id: &str, picked: usize) -> Option<String> {
+        let i = picked.checked_sub(HANDOFF + 1).filter(|i| *i < 99)?;
+        if self.far_owner(id).is_some() || !self.backend_of(id).is_local() {
+            return None;
+        }
+        if with(|s| s.local_ok.contains(id)) {
+            return None;
+        }
+        let to = self.far_takers().get(i).cloned()?;
+        Some(crate::project::brother_name(&to))
+    }
+
     /// Why session `id` cannot be handed off, if it cannot: only a Claude
-    /// Code session of this PC that has a conversation to resume can.
+    /// Code session of this PC that has a conversation to resume can, and
+    /// one on a model server only once the human said so.
     fn handable(&self, id: &str) -> Result<(), String> {
         if self.still_silent(id) {
             return Err("it still runs, but does not answer".into());
         }
+        let local_ok = with(|s| s.local_ok.contains(id));
         let r = self.shared.registry.lock().map_err(|_| "busy")?;
         let s = r.get(id).ok_or("no such session")?;
+        if s.backend.is_local() && !local_ok {
+            return Err(LOCAL_STAYS.into());
+        }
         if s.brother.is_some() {
             return Err("it runs on a brother".into());
         }
@@ -503,6 +584,9 @@ impl App {
             Err(_) => return,
         };
         let stuck = with(|s| s.stuck.clone());
+        let local = (ids.iter())
+            .filter(|id| self.handable(id).is_err_and(|why| why == LOCAL_STAYS))
+            .count();
         let next = ids
             .into_iter()
             .find(|id| !stuck.contains(id) && self.handable(id).is_ok());
@@ -512,11 +596,7 @@ impl App {
             }
             None => {
                 with(|s| s.leaving = None);
-                let text = if stuck.is_empty() {
-                    "Every session has gone. This PC can be shut down.".to_string()
-                } else {
-                    format!("{} could not be handed off and stayed here.", stuck.len())
-                };
+                let text = left_text(stuck.len(), local);
                 self.toasts.show(
                     Kind::Done,
                     &format!("Left for {}", crate::project::brother_name(to)),
@@ -1113,6 +1193,19 @@ fn place_on_thread(q: Question, said: Said) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaving_says_what_stayed_and_why() {
+        assert_eq!(left_text(0, 0), "Every session has gone. This PC can be shut down.");
+        assert_eq!(left_text(2, 0), "2 could not be handed off and stayed here.");
+        let local = left_text(0, 1);
+        assert!(local.starts_with("1 on a local model stayed here"), "{local}");
+        let both = left_text(1, 3);
+        assert!(both.starts_with("1 could not be handed off and stayed here. 3 on a local"));
+        // The question names where it goes and what that sends.
+        let asked = local_leaves_text("Desk");
+        assert!(asked.contains("Desk") && asked.contains("Anthropic"));
+    }
 
     #[test]
     fn the_sender_says_where_the_changes_stay() {
