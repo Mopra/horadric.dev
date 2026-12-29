@@ -11,11 +11,9 @@
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use horadric_core::backend::{Choice, Found, Servers};
-use horadric_core::local_llm as rules;
 use horadric_ui::local_llm;
 use serde_json::{json, Value};
 
@@ -63,14 +61,6 @@ const LEAST_ROOM: usize = 200;
 const CUT_MARK: &str = "[cut here: the rest did not fit]\n";
 
 const WORDS: u64 = 300;
-
-/// How long the first look at the servers may take when something
-/// listens at one of their addresses.
-const LOOK_WAIT: Duration = Duration::from_secs(5);
-
-/// How long an address on this PC gets to take a connection, as in the
-/// UI's own look.
-const KNOCK: Duration = Duration::from_millis(250);
 
 const NONE_UP: &str = "No local model server is up, so nothing was read: read the files yourself.";
 
@@ -120,7 +110,8 @@ fn answer(args: &Value) -> Result<String, String> {
         return Err("local_ask needs files or text to read.".into());
     }
     let saved = local_llm::servers()?;
-    let found = up(&saved);
+    // `horadric mcp` runs no watcher, so this looks for itself.
+    let found = local_llm::seen();
     if found.is_empty() {
         return Err(NONE_UP.into());
     }
@@ -168,67 +159,6 @@ fn answer(args: &Value) -> Result<String, String> {
 }
 
 // Who answers.
-
-/// Whether this process has started the look at the servers.
-static WATCHED: AtomicBool = AtomicBool::new(false);
-
-/// The servers that are up. `horadric mcp` runs no look of its own until
-/// the tool is first called; from then the UI's watcher keeps it fresh in
-/// this process, so the next call does not wait.
-fn up(saved: &Servers) -> Vec<Found> {
-    let first = !WATCHED.swap(true, Ordering::SeqCst);
-    local_llm::watch();
-    let found = local_llm::found();
-    if !found.is_empty() || !anything_listens(saved) {
-        return found;
-    }
-    if !first {
-        local_llm::refresh();
-    }
-    let until = Instant::now() + LOOK_WAIT;
-    loop {
-        let found = local_llm::found();
-        if !found.is_empty() || Instant::now() >= until {
-            return found;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Whether anything takes a connection where a server may be, all asked
-/// at once. With nothing there the answer is "none is up" in a quarter of
-/// a second, without waiting out a look. A named host counts as there: it
-/// is not looked up here.
-fn anything_listens(saved: &Servers) -> bool {
-    let usual = [rules::OLLAMA, rules::LM_STUDIO]
-        .into_iter()
-        .chain(rules::LLAMA_CPP);
-    let all: Vec<&str> = (saved.servers.iter().map(|s| s.url.as_str()))
-        .chain(usual)
-        .collect();
-    std::thread::scope(|scope| {
-        let asked: Vec<_> = all
-            .iter()
-            .map(|url| scope.spawn(move || listens(url)))
-            .collect();
-        asked.into_iter().any(|a| a.join().unwrap_or(false))
-    })
-}
-
-fn listens(url: &str) -> bool {
-    let Some(parts) = horadric_core::release::split_url(url) else {
-        return false;
-    };
-    let host = match parts.host.trim_matches(['[', ']']) {
-        // By number: Windows tries IPv6 first, where none of them listen.
-        "localhost" => "127.0.0.1",
-        host => host,
-    };
-    match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => std::net::TcpStream::connect_timeout(&(ip, parts.port).into(), KNOCK).is_ok(),
-        Err(_) => true,
-    }
-}
 
 /// The model that reads: the one the human chose for sessions, the big
 /// one, while its server lists it. Else the largest a server has loaded,
@@ -533,7 +463,8 @@ fn said(model: &str, notes: &[String], reply: &str) -> String {
 mod tests {
     use super::*;
     use horadric_core::backend::{Kind, Server};
-    use horadric_core::local_llm::Model;
+    use horadric_core::local_llm::{self as rules, Model};
+    use std::time::Instant;
 
     const OLLAMA: &str = rules::OLLAMA;
     const BOX: &str = "http://gpu-box:8000";

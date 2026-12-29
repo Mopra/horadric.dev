@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use horadric_core::backend::{self, Backend, Choice, Found, Kind, Launch, Server, Servers};
@@ -20,6 +20,10 @@ use horadric_core::local_llm::{self as rules, Model};
 /// sees on tiles and in menus, and the one a session runs on.
 pub use horadric_core::local_llm::{run_name, shown_name};
 use serde_json::{json, Value};
+
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+};
 
 use crate::credential;
 use crate::net::{self, Redirects};
@@ -226,9 +230,10 @@ pub fn set_automation(on: bool) -> Result<(), String> {
 }
 
 /// What an automated or worker job should run on: the model chosen for
-/// new sessions, else the largest model that calls tools on the first
-/// server that is up. None when nothing is up to run on. It looks for
-/// itself where no watcher runs, so it can block for about a second.
+/// new sessions, else, on the first server that is up, the largest model
+/// that calls tools and fits the graphics card. None when nothing is up
+/// to run on. It looks for itself where no watcher runs, so it can block
+/// for about a second.
 pub fn best_choice() -> Option<Choice> {
     best_of(&servers().unwrap_or_default(), &seen())
 }
@@ -240,15 +245,26 @@ fn best_of(saved: &Servers, found: &[Found]) -> Option<Choice> {
     found.iter().find_map(|f| {
         let mut able: Vec<Model> = f.chat_models();
         able.retain(calls_tools);
-        // A model whose size is not said counts as the smallest, and the
-        // first listed wins among equals.
-        let size = |m: &Model| billions(&m.detail).unwrap_or(0.0);
-        let best = able
-            .iter()
-            .reduce(|best, m| match size(m) > size(best) {
-                true => m,
-                false => best,
-            })?;
+        let (slow, fits): (Vec<&Model>, Vec<&Model>) = able.iter().partition(|m| too_large(m));
+        // The first listed wins among equals. With nothing that fits the
+        // card every model crawls, and the smallest crawls the least.
+        let best = match fits.is_empty() {
+            false => fits.into_iter().reduce(|best, m| {
+                // A model whose size is not said counts as the smallest.
+                let size = |m: &Model| billions(&m.detail).unwrap_or(0.0);
+                match size(m) > size(best) {
+                    true => m,
+                    false => best,
+                }
+            }),
+            true => slow.into_iter().reduce(|best, m| {
+                let size = |m: &Model| billions(&m.detail).unwrap_or(f64::INFINITY);
+                match size(m) < size(best) {
+                    true => m,
+                    false => best,
+                }
+            }),
+        }?;
         Some(Choice {
             server: f.server.url.clone(),
             model: best.name.clone(),
@@ -410,6 +426,13 @@ pub fn calls_tools(model: &Model) -> bool {
     !model.detail.split(", ").any(|p| p == NO_TOOLS)
 }
 
+/// Whether the listing says this model is too large for the graphics
+/// card of the PC that serves it, see [`mark_fit`]. False where the size
+/// or the card is not known.
+pub fn too_large(model: &Model) -> bool {
+    model.detail.contains(rules::TOO_LARGE)
+}
+
 /// Whether the listing says this model reads images.
 pub fn sees_images(model: &Model) -> bool {
     model.detail.split(", ").any(|p| p == VISION)
@@ -442,9 +465,10 @@ fn remember(found: Vec<Found>) {
 
 /// What is up, for a caller that cannot count on the watcher: the short
 /// lived commands and `horadric mcp` never start it. The last look while
-/// it is fresh, else a quick one made here. It only reads: listing what
-/// it finds is the watcher's work.
-fn seen() -> Vec<Found> {
+/// it is fresh, else a quick one made here, so it can block for about a
+/// second. It starts no watcher and only reads: listing what it finds in
+/// the saved file is the watcher's work, and so the app's alone.
+pub fn seen() -> Vec<Found> {
     let age = now().saturating_sub(LOOKED_AT.load(Ordering::SeqCst));
     if age <= 2 * EVERY.as_secs() {
         return found();
@@ -564,6 +588,10 @@ fn probe(url: &str, token: Option<&str>, ms: i32) -> Option<Found> {
     if ollama {
         abilities(url, token, &listing, &mut models);
     }
+    // This PC's card says nothing of the one in another PC.
+    if let Some(card) = video_memory().filter(|_| on_this_pc(url)) {
+        mark_fit(&mut models, &rules::parse_sizes(&listing), card);
+    }
     models.retain(|m| !rules::is_derived(&m.name));
     Some(Found {
         server: Server {
@@ -682,6 +710,58 @@ fn mark(model: &mut Model, can: &[String]) {
         parts.push(VISION);
     }
     model.detail = parts.join(", ");
+}
+
+/// Says in the detail of each model too large for a graphics card with
+/// `card` bytes of its own that it is, where menus show it and
+/// [`too_large`] reads it back. `sizes` is what each weighs on disk; a
+/// model without one is left alone.
+fn mark_fit(models: &mut [Model], sizes: &[(String, u64)], card: u64) {
+    for m in models {
+        let size = sizes.iter().find(|(name, _)| *name == m.name);
+        let fits = size.is_none_or(|(_, bytes)| rules::fits_card(*bytes, card));
+        if fits || too_large(m) {
+            continue;
+        }
+        m.detail = match m.detail.as_str() {
+            "" => rules::TOO_LARGE.to_string(),
+            detail => format!("{detail}, {}", rules::TOO_LARGE),
+        };
+    }
+}
+
+/// Whether a server's address is this PC's own.
+fn on_this_pc(url: &str) -> bool {
+    horadric_core::release::split_url(&rules::dial(url))
+        .is_some_and(|parts| matches!(parts.host.trim_matches(['[', ']']), "127.0.0.1" | "::1"))
+}
+
+/// The memory of this PC's best graphics card, in bytes: the most any
+/// adapter has to itself. None when no card has any, as with graphics
+/// built into the processor, which share the PC's memory. Asked once: a
+/// card is not swapped while Horadric runs.
+fn video_memory() -> Option<u64> {
+    static KNOWN: OnceLock<Option<u64>> = OnceLock::new();
+    *KNOWN.get_or_init(|| {
+        let mut most = 0;
+        // SAFETY: plain COM calls on a factory made and dropped here.
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            let mut i = 0;
+            while let Ok(adapter) = factory.EnumAdapters1(i) {
+                i += 1;
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                // Windows' software renderer is no card.
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
+                    most = most.max(desc.DedicatedVideoMemory as u64);
+                }
+            }
+        }
+        // Under a gigabyte is what built in graphics report for show.
+        (most >= 1 << 30).then_some(most)
+    })
 }
 
 /// What kind of server this is, as far as anyone knows.
@@ -830,6 +910,11 @@ fn ollama_ready(server: &str, model: &str, token: Option<&str>) -> Result<u32, S
     if status != 200 {
         return Err(said(status, &listing));
     }
+    for left in orphans(&listing) {
+        let gone = json!({ "model": left });
+        // One that stays is tried again at the next session.
+        let _ = send("DELETE", server, "/api/delete", token, Some(&gone), PROBE_MS);
+    }
     for base in copies_to_make(&listing, model) {
         let copy = json!({
             "model": run_name(Kind::Ollama, &base),
@@ -880,6 +965,19 @@ fn copies_to_make(listing: &[u8], model: &str) -> Vec<String> {
         .chain(others)
         .filter(|base| lacks(base))
         .map(str::to_string)
+        .collect()
+}
+
+/// The copies in Ollama's list whose model is no longer in it: they
+/// would run weights the human removed, and nothing else clears them
+/// away. Only ever names with our mark, so never a model of the human's.
+fn orphans(listing: &[u8]) -> Vec<String> {
+    let listed = rules::parse_models(listing).unwrap_or_default();
+    let has = |name: &str| listed.iter().any(|m| m.name == name);
+    listed
+        .iter()
+        .filter(|m| rules::is_derived(&m.name) && !has(&shown_name(&m.name)))
+        .map(|m| m.name.clone())
         .collect()
 }
 
@@ -1140,8 +1238,8 @@ fn billions(detail: &str) -> Option<f64> {
 
 /// The model a helper question goes to: the one the human named for it
 /// while its server lists it, else the smallest model some server already
-/// has loaded, else the smallest model there is when it is small. A big
-/// model is never loaded for a title.
+/// has loaded, else the smallest model there is when it is small and
+/// fits the graphics card. A big model is never loaded for a title.
 fn helper_choice(saved: &Servers, found: &[Found]) -> Option<Choice> {
     let named = saved.helper.as_ref().filter(|h| {
         found
@@ -1168,7 +1266,9 @@ fn helper_choice(saved: &Servers, found: &[Found]) -> Option<Choice> {
         .iter()
         .find(|(f, m, _)| f.context_of(&m.name).is_some());
     loaded
-        .or_else(|| chat.iter().find(|(_, _, size)| *size <= SMALL_BILLIONS))
+        .or_else(|| {
+            (chat.iter()).find(|(_, m, size)| *size <= SMALL_BILLIONS && !too_large(m))
+        })
         .map(pick)
 }
 
@@ -1601,6 +1701,126 @@ mod tests {
     }
 
     #[test]
+    fn an_unwatched_job_runs_on_the_largest_model_that_fits_the_card() {
+        const SLOW: &str = rules::TOO_LARGE;
+        let none = Servers::default();
+        let big = format!("31.3B, {SLOW}");
+        let huge = format!("70B, vision, {SLOW}");
+        let up = [found(
+            OLLAMA,
+            &[
+                ("small:4b", "4.2B"),
+                ("big:31b", &big),
+                ("mid:8b", "8.0B, vision"),
+                ("twin:8b", "8.0B"),
+                ("huge:70b", &huge),
+            ],
+            &[],
+        )];
+        assert_eq!(best_of(&none, &up), Some(choice(OLLAMA, "mid:8b")));
+        // Nothing fits: the smallest, and never one that calls no tools.
+        let tiny = format!("1.0B, no tools, {SLOW}");
+        let slow = [found(
+            OLLAMA,
+            &[("huge:70b", &huge), ("big:31b", &big), ("tiny", &tiny)],
+            &[],
+        )];
+        assert_eq!(best_of(&none, &slow), Some(choice(OLLAMA, "big:31b")));
+        // The human's own choice stands, slow or not.
+        let chosen = Servers {
+            default: Some(choice(OLLAMA, "big:31b")),
+            ..Servers::default()
+        };
+        assert_eq!(best_of(&chosen, &up), Some(choice(OLLAMA, "big:31b")));
+    }
+
+    #[test]
+    fn a_model_too_large_for_the_card_says_so_in_its_detail() {
+        let card = 12 << 30;
+        let sizes = [
+            ("fits:8b".to_string(), 9_608_350_718),
+            ("big:31b".to_string(), 19_868_981_791),
+            ("bare".to_string(), 40_000_000_000),
+        ];
+        let mut models = [
+            model("fits:8b", "8.0B, vision"),
+            model("big:31b", "31.3B, no tools"),
+            model("bare", ""),
+            model("unsized", "70B"),
+        ];
+        mark_fit(&mut models, &sizes, card);
+        // Twice says it once.
+        mark_fit(&mut models, &sizes, card);
+        let details: Vec<&str> = models.iter().map(|m| m.detail.as_str()).collect();
+        assert_eq!(
+            details,
+            [
+                "8.0B, vision",
+                "31.3B, no tools, larger than the graphics card, slow",
+                "larger than the graphics card, slow",
+                "70B",
+            ]
+        );
+        assert!(too_large(&models[1]) && !calls_tools(&models[1]));
+        assert!(!too_large(&models[0]) && !too_large(&models[3]));
+        assert_eq!(billions(&models[1].detail), Some(31.3));
+        // What it can do, marked after, keeps the warning.
+        mark(&mut models[1], &args(&["completion", "tools"]));
+        assert!(too_large(&models[1]) && calls_tools(&models[1]));
+        // A card with room for everything marks nothing.
+        let mut roomy = [model("big:31b", "31.3B")];
+        mark_fit(&mut roomy, &sizes, 48 << 30);
+        assert_eq!(roomy[0].detail, "31.3B");
+    }
+
+    #[test]
+    fn a_model_too_large_for_the_card_is_not_loaded_for_a_helper_question() {
+        let slow = format!("8.0B, {}", rules::TOO_LARGE);
+        let cold = [found(OLLAMA, &[("mid:8b", &slow), ("next:9b", "9.0B")], &[])];
+        assert_eq!(
+            helper_choice(&Servers::default(), &cold),
+            Some(choice(OLLAMA, "next:9b"))
+        );
+        // Loaded already, it answers: asking it loads nothing.
+        let loaded = [found(
+            OLLAMA,
+            &[("mid:8b", &slow), ("next:9b", "9.0B")],
+            &[("mid:8b", 65_536)],
+        )];
+        assert_eq!(
+            helper_choice(&Servers::default(), &loaded),
+            Some(choice(OLLAMA, "mid:8b"))
+        );
+    }
+
+    #[test]
+    fn only_this_pcs_servers_are_held_against_its_card() {
+        for here in [OLLAMA, "http://127.0.0.1:1234", "http://[::1]:8080"] {
+            assert!(on_this_pc(here), "{here}");
+        }
+        for away in [BOX, "http://192.168.1.20:11434", "http://localhost.lan:80"] {
+            assert!(!on_this_pc(away), "{away}");
+        }
+    }
+
+    #[test]
+    fn a_copy_whose_model_is_gone_is_cleared_away() {
+        let tags = br#"{"models":[
+            {"name":"a:1"},
+            {"name":"a:1-hd64k"},
+            {"name":"gone:1-hd64k"},
+            {"name":"registry.lan:5000/team/m:latest-hd64k"},
+            {"name":"mine-64k:latest"},
+            {"name":"-hd64k"}]}"#;
+        assert_eq!(
+            orphans(tags),
+            ["gone:1-hd64k", "registry.lan:5000/team/m:latest-hd64k"]
+        );
+        assert!(orphans(b"{}").is_empty());
+        assert!(orphans(b"not json").is_empty());
+    }
+
+    #[test]
     fn a_choice_names_its_server_and_model() {
         assert!(named(&None).is_ok());
         assert!(named(&Some(choice(OLLAMA, "m"))).is_ok());
@@ -1621,6 +1841,22 @@ mod tests {
         let started = Instant::now();
         let all = seen();
         println!("{} up in {:?}", all.len(), started.elapsed());
+    }
+
+    /// What an unwatched job would run on with this PC's card and
+    /// servers and no saved choice. Read only: it loads nothing.
+    #[test]
+    #[ignore = "talks to the model servers on this PC"]
+    fn picks_for_this_pc() {
+        println!("video memory: {:?}", video_memory());
+        let up = seen();
+        for f in &up {
+            for m in f.chat_models() {
+                println!("{} {}: {}", f.server.url, m.name, m.detail);
+            }
+        }
+        println!("best: {:?}", best_of(&Servers::default(), &up));
+        println!("helper: {:?}", helper_choice(&Servers::default(), &up));
     }
 
     /// Makes the copies on this PC's Ollama, which loads nothing and

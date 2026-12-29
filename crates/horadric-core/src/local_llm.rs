@@ -342,6 +342,37 @@ fn detail_of(m: &serde_json::Value) -> String {
     }
 }
 
+/// What a model takes on the graphics card beside its weights when it
+/// runs with [`DERIVED_CONTEXT`]: the context itself, about 2.5 GB.
+pub const CONTEXT_ROOM: u64 = 5 << 29;
+
+/// What a model's detail says when it does not fit this PC's graphics
+/// card. It then runs mostly on the processor, many times slower.
+pub const TOO_LARGE: &str = "larger than the graphics card, slow";
+
+/// Whether a model whose file weighs `size` bytes runs on a graphics card
+/// with `video_memory` bytes of its own, context and all. The file is
+/// about what the weights take once loaded.
+pub fn fits_card(size: u64, video_memory: u64) -> bool {
+    size.saturating_add(CONTEXT_ROOM) <= video_memory
+}
+
+/// What each model weighs on disk, in bytes, from Ollama's `/api/tags`.
+/// Empty for a list that does not say, as the OpenAI style one.
+pub fn parse_sizes(body: &[u8]) -> Vec<(String, u64)> {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let models = v.get("models").and_then(|m| m.as_array());
+    models
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let name = m.get("name").or_else(|| m.get("model"))?.as_str()?;
+            let size = m.get("size")?.as_u64().filter(|s| *s > 0)?;
+            Some((name.to_string(), size))
+        })
+        .collect()
+}
+
 /// The context each loaded model runs with, from Ollama's `/api/ps`
 /// (`context_length`) or LM Studio's `/api/v0/models`
 /// (`loaded_context_length` of a loaded model). Not the largest context
@@ -528,6 +559,37 @@ mod tests {
             None
         );
         assert_eq!(parse_models(br#"{"models":[]}"#), Some(vec![]));
+    }
+
+    #[test]
+    fn a_model_fits_the_card_with_room_for_its_context() {
+        let gb = |n: f64| (n * 1e9) as u64;
+        // A 12 GB card as Windows reports it.
+        let card = 12 << 30;
+        assert!(fits_card(gb(9.6), card));
+        assert!(fits_card(gb(3.3), card));
+        assert!(!fits_card(gb(11.0), card));
+        assert!(!fits_card(gb(19.9), card));
+        assert!(!fits_card(u64::MAX, card));
+        assert!(!fits_card(0, 0));
+    }
+
+    #[test]
+    fn ollamas_list_says_what_each_model_weighs() {
+        let tags = br#"{"models":[
+            {"name":"a:1","size":9608350718},
+            {"model":"b:1","size":3324173934},
+            {"name":"cloud:1","size":0},
+            {"name":"old:1"}]}"#;
+        assert_eq!(
+            parse_sizes(tags),
+            [
+                ("a:1".to_string(), 9_608_350_718),
+                ("b:1".to_string(), 3_324_173_934)
+            ]
+        );
+        assert!(parse_sizes(LM_STUDIO_MODELS.as_bytes()).is_empty());
+        assert!(parse_sizes(b"not json").is_empty());
     }
 
     #[test]
