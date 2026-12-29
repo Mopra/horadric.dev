@@ -3475,13 +3475,15 @@ fn project_menu(key: &str) {
         Some(ADD_CLI) => push(Input::Add(key.into())),
         Some(ADD_TREE) => {
             if let Some(dir) = app.project_dir(key) {
-                let spec = SessionSpec {
-                    place: Workplace::OwnTree,
-                    show: true,
-                    backend: crate::local_llm::default_backend(),
-                    ..SessionSpec::new(dir, app.chat_sessions)
-                };
-                if let Err(e) = app.start_session(spec) {
+                let started = app.human_backend().and_then(|backend| {
+                    app.start_session(SessionSpec {
+                        place: Workplace::OwnTree,
+                        show: true,
+                        backend,
+                        ..SessionSpec::new(dir, app.chat_sessions)
+                    })
+                });
+                if let Err(e) = started {
                     eprintln!("horadric: cannot start session: {e}");
                 }
             }
@@ -5452,8 +5454,25 @@ impl App {
         cwd: PathBuf,
         args: Vec<String>,
     ) -> Result<String, String> {
-        let backend = crate::local_llm::default_backend();
+        let backend = self.human_backend()?;
         self.start_on(name, cwd, args, Agent::Claude, false, backend)
+    }
+
+    /// What a session the human starts runs on: their choice for new
+    /// sessions. A choice that cannot be read fails the start and says
+    /// so, since it may be a model server chosen to keep conversations
+    /// off Anthropic, and Claude in its place would send one there.
+    fn human_backend(&mut self) -> Result<Backend, String> {
+        crate::local_llm::default_backend_or_why().map_err(|e| {
+            let why = format!(
+                "The choice of model for new sessions cannot be read, so the session is not \
+                 started on Claude in its place. {e}"
+            );
+            // Said outside the borrow, as every failed start is.
+            self.start_failed = Some(why.clone());
+            post(self.notify.0 as isize, WM_HORADRIC_START_FAILED, 0);
+            why
+        })
     }
 
     /// [`App::start`], in a worktree of its own when `own_tree` even where
@@ -9784,13 +9803,15 @@ impl App {
         let Some(dir) = self.project_dir(key) else {
             return;
         };
-        let spec = SessionSpec {
-            place: Workplace::Project,
-            show: true,
-            backend: crate::local_llm::default_backend(),
-            ..SessionSpec::new(dir, true)
-        };
-        if let Err(e) = self.start_session(spec) {
+        let started = self.human_backend().and_then(|backend| {
+            self.start_session(SessionSpec {
+                place: Workplace::Project,
+                show: true,
+                backend,
+                ..SessionSpec::new(dir, true)
+            })
+        });
+        if let Err(e) = started {
             eprintln!("horadric: cannot start a chat: {e}");
         }
     }
@@ -9800,10 +9821,11 @@ impl App {
     /// terminal otherwise.
     fn start_claude(&mut self, dir: PathBuf) -> Result<String, String> {
         if self.chat_sessions {
+            let backend = self.human_backend()?;
             self.start_session(SessionSpec {
                 place: Workplace::Project,
                 show: true,
-                backend: crate::local_llm::default_backend(),
+                backend,
                 ..SessionSpec::new(dir, true)
             })
         } else {
