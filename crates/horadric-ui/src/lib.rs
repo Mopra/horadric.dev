@@ -133,6 +133,8 @@ pub mod explorer;
 #[cfg(windows)]
 mod haiku;
 #[cfg(windows)]
+pub mod local_llm;
+#[cfg(windows)]
 mod titler;
 #[cfg(windows)]
 pub mod vault;
