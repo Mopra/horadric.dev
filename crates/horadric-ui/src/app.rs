@@ -6656,7 +6656,9 @@ impl App {
         self.warming.insert(id.to_string(), waits);
         if let Ok(mut r) = self.shared.registry.lock() {
             if let Some(s) = r.get_mut(id) {
-                s.last_line = format!("Loading {model}");
+                // The model the human picked, not the copy it runs on.
+                let shown = horadric_core::local_llm::shown_name(&model);
+                s.last_line = format!("{LOADING_LINE}{shown}");
             }
         }
         let mut done = WarmDone {
@@ -6717,6 +6719,13 @@ impl App {
         let Some(waited) = self.warming.remove(id) else {
             return Ok(());
         };
+        // Nothing else writes the line until the first turn, and a chat
+        // that waits for its first prompt would read as loading for good.
+        if let Ok(mut r) = self.shared.registry.lock() {
+            if let Some(s) = r.get_mut(id).filter(|s| s.last_line.starts_with(LOADING_LINE)) {
+                s.last_line.clear();
+            }
+        }
         if let Some(why) = failed {
             if self.local_failed(id, &why) {
                 self.cold_specs.remove(id);
@@ -13011,6 +13020,10 @@ impl Drop for WarmDone {
         post(self.notify, WM_HORADRIC_WARMED, 0);
     }
 }
+
+/// What a tile reads while its session waits for its model, before the
+/// model's name.
+const LOADING_LINE: &str = "Loading ";
 
 /// How long a tile loads its model before a click starts it anyway. A
 /// model is asked for in about a second, so this is a wait gone wrong.
