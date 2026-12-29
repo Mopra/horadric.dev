@@ -39,6 +39,8 @@ use serde_json::{json, Value};
 
 #[path = "mcp_forge.rs"]
 mod forge;
+#[path = "mcp_local.rs"]
+mod local;
 #[path = "mcp_terminal.rs"]
 mod terminal;
 
@@ -355,9 +357,17 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
                 // off, and the client is told (see `watch_mode`).
                 "capabilities": { "tools": { "listChanged": true } },
                 "serverInfo": { "name": "horadric", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": served_instructions(self.browser, serves_hireling()),
+                "instructions": if self.browser && local::serves() {
+                    local::INSTRUCTIONS.to_string()
+                } else {
+                    served_instructions(self.browser, serves_hireling())
+                },
             })),
             "ping" => Ok(json!({})),
+            // A local model has every listed tool in a small window from
+            // the start, so it is listed few. The mode is not asked and
+            // not kept: no takeover tool is listed for it to change.
+            "tools/list" if local::serves() => Ok(json!({ "tools": local::tools(self.browser) })),
             "tools/list" if self.browser => {
                 // Off keeps the takeover tools out of every session's
                 // context, which is most of what this list weighs.
@@ -526,6 +536,7 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
                 Ok(vec![text(cap(pretty(&value)))])
             }
             "browser_wait" => self.wait(args),
+            "web_search" => self.web_search(args),
             "browser_console" => self.console(args),
             "browser_devtools" => {
                 let method = s("method").ok_or("say which method")?;
@@ -837,6 +848,26 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
             }
             thread::sleep(Duration::from_millis(250));
         }
+    }
+
+    /// Searches the web in the session's own tab, where the user sees it,
+    /// and reads the results off the page: a local model has no search of
+    /// its own, Claude Code's runs on Anthropic's servers.
+    fn web_search(&mut self, args: &Value) -> Result<Vec<Value>, String> {
+        let query = (args.get("query").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .ok_or("say what to search for: query")?;
+        (self.app)(json!({ "op": "navigate", "url": local::search_url(query) }))?;
+        let found = self.eval(local::RESULTS)?;
+        local::result_lines(query, &found)
+            .map(|lines| vec![text(lines)])
+            .ok_or_else(|| {
+                format!(
+                    "no results were read for {query:?}: there may be none, or the search page \
+                     asks for a check first. Look with browser_snapshot."
+                )
+            })
     }
 
     fn console(&mut self, args: &Value) -> Result<Vec<Value>, String> {
@@ -2093,6 +2124,37 @@ B.";
         assert!(shown(&call("lore_note", json!({})), &a, |_| true).is_empty());
         let a = answered("src/a.rs:1");
         assert!(shown(&call("browser_info", json!({})), &a, |_| true).is_empty());
+    }
+
+    #[test]
+    fn a_web_search_loads_the_results_page_and_reads_it() {
+        let (mut s, calls) = server(|body| {
+            Ok(match body["op"].as_str() {
+                Some("devtools") => json!({ "result": { "result": { "value": [
+                    { "title": "Rust", "url": "https://www.rust-lang.org/", "snippet": "A language." },
+                ] } } }),
+                _ => json!({}),
+            })
+        });
+        let a = s
+            .handle(&call("web_search", json!({ "query": "rust lang" })))
+            .unwrap();
+        assert_eq!(a["result"]["isError"], false);
+        let said = a["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(said.ends_with("1. Rust\n   https://www.rust-lang.org/\n   A language."));
+        let calls = calls.borrow();
+        assert_eq!(
+            calls[0],
+            json!({ "op": "navigate", "url": "https://html.duckduckgo.com/html/?q=rust%20lang" })
+        );
+        assert_eq!(calls[1]["params"]["expression"], local::RESULTS);
+        drop(calls);
+        // No query asks the app nothing, and no result is an error.
+        let a = s.handle(&call("web_search", json!({ "query": " " }))).unwrap();
+        assert_eq!(a["result"]["isError"], true);
+        let (mut s, _) = server(|_| Ok(json!({})));
+        let a = s.handle(&call("web_search", json!({ "query": "x" }))).unwrap();
+        assert_eq!(a["result"]["isError"], true);
     }
 
     #[test]
