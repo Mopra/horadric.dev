@@ -493,6 +493,8 @@ pub(super) fn adopt(
     let cwd = landed.cwd.to_string_lossy().into_owned();
     trust(&landed.cwd);
     let saved = SavedSession {
+        // A session handed over arrives on Claude: the sender's local server is not on this machine.
+        backend: horadric_core::backend::Backend::Claude,
         id: id.clone(),
         name: record.name.clone(),
         title: None,

@@ -954,6 +954,8 @@ impl App {
             .flat_map(|m| ["--model".to_string(), m.clone()])
             .collect();
         let saved = SavedSession {
+            // A session handed over arrives on Claude: the sender's local server is not on this machine.
+            backend: horadric_core::backend::Backend::Claude,
             id: id.clone(),
             name: record.name.clone(),
             title: None,
