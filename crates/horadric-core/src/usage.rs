@@ -729,14 +729,14 @@ impl Setting {
     }
 
     /// What to type into a running `claude` to switch it to `value`, None
-    /// for the default. Only model and effort have a command. Both switch
-    /// this session alone and leave Claude Code's own settings be. The
-    /// permission mode has none, so it waits for the next start.
+    /// for the default. Only effort goes in. Claude Code has `/model` too,
+    /// but a model picked for new sessions must not change one that is at
+    /// work: a chat's model is changed in that chat. The permission mode
+    /// has no command, so it waits for the next start.
     pub fn command(self, value: Option<&str>) -> Option<String> {
         match self {
-            Setting::Model => Some(format!("/model {}", value.unwrap_or("default"))),
             Setting::Effort => Some(format!("/effort {}", value.unwrap_or("auto"))),
-            Setting::Permissions | Setting::Workflow => None,
+            Setting::Model | Setting::Permissions | Setting::Workflow => None,
         }
     }
 
@@ -1440,15 +1440,9 @@ mod tests {
     }
 
     #[test]
-    fn model_and_effort_switch_a_running_session_permissions_do_not() {
-        assert_eq!(
-            Setting::Model.command(Some("claude-sonnet-5")).as_deref(),
-            Some("/model claude-sonnet-5")
-        );
-        assert_eq!(
-            Setting::Model.command(None).as_deref(),
-            Some("/model default")
-        );
+    fn an_effort_reaches_a_running_session_and_a_model_never_does() {
+        assert_eq!(Setting::Model.command(Some("claude-sonnet-5")), None);
+        assert_eq!(Setting::Model.command(None), None);
         assert_eq!(
             Setting::Effort.command(Some("xhigh")).as_deref(),
             Some("/effort xhigh")

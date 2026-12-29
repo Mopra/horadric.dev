@@ -688,13 +688,15 @@ them and is never heard sending the two asks.
   sessions, null for none; `name` the model that runs then; `from` what
   chose it, `horadric`, `env` (`ANTHROPIC_MODEL`), `settings` (the
   `model` of Claude Code's `settings.json`) or `claude` (nothing did).
+  With a local model chosen for new sessions `name` is that model's with
+  "local" behind it, `from` is `horadric` and `value` is null.
 - Phone to PC, `{"t":"account_switch","id"}`: the usage window's switch.
   Each running session stops once its turn is done and all resume on
   the new account together.
 - Phone to PC, `{"t":"model_set","value"}`: the usage window's Model
-  row, `value` one of `choices` or null. New sessions start on it, and
-  running ones not started with a `--model` of their own are switched
-  with `/model` once each is free. Claude Code's `settings.json` is
+  row, `value` one of `choices` or null. New sessions start on it, also
+  when they started on a local model before. Running ones keep the model
+  they are on (up to 0.51 they were switched too). Claude Code's `settings.json` is
   never written.
 - Both need control; a refusal is `{"t":"error","for":"account_switch"
   or "model_set","text"}`. A dev instance refuses `account_switch`

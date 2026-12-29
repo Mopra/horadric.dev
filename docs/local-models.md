@@ -30,6 +30,15 @@ model never comes back on Claude by itself.
 
 - A session the human starts takes the saved default choice, or Claude
   when none is saved. The menu that starts it can say otherwise.
+- The choice is made in the usage window's Model row, or the Settings
+  window's, which opens the same list (`model_list::List`): Claude's
+  models, then every local one that calls tools, then the "Local models"
+  submenu with the three switches and "Add a model server...". Picking
+  one of Claude's models takes new sessions off the local one. The row
+  names a local default with "local" behind it, and the Effort row says
+  "Claude only" then, since an effort means nothing to a local model.
+- A pick there is for new sessions. It types nothing into a running one,
+  whose model is changed in its own chat.
 - A session keeps the model it names. When the server no longer lists
   that model, the session starts on it anyway and the CLI says it is
   missing: nothing is swapped in. Only a session that names no model
@@ -61,8 +70,8 @@ alone the first request is about 23k.
   servers and only answers that it is unavailable. It is taken away with
   `--disallowedTools`, and Horadric's `web_search` is there in its place.
 
-The Account menu has the choice: "Local sessions load my other
-connectors", off unless the human turns it on (`connectors` in
+The Model list's "Local models" submenu has the choice: "Local sessions
+load my other connectors", off unless the human turns it on (`connectors` in
 `local-llm.json`, `local_llm::connectors`, `set_connectors`). On, a local
 session loads every MCP server a Claude session would. It holds from the
 next start or resume, since the flag is decided at each start and never

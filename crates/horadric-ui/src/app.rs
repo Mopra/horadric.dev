@@ -120,6 +120,7 @@ use crate::keys::{self, FontStep};
 use crate::layout::{self, Metrics};
 use crate::loot::Loot;
 use crate::menu::{self, Item};
+use crate::model_list::{self, Pick};
 use crate::pick;
 use crate::portal_key;
 use crate::questlog::{self, QuestLog};
@@ -335,7 +336,7 @@ struct SettingsList {
 
 /// The lines of the list for the default `setting`, Default first, and
 /// the place of `now` among them.
-fn default_choices(setting: Setting, now: Option<&str>) -> (Vec<String>, usize) {
+pub(crate) fn default_choices(setting: Setting, now: Option<&str>) -> (Vec<String>, usize) {
     let choices = setting.choices();
     let labels = std::iter::once("Default")
         .chain(choices.iter().map(|(_, name)| *name))
@@ -353,7 +354,7 @@ fn default_choices(setting: Setting, now: Option<&str>) -> (Vec<String>, usize) 
 
 /// The value line `i` of the list from [`default_choices`] stands for:
 /// None for Default, which leaves it to the agent.
-fn default_picked(setting: Setting, i: usize) -> Option<Option<String>> {
+pub(crate) fn default_picked(setting: Setting, i: usize) -> Option<Option<String>> {
     match i {
         0 => Some(None),
         i => setting
@@ -1762,7 +1763,9 @@ unsafe extern "system" fn app_proc(
                 Some((Rc::clone(&app.shared), setting, current, row, dpi))
             })
             .flatten();
-            if let Some((shared, setting, current, row, dpi)) = want {
+            if let Some((_, Setting::Model, _, row, _)) = want {
+                model_menu(Some((Whose::Default(Setting::Model), row)));
+            } else if let Some((shared, setting, current, row, dpi)) = want {
                 match Dropdown::open(shared, setting, current.as_deref(), row, dpi) {
                     Ok(d) => {
                         with_app(|app| app.dropped(d));
@@ -1781,7 +1784,9 @@ unsafe extern "system" fn app_proc(
                 Some((Rc::clone(&app.shared), field, list, row, dpi))
             })
             .flatten();
-            if let Some((shared, field, list, row, dpi)) = want {
+            if let Some((_, field @ Field::Default(Setting::Model), _, row, _)) = want {
+                model_menu(Some((Whose::Settings(field), row)));
+            } else if let Some((shared, field, list, row, dpi)) = want {
                 let SettingsList {
                     note,
                     labels,
@@ -4069,16 +4074,8 @@ fn portal_pair(dir: &std::path::Path) {
 fn account_menu() {
     const ADD: usize = 1;
     const NOW: usize = 2;
-    const ADD_SERVER: usize = 3;
-    const CLAUDE: usize = 4;
-    const AUTOMATION: usize = 5;
-    const HELPERS: usize = 6;
-    const CONNECTORS: usize = 7;
     const PICK: usize = 100;
     const FORGET: usize = 200;
-    const MODEL: usize = 300;
-    // What it finds shows the next time: a menu does not wait on a network.
-    crate::local_llm::refresh();
     let Some((all, live, switching)) = with_app(App::account_choices) else {
         return;
     };
@@ -4120,89 +4117,7 @@ fn account_menu() {
     if !others.is_empty() {
         items.push(Item::Submenu("Forget".into(), others));
     }
-    let chosen = crate::local_llm::servers().map(|s| s.default);
-    let found = crate::local_llm::found();
-    let models = model_choices(&found);
-    items.push(Item::Separator);
-    items.push(Item::Disabled("Models for new sessions".into()));
-    match &chosen {
-        Ok(chosen) => {
-            items.push(Item::Action {
-                id: CLAUDE,
-                label: "Claude".into(),
-                checked: chosen.is_none(),
-                bold: false,
-            });
-            items.extend(models.iter().enumerate().map(|(i, (c, label))| Item::Action {
-                id: MODEL + i,
-                label: label.clone(),
-                checked: chosen.as_ref() == Some(c),
-                bold: false,
-            }));
-            // Chosen, and not among those offered: still said, with why,
-            // so the check mark is never silently on nothing.
-            let offered = |c: &&horadric_core::backend::Choice| models.iter().all(|(m, _)| m != *c);
-            if let Some(c) = chosen.as_ref().filter(offered) {
-                items.push(Item::Disabled(format!(
-                    "{}, {}",
-                    model_label(c),
-                    not_offered(&found, c)
-                )));
-            }
-        }
-        // New sessions do not start on Claude behind a file that does
-        // not read, so the menu does not offer to pretend it is empty.
-        Err(why) => items.push(Item::Disabled(why.clone())),
-    }
-    // Only with a file that reads: the switch is kept in it.
-    let automation = crate::local_llm::automation();
-    let helpers = crate::local_llm::helpers();
-    let connectors = crate::local_llm::connectors();
-    if chosen.is_ok() {
-        items.push(Item::Action {
-            id: AUTOMATION,
-            label: "Quests may use local models".into(),
-            checked: automation,
-            bold: false,
-        });
-        // Titles, dictation tidy and the like.
-        items.push(Item::Action {
-            id: HELPERS,
-            label: "Small jobs use a local model".into(),
-            checked: helpers,
-            bold: false,
-        });
-        // Off, a local session loads Horadric's tools alone.
-        items.push(Item::Action {
-            id: CONNECTORS,
-            label: "Local sessions load my other connectors".into(),
-            checked: connectors,
-            bold: false,
-        });
-    }
-    items.push(Item::action(ADD_SERVER, "Add a model server..."));
     let picked = menu::popup(&items);
-    let done = match picked {
-        Some(ADD_SERVER) => add_model_server(),
-        Some(AUTOMATION) => crate::local_llm::set_automation(!automation),
-        Some(HELPERS) => crate::local_llm::set_helpers(!helpers),
-        Some(CONNECTORS) => crate::local_llm::set_connectors(!connectors),
-        Some(CLAUDE) => crate::local_llm::choose_default(None),
-        Some(i) if (MODEL..MODEL + models.len()).contains(&i) => {
-            crate::local_llm::choose_default(Some(models[i - MODEL].0.clone()))
-        }
-        _ => Ok(()),
-    };
-    if let Err(why) = done {
-        ask(&Dialog {
-            tone: Tone::Error,
-            title: "The model was not changed",
-            text: &why,
-            buttons: &["OK"],
-            default: 0,
-            check: None,
-        });
-    }
     with_app(|app| match picked {
         Some(ADD) => app.add_account(),
         Some(NOW) => {
@@ -4218,6 +4133,53 @@ fn account_menu() {
         }
         _ => {}
     });
+}
+
+/// The models for new sessions, Claude's and the local ones, dropped from
+/// the row `under` when one was clicked. A pick touches no session that
+/// runs: each chat has a picker of its own for that.
+pub(crate) fn model_menu(under: Option<(Whose, RECT)>) {
+    // What it finds shows the next time: a menu does not wait on a network.
+    crate::local_llm::refresh();
+    let Some(claude) = with_app(|app| app.shared.defaults().model) else {
+        return;
+    };
+    let saved = crate::local_llm::servers();
+    let list = model_list::List::new(claude.as_deref(), &saved, &crate::local_llm::found());
+    let picked = match under {
+        Some((whose, row)) => {
+            with_app(|app| app.light_row(Some(whose)));
+            let picked = menu::popup_under(&list.items, row);
+            with_app(|app| app.light_row(None));
+            picked
+        }
+        None => menu::popup(&list.items),
+    };
+    let Some(pick) = picked.and_then(|id| list.pick(id)) else {
+        return;
+    };
+    let done = match pick {
+        Pick::Claude(value) => {
+            with_app(|app| app.set_default(Setting::Model, value)).unwrap_or(Ok(()))
+        }
+        Pick::Local(choice) => crate::local_llm::choose_default(Some(choice)),
+        Pick::Automation(on) => crate::local_llm::set_automation(on),
+        Pick::Helpers(on) => crate::local_llm::set_helpers(on),
+        Pick::Connectors(on) => crate::local_llm::set_connectors(on),
+        Pick::AddServer => add_model_server(),
+        Pick::Keep => Ok(()),
+    };
+    if let Err(why) = done {
+        ask(&Dialog {
+            tone: Tone::Error,
+            title: "The model was not changed",
+            text: &why,
+            buttons: &["OK"],
+            default: 0,
+            check: None,
+        });
+    }
+    with_app(|app| app.show_defaults());
 }
 
 /// A chat's pick of a model on another backend, see [`App::folio_move`].
@@ -4256,60 +4218,6 @@ fn confirm_leaves(m: &FolioMove) -> bool {
         default: 0,
         check: None,
     }) == Some(1)
-}
-
-/// Every model new sessions can be put on, of every server that
-/// answered, each with its line in the Account menu, in the menu's order.
-/// One that cannot call tools is left out: a session cannot work without
-/// them, though the small helper jobs can. One too large for its graphics
-/// card is offered, and says so.
-fn model_choices(
-    found: &[horadric_core::backend::Found],
-) -> Vec<(horadric_core::backend::Choice, String)> {
-    found
-        .iter()
-        .flat_map(|f| {
-            (f.chat_models().into_iter())
-                .filter(crate::local_llm::calls_tools)
-                .map(|m| {
-                    let slow = crate::local_llm::too_large(&m);
-                    let choice = horadric_core::backend::Choice {
-                        server: f.server.url.clone(),
-                        model: m.name,
-                    };
-                    let label = match slow {
-                        true => format!(
-                            "{}, {}",
-                            model_label(&choice),
-                            horadric_core::local_llm::TOO_LARGE
-                        ),
-                        false => model_label(&choice),
-                    };
-                    (choice, label)
-                })
-        })
-        .collect()
-}
-
-/// Why the model chosen for new sessions is not among those the menu
-/// offers: its server lists it and it cannot call tools, or nothing
-/// answered for it.
-fn not_offered(
-    found: &[horadric_core::backend::Found],
-    chosen: &horadric_core::backend::Choice,
-) -> &'static str {
-    let listed = found.iter().any(|f| {
-        f.server.url == chosen.server && f.chat_models().iter().any(|m| m.name == chosen.model)
-    });
-    match listed {
-        true => "cannot call tools",
-        false => "not answering",
-    }
-}
-
-fn model_label(c: &horadric_core::backend::Choice) -> String {
-    let host = horadric_core::local_llm::host_of(&c.server);
-    format!("{} on {host}", c.model)
 }
 
 /// "Add a model server...": asks for its address, then for its token,
@@ -6810,19 +6718,27 @@ impl App {
         self.reconcile(true);
     }
 
-    /// A setting picked in the usage window. Sessions take it as they
-    /// start or resume. Running ones switch too where Claude Code has a
-    /// command for it, typed in once each is free, unless one chose the
-    /// setting with its own arguments.
-    fn set_default(&mut self, setting: Setting, value: Option<String>) {
+    /// A setting picked in the usage window, the Settings window, by the
+    /// Hireling or on a phone. Sessions take it as they start or resume.
+    /// A new effort is typed into the running ones too, once each is
+    /// free, unless one chose its own with its arguments. A new model
+    /// never is: the human wants a pick there to leave running work
+    /// alone, and changes one chat's model in that chat.
+    ///
+    /// One of Claude's models picked takes new sessions off a local one,
+    /// first, so a choice that cannot be saved changes nothing.
+    fn set_default(&mut self, setting: Setting, value: Option<String>) -> Result<(), String> {
+        if setting == Setting::Model {
+            crate::local_llm::choose_default(None)?;
+        }
         if let Some(command) = setting.command(value.as_deref()) {
             let terminals = (self.consoles.iter())
                 .filter(|(_, c)| c.claude && c.exit_code().is_none())
                 .map(|(id, c)| (id, &c.args));
             let chats = (self.folio_args.iter()).filter(|(id, _)| self.folios.contains_key(*id));
-            // A model and an effort of Claude's mean nothing to a session
-            // on a model server, which would take the name and fail.
-            let claudes = matches!(setting, Setting::Model | Setting::Effort);
+            // An effort of Claude's means nothing to a session on a model
+            // server.
+            let claudes = setting == Setting::Effort;
             let local: HashSet<String> = match (claudes, self.shared.registry.lock()) {
                 (true, Ok(r)) => (r.all().filter(|s| s.backend.is_local()))
                     .map(|s| s.id.clone())
@@ -6839,12 +6755,26 @@ impl App {
             }
         }
         self.shared.defaults.borrow_mut().set(setting, value);
+        self.show_defaults();
+        self.save();
+        self.switch_free();
+        Ok(())
+    }
+
+    /// [`App::set_default`] from a list or a slider in a window, with
+    /// nobody to hand a failure to.
+    fn set_default_or_log(&mut self, setting: Setting, value: Option<String>) {
+        if let Err(e) = self.set_default(setting, value) {
+            eprintln!("horadric: cannot change the default {}: {e}", setting.label());
+        }
+    }
+
+    /// Shows what new sessions start with again, wherever it is shown.
+    fn show_defaults(&self) {
         if let Some(u) = &self.usage_window {
             u.invalidate();
         }
         self.refresh_settings();
-        self.save();
-        self.switch_free();
     }
 
     /// Types the next waiting command into each session free for it. One
@@ -7495,7 +7425,11 @@ impl App {
         if let Some(old) = self.dropdown.replace(d) {
             old.destroy();
         }
-        let whose = self.dropdown.as_ref().map(|d| d.whose);
+        self.light_row(self.dropdown.as_ref().map(|d| d.whose));
+    }
+
+    /// Lights the row whose list is open, None once it has closed.
+    fn light_row(&self, whose: Option<Whose>) {
         let i = match whose {
             Some(Whose::Default(setting)) => Setting::ALL.iter().position(|s| *s == setting),
             _ => None,
@@ -7564,6 +7498,7 @@ impl App {
             switch_accounts: self.switch_accounts,
             terminal_sessions: !self.chat_sessions,
             defaults: self.shared.defaults(),
+            starts_on: model_list::StartsOn::now(),
             autostart: (!horadric_hooks::dev()).then(autostart::is_enabled),
             explorer: (!horadric_hooks::dev()).then(explorer::is_installed),
             discord: self.discord,
@@ -8620,7 +8555,7 @@ impl App {
             }
             Field::Default(setting) => {
                 if let Some(value) = default_picked(setting, i) {
-                    self.set_default(setting, value);
+                    self.set_default_or_log(setting, value);
                 }
             }
             Field::Project => {
@@ -12146,10 +12081,10 @@ impl App {
                         u.invalidate();
                     }
                     if let Some(value) = pick {
-                        self.set_default(setting, value);
+                        self.set_default_or_log(setting, value);
                     }
                 }
-                Input::SetDefault(setting, value) => self.set_default(setting, value),
+                Input::SetDefault(setting, value) => self.set_default_or_log(setting, value),
                 Input::SettingsClick(field, row) => self.settings_click(field, row),
                 Input::SettingsPicked(field, pick) => self.settings_picked(field, pick),
                 Input::SettingsClosed => self.close_settings(),
@@ -13362,63 +13297,6 @@ mod tests {
             ..d
         };
         assert_eq!(local_defaults(&plan).flags(&[]), ["--permission-mode", "plan"]);
-    }
-
-    #[test]
-    fn the_menu_lists_every_chat_model_of_every_server() {
-        use horadric_core::backend::{Found, Kind, Server};
-        use horadric_core::local_llm::Model;
-        let model = |name: &str, embedding| Model {
-            name: name.into(),
-            detail: String::new(),
-            embedding,
-        };
-        let detailed = |name: &str, detail: &str| Model {
-            name: name.into(),
-            detail: detail.into(),
-            embedding: false,
-        };
-        let on = |url: &str, models| Found {
-            server: Server {
-                url: url.into(),
-                kind: Kind::Other,
-                added_by_hand: false,
-            },
-            models,
-            contexts: Vec::new(),
-            answered_at: 0,
-        };
-        let found = [
-            on(
-                "http://localhost:11434",
-                vec![model("qwen3:14b", false), model("nomic-embed-text", true)],
-            ),
-            on("http://gpu-box:8000", vec![model("coder", false)]),
-        ];
-        let labels = |found: &[Found]| -> Vec<String> {
-            model_choices(found).into_iter().map(|(_, l)| l).collect()
-        };
-        assert_eq!(labels(&found), ["qwen3:14b on localhost:11434", "coder on gpu-box:8000"]);
-        // One that cannot call tools is no default for sessions, and one
-        // larger than the graphics card says so.
-        let slow = format!("14B, {}", horadric_core::local_llm::TOO_LARGE);
-        let found = [on(
-            "http://localhost:11434",
-            vec![
-                detailed("gemma3:4b", "4B, no tools"),
-                detailed("big:70b", &slow),
-            ],
-        )];
-        assert_eq!(
-            labels(&found),
-            ["big:70b on localhost:11434, larger than the graphics card, slow"]
-        );
-        let choice = |model: &str| horadric_core::backend::Choice {
-            server: "http://localhost:11434".into(),
-            model: model.into(),
-        };
-        assert_eq!(not_offered(&found, &choice("gemma3:4b")), "cannot call tools");
-        assert_eq!(not_offered(&found, &choice("gone:1b")), "not answering");
     }
 
     fn grid() -> Grid {

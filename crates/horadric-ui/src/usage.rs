@@ -44,6 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::app::{self, Input};
 use crate::finder::{Anchor, Search};
 use crate::layout::{self, Rect, UsageHit, UsageLayout};
+use crate::model_list::StartsOn;
 use crate::render::{SettingLook, Target, UsageScene};
 use crate::tip;
 use crate::window::Shared;
@@ -346,6 +347,7 @@ impl UsageWindow {
         }
         let usage = self.shared.usage_now();
         let defaults = self.shared.defaults();
+        let starts_on = StartsOn::now();
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -370,7 +372,7 @@ impl UsageWindow {
                         };
                         SettingLook {
                             label: s.label(),
-                            value: s.name_of(value).to_string(),
+                            value: starts_on.value(s, s.name_of(value)),
                             stop: s.is_scale().then(|| {
                                 let at = all.iter().position(|v| *v == value).unwrap_or(0);
                                 (at, all.len())

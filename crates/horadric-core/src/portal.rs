@@ -892,8 +892,21 @@ pub fn settings_models<'a>(
 /// The model new sessions start on, for the `sessions` message: the
 /// default picked in Horadric (`value`, null for none), the model that
 /// runs then and what chose it, and the choices a phone may pick from.
-pub fn model_entry(chosen: Option<&str>, env: Option<&str>, settings: Option<&str>) -> Value {
-    let (model, from) = effective_model(chosen, env, settings);
+/// `local` names the local model new sessions start on instead, if one is
+/// chosen: `value` is null then, so each of Claude's is a change.
+pub fn model_entry(
+    chosen: Option<&str>,
+    env: Option<&str>,
+    settings: Option<&str>,
+    local: Option<&str>,
+) -> Value {
+    let (chosen, model, from) = match local {
+        Some(l) => (None, Some(l), ModelFrom::Horadric),
+        None => {
+            let (model, from) = effective_model(chosen, env, settings);
+            (chosen, model, from)
+        }
+    };
     let name = |m: &str| {
         Setting::Model
             .choices()
@@ -1651,9 +1664,13 @@ mod tests {
             settings_model(&json!({"model": "opus", "hooks": {}})),
             Some("opus")
         );
-        let entry = model_entry(None, None, Some("claude-opus-5-5"));
+        let entry = model_entry(None, None, Some("claude-opus-5-5"), None);
         assert_eq!(entry["name"], "Opus 5.5");
         assert_eq!(entry["from"], "settings");
+        assert!(entry["value"].is_null());
+        let entry = model_entry(Some("claude-opus-5-5"), None, None, Some("qwen3:14b"));
+        assert_eq!(entry["name"], "qwen3:14b");
+        assert_eq!(entry["from"], "horadric");
         assert!(entry["value"].is_null());
     }
 

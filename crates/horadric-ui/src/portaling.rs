@@ -539,6 +539,7 @@ impl App {
             chosen.as_deref(),
             env.as_deref(),
             crate::accounts::settings_model().as_deref(),
+            crate::model_list::StartsOn::now().local().as_deref(),
         );
     }
 
@@ -1546,8 +1547,7 @@ impl Serve for Here<'_> {
 
     fn model_set(&mut self, model: Option<String>) -> Result<(), String> {
         self.0
-            .set_default(horadric_core::usage::Setting::Model, model);
-        Ok(())
+            .set_default(horadric_core::usage::Setting::Model, model)
     }
 
     fn stop(&mut self, id: &str) -> Result<(), String> {

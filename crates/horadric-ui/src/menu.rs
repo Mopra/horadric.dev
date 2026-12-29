@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use std::rc::Rc;
 
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DWM_WINDOW_CORNER_PREFERENCE,
@@ -42,6 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::appear;
 use crate::backdrop;
+use crate::dropdown;
 use crate::field;
 use crate::layout::{self, MenuLayout, MenuLine};
 use crate::render::{self, MenuLook, MenuScene, Target};
@@ -139,6 +140,16 @@ pub fn release() {
 /// Shows a menu at the cursor and returns the id picked. Runs a modal loop,
 /// so the caller must not hold anything the message handlers need.
 pub fn popup(items: &[Item]) -> Option<usize> {
+    popup_at(items, None)
+}
+
+/// [`popup`], dropped from `row`, a row of a window in screen pixels, as
+/// that row's list, or standing on it when there is no room below.
+pub fn popup_under(items: &[Item], row: RECT) -> Option<usize> {
+    popup_at(items, Some(row))
+}
+
+fn popup_at(items: &[Item], row: Option<RECT>) -> Option<usize> {
     if let Some(picked) = crate::acting::menu(items) {
         return picked;
     }
@@ -146,6 +157,9 @@ pub fn popup(items: &[Item]) -> Option<usize> {
     let mut at = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut at);
+    }
+    if let Some(r) = &row {
+        (at.x, at.y) = (r.left, r.top);
     }
     let menu = Box::new(Menu {
         shared,
@@ -155,7 +169,7 @@ pub fn popup(items: &[Item]) -> Option<usize> {
         armed: Cell::new(false),
         resting: Cell::new(None),
     });
-    if let Err(e) = menu.open_root(items.to_vec(), at) {
+    if let Err(e) = menu.open_root(items.to_vec(), at, row) {
         eprintln!("horadric: cannot show a menu: {e}");
         return None;
     }
@@ -272,7 +286,7 @@ impl Menu {
             .unwrap_or_default()
     }
 
-    fn open_root(&self, items: Vec<Item>, at: POINT) -> Result<()> {
+    fn open_root(&self, items: Vec<Item>, at: POINT, row: Option<RECT>) -> Result<()> {
         let monitor = unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) };
         let (mut dx, mut dy) = (96u32, 96u32);
         unsafe {
@@ -282,7 +296,14 @@ impl Menu {
         let work = work_area(at);
         let (layout, text) = self.lay_out(&items, s, work);
         let size = px(layout.size, s);
-        let (x, y) = layout::menu_place((at.x, at.y), size, work);
+        let (x, y) = match row {
+            Some(r) => {
+                let drop = (dropdown::DROP * s).round() as i32;
+                let y = dropdown::place(r.top, r.bottom, size.1, drop, (work[1], work[3]));
+                (r.left.min(work[2] - size.0).max(work[0]), y)
+            }
+            None => layout::menu_place((at.x, at.y), size, work),
+        };
         let hwnd = self.create(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, (x, y), size)?;
         self.push(hwnd, items, text, layout, (x, y), size, s);
         unsafe {

@@ -46,7 +46,7 @@ use crate::window::Shared;
 pub(crate) const CLASS: PCWSTR = w!("HoradricDropdown");
 
 /// How far below its row the list drops, in DIPs.
-const DROP: f32 = 4.0;
+pub(crate) const DROP: f32 = 4.0;
 
 /// Whose list it is, which is who hears what was picked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,7 +414,7 @@ struct List {
 /// below it, or above it when there is no room below, or as high as the
 /// work area lets it when there is room on neither side, as a long list
 /// of fonts can need.
-fn place(top: i32, bottom: i32, h: i32, drop: i32, (work_top, work_bottom): (i32, i32)) -> i32 {
+pub(crate) fn place(top: i32, bottom: i32, h: i32, drop: i32, (work_top, work_bottom): (i32, i32)) -> i32 {
     let below = bottom + drop;
     let above = top - drop - h;
     if below + h <= work_bottom {
@@ -476,7 +476,7 @@ mod tests {
 
     #[test]
     fn the_note_says_when_a_pick_takes_hold() {
-        assert!(note(Setting::Model).starts_with("Running"));
+        assert!(note(Setting::Model).starts_with("From the next"));
         assert!(note(Setting::Effort).starts_with("Running"));
         assert!(note(Setting::Permissions).starts_with("From the next"));
     }

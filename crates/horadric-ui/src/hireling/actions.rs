@@ -13,12 +13,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use horadric_core::hireling_act::{self as act, Choice, Deed, Step};
+use horadric_core::Setting;
 use horadric_hooks::listener::Reply;
 use serde_json::json;
 
 use super::super::runner::{self, runeword};
 use super::super::{
-    account_menu, outside, outside_from, portal_key, project_menu, tab_menu, tile_menu, tray_menu,
+    account_menu, model_menu, outside, outside_from, portal_key, project_menu, tab_menu, tile_menu, tray_menu,
     web_menu, with_app, App, Input, ProjectRead,
 };
 use crate::acting::{self, Script};
@@ -137,13 +138,14 @@ enum Group {
     Hireling,
     Tray,
     Accounts,
+    Models,
     Portal,
     Window,
 }
 
 impl Group {
     /// In the order a name is looked for: what was named first.
-    const ALL: [Group; 18] = [
+    const ALL: [Group; 19] = [
         Group::Quest,
         Group::Stone,
         Group::Session,
@@ -160,6 +162,7 @@ impl Group {
         Group::Hireling,
         Group::Tray,
         Group::Accounts,
+        Group::Models,
         Group::Portal,
         Group::Window,
     ];
@@ -182,6 +185,7 @@ impl Group {
             Group::Hireling => "The Hireling's orb",
             Group::Tray => "The tray",
             Group::Accounts => "Claude accounts",
+            Group::Models => "The model for new sessions",
             Group::Portal => "Town Portal",
             Group::Window => "The stage's window",
         }
@@ -318,6 +322,7 @@ fn click(g: Group, t: &Target) -> Option<()> {
         Group::Hireling => orb::open_menu(),
         Group::Tray => tray_menu(with_app(|a| a.notify)?),
         Group::Accounts => account_menu(),
+        Group::Models => model_menu(None),
         Group::Portal => {
             if !portal_open() {
                 return None;
@@ -1678,6 +1683,7 @@ fn reach(input: &Input) -> Reach {
         Input::FilesChanged(_) | Input::Arrange => Reach::Internal,
         Input::Folded => Reach::Act(Deed::FoldList),
         Input::Spotlight => Reach::Internal,
+        Input::SettingMenu(Setting::Model, _) => Reach::Menu(Group::Models),
         Input::SettingMenu(..)
         | Input::Picked(..)
         | Input::SettingsClick(..)

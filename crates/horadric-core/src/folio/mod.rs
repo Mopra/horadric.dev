@@ -242,7 +242,7 @@ pub enum Notice {
 /// What a session on a model server says when the server would not take
 /// its token, where one of Claude's is offered a login.
 pub const LOCAL_REFUSED: &str =
-    "The local server refused the token. Add the server again in the Account menu with the right one.";
+    "The local server refused the token. Add the server again at the bottom of the usage window's Model list, with the right one.";
 
 /// What a failure of a model server's is called, by the kinds
 /// [`crate::session::local_failure`] gives. None of Claude's limits,

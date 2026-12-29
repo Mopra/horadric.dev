@@ -509,9 +509,21 @@ fn change(w: &Wanted, reply: &Reply) -> Result<Option<(String, bool)>, String> {
                 let all = app(|a| choices(a, *field))?;
                 let at = pick_value(&all, &w.value)
                     .map_err(|why| format!("{} takes no such value. {why}", e.label))?;
+                // The pick has nobody to tell that it could not be saved.
+                if let (Field::Default(Setting::Model), Some(why)) =
+                    (field, crate::local_llm::trouble())
+                {
+                    return Err(why);
+                }
                 app(|a| a.settings_picked(*field, Some(at)))?;
-                if let Field::Default(Setting::Model | Setting::Effort) = field {
-                    said.push_str(" Running sessions switch as each is free.");
+                match field {
+                    Field::Default(Setting::Model) => {
+                        said.push_str(" Running sessions keep the model they are on.");
+                    }
+                    Field::Default(Setting::Effort) => {
+                        said.push_str(" Running sessions switch as each is free.");
+                    }
+                    _ => {}
                 }
             }
             Way::Switch(on) => {

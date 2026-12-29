@@ -512,6 +512,9 @@ pub struct Values {
     pub animations: bool,
     /// What the sessions Horadric starts get.
     pub defaults: Defaults,
+    /// Whose model new sessions start on: Claude's default above, or a
+    /// local one in its place.
+    pub starts_on: crate::model_list::StartsOn,
     /// Claude Code switches account by itself when one runs out.
     pub switch_accounts: bool,
     /// New Claude sessions open in a terminal, not as a Folio, a chat.
@@ -784,8 +787,8 @@ pub fn lines(section: Section, v: &Values) -> Vec<Line> {
                 .iter()
                 .chain([&Setting::Workflow])
                 .map(|s| {
-                    let value = s.name_of(v.defaults.get(*s));
-                    line(Field::Default(*s), s.label(), value, Control::List)
+                    let value = v.starts_on.value(*s, s.name_of(v.defaults.get(*s)));
+                    line(Field::Default(*s), s.label(), &value, Control::List)
                 })
                 .collect();
             let (word, c) = switch(v.switch_accounts);
@@ -2453,6 +2456,7 @@ pub(crate) mod tests {
                 effort: Some("xhigh".into()),
                 ..Default::default()
             },
+            starts_on: Default::default(),
             switch_accounts: false,
             terminal_sessions: false,
             autostart: Some(true),
