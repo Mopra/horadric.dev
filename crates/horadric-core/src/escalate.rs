@@ -75,7 +75,7 @@ fn strip_word<'a>(note: &'a str, word: &str) -> Option<&'a str> {
 /// Whether the model a quest with `notes` starts on is the one an
 /// `Escalated:` line chose: no human line, and no Warriv line after it.
 pub fn chosen_by_escalation(notes: &[String]) -> bool {
-    if notes.iter().any(|n| tasks::model_line(n).is_some()) {
+    if human_holds(notes) {
         return false;
     }
     notes
@@ -106,6 +106,12 @@ pub fn launched_model(args: &[String]) -> Option<&str> {
     out
 }
 
+/// Whether a human's `Model:` line holds the quest on its model. Not one
+/// that says local: see [`tasks::model_of`].
+fn human_holds(notes: &[String]) -> bool {
+    (notes.iter().find_map(|n| tasks::model_line(n))).is_some_and(|m| m != tasks::LOCAL)
+}
+
 /// How a run went wrong, in the words its escalation line gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Struggle {
@@ -115,6 +121,12 @@ pub enum Struggle {
     SentBack,
     /// It landed, but this check failed on it.
     Red(String),
+    /// A local quest never ran: no model server answered.
+    NoServer,
+    /// A local quest never ran: it would have had no worktree of its own.
+    NoTree,
+    /// A local quest never ran: its session did not start, for this.
+    NoStart(String),
 }
 
 impl Struggle {
@@ -123,18 +135,57 @@ impl Struggle {
             Struggle::Blocked => "blocked".to_string(),
             Struggle::SentBack => "sent back by review".to_string(),
             Struggle::Red(check) => format!("checks red on `{check}`"),
+            Struggle::NoServer => "no local model server answers".to_string(),
+            Struggle::NoTree => "no worktree of its own to run in".to_string(),
+            Struggle::NoStart(why) => {
+                format!("its local session did not start: {}", tasks::one_line(why))
+            }
         }
+    }
+}
+
+/// What the runner does with an open quest on the local rung.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalStart {
+    /// It starts, on the local model, in a worktree of its own.
+    Run,
+    /// Another local quest runs on the server, so it waits its turn: one
+    /// GPU answers one session at a time, and two would both crawl.
+    Wait,
+    /// It can not run locally, so it goes one rung up for this.
+    Lift(Struggle),
+}
+
+/// How many quests may run on one model server at a time.
+pub const LOCAL_AT_ONCE: usize = 1;
+
+/// What becomes of an open local quest: `server_up` whether a model
+/// server with a model to run answers, `repository` whether its project
+/// can give it a worktree, `running` how many quests run on that server
+/// now. A local model runs unwatched with prompts bypassed, so never in
+/// the checkout the human and other sessions work in, and a quest is
+/// lifted rather than left waiting on a server that may never come.
+pub fn local_start(server_up: bool, repository: bool, running: usize) -> LocalStart {
+    if !server_up {
+        LocalStart::Lift(Struggle::NoServer)
+    } else if !repository {
+        LocalStart::Lift(Struggle::NoTree)
+    } else if running >= LOCAL_AT_ONCE {
+        LocalStart::Wait
+    } else {
+        LocalStart::Run
     }
 }
 
 /// The line that moves `task` from `from` one tier up after `why`: None
 /// when a human chose its model, `from` is the default model (which is
-/// not known here) or opus already.
+/// not known here) or opus already. `from` may be a local run's
+/// `local:<model>`.
 fn step(task: &Task, from: &str, why: &Struggle) -> Option<String> {
-    if task.notes.iter().any(|n| tasks::model_line(n).is_some()) {
+    if human_holds(&task.notes) {
         return None;
     }
-    let from = MODELS.into_iter().find(|m| *m == from)?;
+    let from = MODELS.into_iter().find(|m| *m == rung(from))?;
     Some(format!(
         "{ESCALATED} {}, from {from}: {}",
         up(from)?,
@@ -145,11 +196,25 @@ fn step(task: &Task, from: &str, why: &Struggle) -> Option<String> {
 /// The line that moves `task` one tier above the model it starts on,
 /// after `why`, for its next fresh start. Once per quest, so a quest that
 /// keeps struggling never climbs on its own and its notes say it once.
+/// The step off the local rung is not that once: it only brings the quest
+/// to where Claude's ladder starts.
 pub fn escalation(task: &Task, why: &Struggle) -> Option<String> {
-    if task.notes.iter().any(|n| escalated_line(n).is_some()) {
+    let off_local = Some(MODELS[1]);
+    let climbed = |n: &String| escalated_line(n).is_some_and(|m| Some(m) != off_local);
+    if task.notes.iter().any(climbed) {
         return None;
     }
     step(task, task.model()?, why)
+}
+
+/// `text` with the local quest `title` lifted one rung for `why`, before
+/// any run: None when it is not on the local rung, or not in the list.
+pub fn lift_local(text: &str, title: &str, why: &Struggle) -> Option<String> {
+    let task = tasks::parse(text).into_iter().find(|t| t.title == title)?;
+    if task.model() != Some(tasks::LOCAL) {
+        return None;
+    }
+    add_note(text, title, &step(&task, tasks::LOCAL, why)?)
 }
 
 /// The line that starts a fix-up quest for `task`, whose run on `ran`
@@ -484,6 +549,75 @@ mod tests {
         assert_eq!(up("sonnet"), Some("opus"));
         assert_eq!(up("opus"), None);
         assert_eq!(up("gpt"), None);
+    }
+
+    #[test]
+    fn a_local_quest_runs_waits_its_turn_or_is_lifted() {
+        assert_eq!(local_start(true, true, 0), LocalStart::Run);
+        assert_eq!(local_start(true, true, 1), LocalStart::Wait);
+        assert_eq!(local_start(true, true, 3), LocalStart::Wait);
+        // Nothing to wait for: it goes to Claude's cheapest instead.
+        assert_eq!(
+            local_start(false, true, 1),
+            LocalStart::Lift(Struggle::NoServer)
+        );
+        // Never in the checkout others work in.
+        assert_eq!(
+            local_start(true, false, 0),
+            LocalStart::Lift(Struggle::NoTree)
+        );
+    }
+
+    #[test]
+    fn a_local_quest_is_lifted_to_haiku_and_still_climbs_once_from_there() {
+        let log = "- [ ] Q\n  Warriv: Model: local\n- [ ] Other\n  Model: haiku\n";
+        let lifted = lift_local(log, "Q", &Struggle::NoServer).unwrap();
+        assert!(lifted.contains("  Escalated: haiku, from local: no local model server answers\n"));
+        let q = parse(&lifted).remove(0);
+        assert_eq!(q.model(), Some("haiku"));
+        assert!(chosen_by_escalation(&q.notes));
+        // Lifted once: it is no local quest any more.
+        assert_eq!(lift_local(&lifted, "Q", &Struggle::NoServer), None);
+        assert_eq!(lift_local(log, "Other", &Struggle::NoServer), None);
+        assert_eq!(lift_local(log, "Missing", &Struggle::NoServer), None);
+        // The lift is not the quest's one escalation.
+        assert_eq!(
+            escalation(&q, &Struggle::Blocked).as_deref(),
+            Some("Escalated: sonnet, from haiku: blocked")
+        );
+        let twice = quest(
+            "  Warriv: Model: local\n  Escalated: haiku, from local: blocked\n  \
+             Escalated: sonnet, from haiku: blocked\n",
+        );
+        assert_eq!(escalation(&twice, &Struggle::Blocked), None);
+        let why = Struggle::NoStart("The server\nrefused".into());
+        let line = lift_local(log, "Q", &why).unwrap();
+        assert!(line.contains("from local: its local session did not start: The server refused\n"));
+    }
+
+    #[test]
+    fn a_struggling_local_run_escalates_as_any_rung_does_a_humans_too() {
+        let warrivs = quest("  Warriv: Model: local\n");
+        assert_eq!(
+            escalation(&warrivs, &Struggle::Blocked).as_deref(),
+            Some("Escalated: haiku, from local: blocked")
+        );
+        // A human's local line does not hold the quest on a model that
+        // could not do it.
+        let humans = quest("  Model: local\n");
+        assert_eq!(
+            escalation(&humans, &Struggle::SentBack).as_deref(),
+            Some("Escalated: haiku, from local: sent back by review")
+        );
+        assert_eq!(escalation(&quest("  Model: haiku\n"), &Struggle::Blocked), None);
+        // The fix-up of a run that says which local model it was.
+        assert_eq!(
+            carried(&warrivs, "local:qwen3:14b", &Struggle::Red("cargo test".into())).as_deref(),
+            Some("Escalated: haiku, from local: checks red on `cargo test`")
+        );
+        let log = "- [ ] Q @q-1\n  Warriv: Model: local\n  Outcome: local:qwen3:14b, 9m, blocked\n";
+        let over = starts_over(log, "Q").unwrap();
+        assert!(over.contains("  Escalated: haiku, from local: blocked\n"));
     }
 
     #[test]

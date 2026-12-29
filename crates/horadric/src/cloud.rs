@@ -587,7 +587,9 @@ fn create_for(
         prompt: cloud::prompt(task, branch),
         environment: environment(ask, project, env, &repo).map_err(unmade)?,
         repo,
-        model: helper::model(task.model()).to_string(),
+        // The local rung names no model of Claude's, and the cloud has
+        // no model server: such a quest runs there on the default.
+        model: helper::model(task.claude_model()).to_string(),
     };
     let answer = helper::create_soon(ask.cli(), project, &spec);
     let sure = answer.as_ref().err().is_some_and(|f| f.unmade);

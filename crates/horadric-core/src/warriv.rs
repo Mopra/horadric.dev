@@ -42,6 +42,24 @@ pub fn is_warriv(id: &str) -> bool {
 /// brief read as leave to build) were Haiku's.
 pub const MODEL: &str = "sonnet";
 
+/// What Warriv is told of the local rung, under its system prompt: only
+/// while the human lets automation pick a local model (`automation`) and
+/// a model server answers (`server_up`). Told nothing, Warriv does not
+/// know the rung and so never assigns it. Warriv itself and its reviewers
+/// stay on Claude either way: judging work is not what a small model is
+/// trusted with.
+pub fn local_rung(automation: bool, server_up: bool) -> Option<&'static str> {
+    (automation && server_up).then_some(LOCAL_RUNG)
+}
+
+const LOCAL_RUNG: &str = "A rung below haiku is open now: `Model: local` runs a quest on a \
+     model served on this machine, which costs no Claude tokens. Give it only mechanical, \
+     well specified, low risk work with a clear check: a rename, a doc update, test \
+     scaffolding, a small contained fix. Never anything subtle, anything that cuts across \
+     the code, or anything touching Win32. One local quest runs at a time, in a worktree \
+     of its own. One that blocks, is sent back or finds no server is escalated to haiku by \
+     itself, so for work of that kind try local first.";
+
 /// The flags that choose session `id`'s model when it is a wake. A
 /// reviewer keeps the human's default, since it reads a whole diff once.
 pub fn model_args(id: &str) -> Vec<String> {
@@ -2264,6 +2282,26 @@ not green."
         assert!(model_args("warriv-review-4100").is_empty());
         assert!(model_args("warriv-s-rounds-the-whole-project-looked-70758").is_empty());
         assert!(model_args("fix-the-tiles-1").is_empty());
+    }
+
+    #[test]
+    fn warriv_hears_of_the_local_rung_only_when_it_may_use_it() {
+        let told = local_rung(true, true).unwrap();
+        for part in [
+            "`Model: local`",
+            "no Claude tokens",
+            "a rename",
+            "Never anything subtle",
+            "Win32",
+            "escalated to haiku by itself",
+        ] {
+            assert!(told.contains(part), "{part}");
+        }
+        assert_eq!(local_rung(false, true), None);
+        assert_eq!(local_rung(true, false), None);
+        assert_eq!(local_rung(false, false), None);
+        // Not told, it knows only Claude's three.
+        assert!(!system_prompt("hx", ".horadric/quests.md").contains("Model: local"));
     }
 
     #[test]

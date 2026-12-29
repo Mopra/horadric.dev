@@ -132,13 +132,22 @@ impl Task {
     /// Warriv's and over an `Escalated:` line, since neither ever changes a
     /// human's choice; of those two, the last written is the one that
     /// stands, so Warriv can still overrule an escalation it has seen.
+    /// A human's `Model: local` is the one that gives way to an
+    /// escalation, see [`model_of`].
     pub fn model(&self) -> Option<&'static str> {
         model_of(&self.notes)
     }
 
-    /// What its session is started with for its `Model:` line.
+    /// Its model as Claude Code's `--model` and the cloud take it: none
+    /// for [`LOCAL`], which names no model of Claude's, so whoever starts
+    /// it on Claude after all uses the default.
+    pub fn claude_model(&self) -> Option<&'static str> {
+        self.model().filter(|m| *m != LOCAL)
+    }
+
+    /// What its session on Claude is started with for its `Model:` line.
     pub fn model_args(&self) -> Vec<String> {
-        self.model()
+        self.claude_model()
             .map(|m| vec!["--model".into(), m.into()])
             .unwrap_or_default()
     }
@@ -302,6 +311,10 @@ pub fn model_line(note: &str) -> Option<&'static str> {
 }
 
 /// The model a quest with `notes` starts on, as [`Task::model`] tells it.
+/// A human's `Model: local` stands only until an `Escalated:` line: the
+/// local model may be switched off or not up to the quest, and a quest
+/// held on it then would wait for ever, where one lifted to Claude only
+/// costs more.
 pub fn model_of(notes: &[String]) -> Option<&'static str> {
     let human = notes.iter().find_map(|n| model_line(n));
     let machine = notes.iter().rev().find_map(|n| {
@@ -309,7 +322,12 @@ pub fn model_of(notes: &[String]) -> Option<&'static str> {
             .and_then(model_line)
             .or_else(|| crate::escalate::escalated_line(n))
     });
-    human.or(machine)
+    let lifted = human == Some(LOCAL)
+        && (notes.iter()).any(|n| crate::escalate::escalated_line(n).is_some());
+    match human {
+        Some(h) if !lifted => Some(h),
+        _ => machine.or(human),
+    }
 }
 
 /// What a `Part: <what>, in <files>` notes line names: one piece of a
@@ -2156,7 +2174,13 @@ pub fn system_prompt(horadric: &str, file: &str, list: Option<&str>) -> String {
 /// What a session that holds no quest is told about the log, so a human
 /// who speaks of quests in a new project, where no log exists yet, is
 /// understood. Short, since every such session carries it.
-pub fn log_prompt(horadric: &str, file: &str) -> String {
+pub fn log_prompt(horadric: &str, file: &str, local: bool) -> String {
+    // Only where a local model is there to run it: elsewhere the line
+    // would only send the quest round by an escalation.
+    let local = match local {
+        true => LOCAL_LINE,
+        false => "",
+    };
     format!(
         "Horadric keeps this project's quest log at {file}, a list of work for \
          agent sessions that Horadric starts one per quest; it may not exist yet. \
@@ -2164,10 +2188,14 @@ pub fn log_prompt(horadric: &str, file: &str) -> String {
          `{horadric} quest list`. Add one with `{horadric} quest add \"<title>\"`, \
          adding `--notes \"<what to do and why>\"` and `--after \"<other title>\"` \
          when it can only start once another quest is done; the first add creates \
-         the log. `{horadric} quest` with no arguments shows every command. A quest \
+         the log.{local} `{horadric} quest` with no arguments shows every command. A quest \
          you add is done by a session of its own, not by you. {FAN_OUT}"
     )
 }
+
+/// The clause that tells a session of the local rung, see [`log_prompt`].
+const LOCAL_LINE: &str = " A notes line `Model: local` runs a small, mechanical \
+     quest on this machine's own model, which costs no Claude tokens.";
 
 /// How every session Horadric starts is told to get work done: now, with
 /// subagents side by side, and a quest only for work that must wait.
@@ -2354,7 +2382,7 @@ mod tests {
 
     #[test]
     fn a_session_without_a_quest_still_learns_the_log() {
-        let p = log_prompt("hx", QUESTS_FILE);
+        let p = log_prompt("hx", QUESTS_FILE, false);
         assert!(p.contains("quest log at .horadric/quests.md"));
         assert!(p.contains("`hx quest list`"));
         assert!(p.contains("`hx quest add \"<title>\"`"));
@@ -2701,6 +2729,49 @@ mod tests {
         assert_eq!(after_line("AFTER: x"), Some("x"));
         assert_eq!(after_line("Aft"), None);
         assert_eq!(after_line("æøå: x"), None);
+    }
+
+    #[test]
+    fn a_local_quest_names_no_model_of_claudes() {
+        let quest = |notes: &str| parse(&format!("- [ ] Q\n{notes}")).remove(0);
+        let local = quest("  Model: local\n");
+        assert_eq!(local.model(), Some(LOCAL));
+        // Neither a launch nor the cloud is handed the word.
+        assert_eq!(local.claude_model(), None);
+        assert!(local.model_args().is_empty());
+        let haiku = quest("  Warriv: Model: haiku\n");
+        assert_eq!(haiku.claude_model(), Some("haiku"));
+        assert_eq!(haiku.model_args(), ["--model", "haiku"]);
+        assert_eq!(quest("").claude_model(), None);
+    }
+
+    #[test]
+    fn a_humans_local_line_gives_way_to_an_escalation_and_no_other_does() {
+        let model = |notes: &str| parse(&format!("- [ ] Q\n{notes}"))[0].model();
+        assert_eq!(model("  Model: local\n  Warriv: Model: opus\n"), Some(LOCAL));
+        assert_eq!(
+            model("  Model: local\n  Escalated: haiku, from local: blocked\n"),
+            Some("haiku")
+        );
+        assert_eq!(
+            model(
+                "  Model: local\n  Escalated: haiku, from local: blocked\n  \
+                 Escalated: sonnet, from haiku: blocked\n"
+            ),
+            Some("sonnet")
+        );
+        assert_eq!(
+            model("  Model: haiku\n  Escalated: sonnet, from haiku: blocked\n"),
+            Some("haiku")
+        );
+    }
+
+    #[test]
+    fn the_log_prompt_names_the_local_rung_only_where_there_is_one() {
+        assert!(!log_prompt("hx", QUESTS_FILE, false).contains("Model: local"));
+        let p = log_prompt("hx", QUESTS_FILE, true);
+        assert!(p.contains("`Model: local`"));
+        assert!(p.contains("no Claude tokens"));
     }
 
     #[test]
@@ -3248,7 +3319,7 @@ mod tests {
         // Subagents are the session's own call, not something the human asks for.
         assert!(system_prompt("hx", QUESTS_FILE, None).contains("without being asked"));
         assert!(system_prompt("hx", QUESTS_FILE, None).contains("never in a chain of quests"));
-        assert!(log_prompt("hx", QUESTS_FILE).contains("is done now, in this session"));
+        assert!(log_prompt("hx", QUESTS_FILE, false).contains("is done now, in this session"));
         assert!(!FAN_OUT.contains("  ") && !PLAN_WIDE.contains("  "));
         // Wrapped lines join with one space, not the source's indent.
         assert!(!system_prompt("hx", QUESTS_FILE, Some("C:/p/q.md")).contains("  "));

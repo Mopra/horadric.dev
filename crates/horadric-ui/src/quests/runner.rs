@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use horadric_core::backend::{self, Choice};
 use horadric_core::chronicle::{self, Happened};
 use horadric_core::escalate;
 use horadric_core::handoff;
@@ -428,6 +429,25 @@ pub(crate) fn write_run(dir: &Path, title: &str, run: Option<&escalate::Run>) {
     });
     if let Err(e) = wrote {
         eprintln!("horadric: cannot write how \"{title}\" ran: {e}");
+    }
+}
+
+/// What a quest on the local rung runs on, and whether its server
+/// answers. Whoever wrote `Model: local` chose it for that quest, so this
+/// does not ask whether automation may pick local models by itself.
+fn local_choice() -> (Option<Choice>, bool) {
+    let choice = crate::local_llm::best_choice();
+    let up = (choice.as_ref()).is_some_and(|c| crate::local_llm::up(&c.server));
+    (choice, up)
+}
+
+/// Lifts the local quest `title` in `dir` to haiku for `why`, said in the
+/// log line itself and here, so a quest that left the local rung without
+/// a run can be told from one that ran there.
+fn lift_local(dir: &Path, title: &str, why: &escalate::Struggle) {
+    eprintln!("horadric: \"{title}\" leaves the local rung for haiku: {why:?}");
+    if let Err(e) = file::update(dir, |text| escalate::lift_local(text, title, why)) {
+        eprintln!("horadric: cannot write that \"{title}\" was lifted: {e}");
     }
 }
 
@@ -1012,6 +1032,17 @@ pub(crate) trait Runner: Host {
     /// for a session that holds no quest.
     fn record_launch(&self, id: &str, args: &[String], extra: &[String]) {
         let all: Vec<String> = extra.iter().chain(args).cloned().collect();
+        let backend = (self.registry().lock().ok())
+            .and_then(|r| r.get(id).map(|s| s.backend.clone()))
+            .unwrap_or_default();
+        if backend.is_local() {
+            // `local:<model>`, so the run is counted on the local rung and
+            // never as one of Claude's. No escalation ends on that rung.
+            // By the name the human picked, not the copy Ollama runs.
+            let model = escalate::launched_model(&all).map(horadric_core::local_llm::shown_name);
+            let ran = backend::label(&backend, model.as_deref());
+            return self.keep_launch(id, &ran, |_| false);
+        }
         let model = escalate::launched_model(&all).unwrap_or(escalate::DEFAULT);
         // Escalated only when the quest's own line chose it, not the
         // session's arguments.
@@ -1119,6 +1150,7 @@ pub(crate) trait Runner: Host {
             system.push(tasks::log_prompt(
                 &horadric_command(),
                 file::rel(Path::new(&main)),
+                crate::local_llm::servers().is_ok_and(|s| !s.servers.is_empty()),
             ));
         }
         match &own_tree {
@@ -1172,6 +1204,19 @@ pub(crate) trait Runner: Host {
         if cloud::runs_there(&task) {
             return Err("it is marked to run in the cloud".into());
         }
+        // A quest on the local rung runs on a model server, or is lifted
+        // to haiku here and starts as any quest of Claude's. Its turn on
+        // the server is `start_next`'s to keep: a human's click takes it
+        // whatever else runs there.
+        let mut local = None;
+        if task.model() == Some(tasks::LOCAL) {
+            let (choice, up) = local_choice();
+            let repository = crate::worktree::main_tree(&dir).is_some();
+            match escalate::local_start(up, repository, 0) {
+                escalate::LocalStart::Lift(why) => lift_local(&dir, title, &why),
+                _ => local = choice,
+            }
+        }
         let id = self.unique_id(&tasks::slug(title));
         let taken = file::update(&dir, |text| tasks::take(text, line, title, &id))
             .map_err(|e| format!("cannot write {}: {e}", file::file(&dir).display()))?;
@@ -1204,25 +1249,56 @@ pub(crate) trait Runner: Host {
         };
         // A Folio unless Settings says new sessions open in a terminal:
         // automation follows the human's one switch back.
+        // A local model works with prompts bypassed and nobody watching,
+        // so it gets a worktree of its own in a trunk mode project too:
+        // never the checkout the human and other sessions work in.
+        let own_tree = parallel || local.is_some();
         let spec = SessionSpec {
             id: Some(id.clone()),
             name: Some(title.to_string()),
             prompt: Some(prompt),
-            place: if parallel {
+            place: if own_tree {
                 Workplace::OwnTree
             } else {
                 Workplace::Here
             },
             branch: Some(tasks::slug(title)),
             quiet: true,
+            // The model by name, since the choice may be another than the
+            // one new sessions default to. No model of Claude's goes with
+            // it: `Task::model_args` gives none for the local rung.
+            args: (local.iter())
+                .map(|c| format!("--model={}", c.model))
+                .collect(),
+            backend: local.as_ref().map(|c| c.backend()).unwrap_or_default(),
             ..SessionSpec::new(dir.clone(), self.chat_sessions())
         };
-        if let Err(e) = self.start_session(spec) {
+        let started = self.start_session(spec);
+        // Its worktree could not be made, and the start fell back to the
+        // main tree: the one place a local quest must not run.
+        let shared = started.is_ok() && local.is_some() && self.tree_of(&id).is_none();
+        if shared {
+            self.end(&id);
+        }
+        let failed = match (&started, shared) {
+            (Err(e), _) => Some((e.clone(), escalate::Struggle::NoStart(e.clone()))),
+            (Ok(_), true) => Some((
+                "no worktree could be made for its local session".to_string(),
+                escalate::Struggle::NoTree,
+            )),
+            (Ok(_), false) => None,
+        };
+        if let Some((e, why)) = failed {
+            // Lifted before it is opened again, so the next look starts
+            // it on haiku rather than trying the same server once more.
+            if local.is_some() {
+                lift_local(&dir, title, &why);
+            }
             self.unclaim(dir, line, title);
             self.refresh_boards(true);
             return Err(e);
         }
-        if parallel {
+        if own_tree {
             if let Some(s) = self
                 .registry()
                 .lock()
@@ -1854,8 +1930,11 @@ pub(crate) trait Runner: Host {
                 continue;
             }
             if held.is_none() && paced.is_none() {
-                self.start_next(key, b);
+                self.start_next(key, b, false);
             } else if b.mode.runs() {
+                // A local quest spends nothing of the limit that holds
+                // the others.
+                self.start_next(key, b, true);
                 waiting |= matches!(
                     tasks::next(
                         &b.tasks,
@@ -2335,7 +2414,7 @@ pub(crate) trait Runner: Host {
 
     /// Starts the next open item when the list runs by itself and nothing
     /// is in hand, or wakes the blocked one whose wait is over.
-    fn start_next(&mut self, key: &str, b: &Board) {
+    fn start_next(&mut self, key: &str, b: &Board, only_local: bool) {
         let now = unix_now();
         let gap = self
             .tasks()
@@ -2344,14 +2423,14 @@ pub(crate) trait Runner: Host {
             .is_some_and(|at| at.elapsed() < START_GAP);
         // The cloud first: it takes none of the places sessions here
         // have, but it is a start, and the gap is kept around it.
-        if !gap && self.cloud_next(key, b) {
+        if !only_local && !gap && self.cloud_next(key, b) {
             self.tasks_mut()
                 .started
                 .insert(key.to_string(), Instant::now());
             return;
         }
         let next = tasks::next(
-            &cloud::local(&b.tasks),
+            &self.local_turns(cloud::local(&b.tasks), only_local),
             b.mode,
             b.parallel,
             |id| self.holder(id),
@@ -2360,6 +2439,19 @@ pub(crate) trait Runner: Host {
         let (Next::Start(i) | Next::Resume(i)) = next else {
             return;
         };
+        // What goes on again is a session of Claude's, or one whose block
+        // the human answers: neither is this look's to start.
+        if only_local && matches!(next, Next::Resume(_)) {
+            return;
+        }
+        // Without a repository the quest would be lifted to haiku as it
+        // is taken, and start on the limit this look works around.
+        let lifts = || {
+            (self.project_dir(key)).is_none_or(|d| crate::worktree::main_tree(&d).is_none())
+        };
+        if only_local && lifts() {
+            return;
+        }
         if gap {
             return;
         }
@@ -2382,6 +2474,56 @@ pub(crate) trait Runner: Host {
             }
             Err(e) => eprintln!("horadric: the runner cannot start \"{}\": {e}", t.title),
         }
+    }
+
+    /// The list `view` as the runner sees it for the local rung, line for
+    /// line: an open local quest whose server is busy with another waits
+    /// its turn, passed by so the quests behind it start. With
+    /// `only_local`, while a limit of Claude's holds, every other open
+    /// quest is passed by too, and so is a local one that would be lifted
+    /// to Claude.
+    fn local_turns(&self, view: Vec<Task>, only_local: bool) -> Vec<Task> {
+        let open_local = |t: &Task| t.mark == Mark::Open && t.model() == Some(tasks::LOCAL);
+        if !only_local && !view.iter().any(open_local) {
+            return view;
+        }
+        // Asked once a look, and only where a local quest is open.
+        let start = (view.iter().any(open_local)).then(|| {
+            let (choice, up) = local_choice();
+            let running = choice.map_or(0, |c| self.local_running(&c.server));
+            escalate::local_start(up, true, running)
+        });
+        view.into_iter()
+            .map(|t| {
+                let waits = match (open_local(&t), &start) {
+                    (true, Some(escalate::LocalStart::Run)) => false,
+                    (true, Some(escalate::LocalStart::Wait)) => true,
+                    (true, _) => only_local,
+                    (false, _) => only_local && t.mark == Mark::Open,
+                };
+                match waits {
+                    true => cloud::passed_by(t),
+                    false => t,
+                }
+            })
+            .collect()
+    }
+
+    /// How many quests are being worked on the model server at `server`.
+    /// A blocked one is not: its session sits idle until it is answered.
+    fn local_running(&self, server: &str) -> usize {
+        let on: HashSet<String> = match self.registry().lock() {
+            Ok(r) => (r.all())
+                .filter(|s| s.backend.server() == Some(server))
+                .map(|s| s.id.clone())
+                .collect(),
+            Err(_) => return 0,
+        };
+        (self.boards().borrow().values())
+            .flat_map(|b| &b.tasks)
+            .filter(|t| t.mark == Mark::Working)
+            .filter(|t| t.holder.as_ref().is_some_and(|h| on.contains(h)))
+            .count()
     }
 
     /// Removes a session's worktree, and has the app hear of a branch that

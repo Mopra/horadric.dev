@@ -770,6 +770,15 @@ pub(crate) trait Warriv: Host {
             prompt.push_str("\n\n");
             prompt.push_str(&runs);
         }
+        // Asked at every start, so Warriv stops assigning the rung the
+        // wake after the human closes it or the server goes away.
+        let automation = crate::local_llm::automation();
+        let up = automation
+            && crate::local_llm::best_choice().is_some_and(|c| crate::local_llm::up(&c.server));
+        if let Some(rung) = warriv::local_rung(automation, up) {
+            prompt.push_str("\n\n");
+            prompt.push_str(rung);
+        }
         prompt.push_str("\n\n");
         prompt.push_str(&memory_prompt(cwd));
         (tools, prompt)

@@ -1,0 +1,145 @@
+# Local models
+
+How Horadric uses a language model served on this PC or the local
+network beside Claude. Read it when your work touches a session's
+backend, the quest runner's model choice, or one of the small helper
+jobs.
+
+## What it is
+
+A session can be answered by a model server (Ollama, LM Studio,
+llama.cpp, or anything else that speaks the Anthropic Messages API at
+`/v1/messages`) instead of by Anthropic. It is still the unmodified
+`claude` CLI: Horadric only points it at the server through its
+environment, so hooks, tiles, the Folio and the quest log work as before.
+
+The reasons are privacy (the conversation never leaves the network) and
+cost (a local model spends no Claude tokens).
+
+The first version came from an outside contribution, PR #38.
+
+**Anthropic does not support Claude Code on models that are not
+Claude's.** This works because of how Claude Code reads its environment
+today, and it can break when Claude Code changes.
+
+## How a session picks its backend
+
+The backend is a property of each session (`backend::Backend`, Claude or
+`Local { server }`) and is saved with it. A session started on a local
+model never comes back on Claude by itself.
+
+- A session the human starts takes the saved default choice, or Claude
+  when none is saved. The menu that starts it can say otherwise.
+- What Horadric starts by itself (quests, Warriv, errands) runs on
+  Claude, whatever the human's default is. The exception is a quest
+  whose notes say `Model: local`, see below.
+- An automated start on a server that does not answer fails at once. It
+  never waits, and never moves to Claude without saying so.
+
+Everything the backend decides (model, environment, settings) comes from
+one place, `App::claude_start`, through `local_llm::launch_for`.
+
+## Discovery
+
+Nothing is set up by hand. A thread looks at the usual addresses on this
+PC every 15 seconds: Ollama on 11434, LM Studio on 1234, llama.cpp on
+8080 and 9931. A server that answers is listed with its chat models. A
+server elsewhere on the network is added by its address, with a token if
+it wants one, which is kept in the Windows credential store and never in
+a file. The list and the choices are in `local-llm.json` in Horadric's
+state folder.
+
+## The Ollama context detail
+
+Ollama loads a model with a context of about 4k tokens unless the model
+itself says otherwise, and it cuts a longer prompt without a word. Claude
+Code's own prompt and tools are about 21k tokens, so a session there
+would lose most of its instructions and show no error.
+
+So for Ollama, Horadric creates a derived model from the one the human
+picked, with a 64k context written into it (its name ends in `-hd64k`),
+and runs the session on that. Menus and tiles show the picked model, not
+the copy.
+
+## What runs locally
+
+- **Sessions** the human starts on a local model, terminal or Folio.
+- **Titles** of sessions and conversations.
+- **Dictation tidy**: cleaning up what was dictated.
+- **The overlap check**: whether a new quest repeats one in the log.
+- **The `heavy` failure reading**: what a failed build or test run said.
+- **`local_ask`**: a tool Claude sessions have, which hands bulk reading
+  of files to the local model so only its short answer costs tokens.
+- **`Model: local` quests**, see the next section.
+
+The small helper jobs ask a local model first and fall back to Claude
+only where the privacy rules below allow it.
+
+## `Model: local` quests
+
+`local` is the lowest rung of the quest model ladder: `local`, `haiku`,
+`sonnet`, `opus`. A quest gets it by a notes line `Model: local`, from
+the human or from Warriv. Writing the line is the choice, so it needs no
+other switch.
+
+How such a quest runs:
+
+1. The runner asks `local_llm::best_choice()` for the server and model,
+   and whether the server answers.
+2. The session starts on that backend with no Claude `--model`. It
+   always gets a worktree of its own, also in a trunk mode project: a
+   local model runs unwatched with prompts bypassed, so never in the
+   checkout the human and other sessions work in.
+3. One local quest runs per server at a time, since one GPU answers one
+   request at a time. A second local quest waits its turn, and the
+   quests behind it go on.
+4. Its `Outcome:` line says `local:<model>`, so Warriv's summary of past
+   runs counts it on the local rung and never as one of Claude's.
+
+When it can not run locally (no server answers, the project is no git
+repository, the session or its worktree does not start), the quest is
+lifted to `haiku` with an `Escalated: haiku, from local: <why>` line and
+starts there. It never fails for that, and never waits on a server.
+
+A local run that blocks or is sent back by review escalates to `haiku`
+like any other rung. Two things differ from Claude's rungs:
+
+- A human's `Model: local` line gives way to an escalation. Any other
+  human `Model:` line still holds the quest on its model.
+- The step from `local` to `haiku` does not count as the quest's one
+  escalation, so the quest can still climb once from `haiku`.
+
+Local quests cost no Claude tokens, so they keep starting while a Claude
+usage limit holds the other quests.
+
+Warriv is told of the rung only while the human has allowed automation
+to pick local models (`automation` in `local-llm.json`) and a server
+answers. Then it may give `Model: local` to mechanical, well specified,
+low risk work: renames, doc updates, test scaffolding, small contained
+fixes with a clear check. Never to anything subtle, cross cutting or
+touching Win32. Otherwise its prompt says nothing of the rung.
+
+The pure rules are in `horadric_core::escalate` (`local_start`,
+`lift_local`) and `horadric_core::tasks` (`model_of`, `claude_model`).
+The runner's side is `take_task` and `local_turns` in
+`crates/horadric-ui/src/quests/runner.rs`.
+
+## What always stays on Claude
+
+- **Warriv** and its **reviewers**: judging work is not what a small
+  model is trusted with.
+- **Cloud quests**: the cloud has no model server. A `Model: local`
+  quest sent there runs on the default model.
+- **The Hireling**.
+
+## Privacy
+
+- What is said in a local conversation stays on this network. Its
+  **title is never asked of Anthropic**: a local model writes it, or it
+  gets none.
+- The same holds for the overlap check from a local session: with no
+  local model to ask, it falls back to matching words, not to Claude.
+- **Switching a local chat to Claude sends the whole conversation to
+  Anthropic.** Horadric asks first and says so.
+- `local_ask` only reads, and never a file that looks like secrets: the
+  server may be another PC, and the answer goes back to Claude.

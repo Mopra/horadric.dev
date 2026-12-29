@@ -52,7 +52,8 @@ Do not reopen these without asking. They were argued through and chosen.
 - `horadric-ui`: windows, tiles, the stage, the browser pane.
 
 Pointers, read when your work touches them:
-[the brotherhood's ownership](docs/plan/brotherhood-ownership.md), [one portal](docs/plan/one-portal.md).
+[the brotherhood's ownership](docs/plan/brotherhood-ownership.md), [one portal](docs/plan/one-portal.md),
+[local models](docs/local-models.md).
 
 ## Conventions
 

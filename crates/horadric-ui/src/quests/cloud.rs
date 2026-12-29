@@ -475,7 +475,7 @@ pub(crate) fn marked_at(dir: &Path, line: usize, title: &str) -> bool {
 
 /// A quest seen as one that waits on something outside, which the runner
 /// passes by and the quests after it wait for.
-fn passed_by(mut t: Task) -> Task {
+pub(crate) fn passed_by(mut t: Task) -> Task {
     t.mark = Mark::Blocked;
     t.wait = Some(Wait::Outside("cloud".into()));
     t
@@ -797,7 +797,9 @@ fn create_for(dir: &Path, task: &Task, branch: &str, envs: &Envs) -> Result<Trig
         prompt: cloud::prompt(task, branch),
         environment: environment(cli, dir, &repo, envs)?,
         repo,
-        model: helper::model(task.model()).to_string(),
+        // The local rung names no model of Claude's, and the cloud has
+        // no model server: such a quest runs there on the default.
+        model: helper::model(task.claude_model()).to_string(),
     };
     match helper::create_soon(cli, dir, &spec) {
         Ok(((trigger, _), _)) => Ok(trigger),
