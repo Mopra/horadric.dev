@@ -10,8 +10,8 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use horadric_core::retitle::{self, Titles};
 use crate::haiku::Reach;
+use horadric_core::retitle::{self, Titles};
 use horadric_hooks::transcript::Past;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
@@ -255,7 +255,11 @@ mod tests {
 
     #[test]
     fn a_claude_conversation_may_reach_haiku() {
-        let lines = [PROMPT.to_string(), reply("claude-opus-5-5"), reply("claude-haiku-4-5")];
+        let lines = [
+            PROMPT.to_string(),
+            reply("claude-opus-5-5"),
+            reply("claude-haiku-4-5"),
+        ];
         let a = answered(lines.iter().map(String::as_str));
         assert_eq!(a, Answered::Claude);
         assert_eq!(reach(a), Reach::Either);
@@ -263,7 +267,11 @@ mod tests {
 
     #[test]
     fn one_local_reply_keeps_the_whole_conversation_local() {
-        let lines = [reply("claude-opus-5-5"), reply("qwen3-coder:30b"), reply("claude-opus-5-5")];
+        let lines = [
+            reply("claude-opus-5-5"),
+            reply("qwen3-coder:30b"),
+            reply("claude-opus-5-5"),
+        ];
         let a = answered(lines.iter().map(String::as_str));
         assert_eq!(a, Answered::Local);
         assert_eq!(reach(a), Reach::LocalOnly);

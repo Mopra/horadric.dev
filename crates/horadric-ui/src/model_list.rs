@@ -59,10 +59,10 @@ impl List {
         let mut local: Vec<Item> = Vec::new();
         match saved {
             Ok(_) => {
-                local.extend(
-                    (models.iter().enumerate())
-                        .map(|(i, (c, label))| action(LOCAL + i, label.clone(), chosen == Some(c))),
-                );
+                local
+                    .extend((models.iter().enumerate()).map(|(i, (c, label))| {
+                        action(LOCAL + i, label.clone(), chosen == Some(c))
+                    }));
                 // Chosen, and not among those offered: still said, with
                 // why, so the check mark is never on something else.
                 if let Some(c) = chosen.filter(|c| models.iter().all(|(m, _)| m != *c)) {
@@ -308,7 +308,9 @@ mod tests {
     fn checks(l: &List) -> Vec<usize> {
         (l.items.iter())
             .filter_map(|i| match i {
-                Item::Action { id, checked: true, .. } => Some(*id),
+                Item::Action {
+                    id, checked: true, ..
+                } => Some(*id),
                 _ => None,
             })
             .collect()
@@ -330,15 +332,28 @@ mod tests {
             "Add a model server...",
         ];
         let l = List::new(None, &saved(None), &two());
-        let top = ["(For new sessions)", "*Default", "-", "qwen3:14b on localhost:11434"];
+        let top = [
+            "(For new sessions)",
+            "*Default",
+            "-",
+            "qwen3:14b on localhost:11434",
+        ];
         assert_eq!(read(&l), [&top[..], &rest].concat());
         assert_eq!(checks(&l), [CLAUDE]);
 
         // Claude's own default stays picked under a local one, unchecked.
         let (id, _) = Setting::Model.choices()[0];
-        assert_eq!(checks(&List::new(Some(id), &saved(None), &two())), [CLAUDE + 1]);
+        assert_eq!(
+            checks(&List::new(Some(id), &saved(None), &two())),
+            [CLAUDE + 1]
+        );
         let l = List::new(Some(id), &saved(Some(choice("qwen3:14b"))), &two());
-        let top = ["(For new sessions)", "Default", "-", "*qwen3:14b on localhost:11434"];
+        let top = [
+            "(For new sessions)",
+            "Default",
+            "-",
+            "*qwen3:14b on localhost:11434",
+        ];
         assert_eq!(read(&l), [&top[..], &rest].concat());
         assert_eq!(checks(&l), [LOCAL]);
     }
@@ -359,7 +374,10 @@ mod tests {
         );
         assert_eq!(l.pick(KEEP), Some(Pick::Keep));
         let toolless = [on(OLLAMA, vec![model("gemma3:4b", "4B, no tools")])];
-        assert_eq!(not_offered(&toolless, &choice("gemma3:4b")), "cannot call tools");
+        assert_eq!(
+            not_offered(&toolless, &choice("gemma3:4b")),
+            "cannot call tools"
+        );
         assert!(model_choices(&toolless).is_empty());
     }
 
@@ -385,7 +403,12 @@ mod tests {
         let l = List::new(None, &Ok(Servers::default()), &[]);
         assert_eq!(
             read(&l),
-            ["(For new sessions)", "*Default", "-", "Add a model server..."]
+            [
+                "(For new sessions)",
+                "*Default",
+                "-",
+                "Add a model server..."
+            ]
         );
     }
 
@@ -411,7 +434,10 @@ mod tests {
         };
         let row = |s: &Result<Servers, String>| auto_value(s, &[]);
         assert_eq!(row(&Ok(Servers::default())), None);
-        assert_eq!(auto_value(&Ok(Servers::default()), &two()).as_deref(), Some("Off"));
+        assert_eq!(
+            auto_value(&Ok(Servers::default()), &two()).as_deref(),
+            Some("Off")
+        );
         assert_eq!(row(&with(false, false)).as_deref(), Some("Off"));
         assert_eq!(row(&with(true, true)).as_deref(), Some("Auto"));
         // On, it shows with no server either, to be turned off.
@@ -436,10 +462,15 @@ mod tests {
     #[test]
     fn the_rows_say_what_new_sessions_start_on() {
         let on = StartsOn::of(&saved(Some(choice("qwen3-coder:30b"))));
-        assert_eq!(on.value(Setting::Model, "Opus"), "qwen3-coder:30b \u{b7} local");
+        assert_eq!(
+            on.value(Setting::Model, "Opus"),
+            "qwen3-coder:30b \u{b7} local"
+        );
         assert_eq!(on.value(Setting::Effort, "High"), "High, Claude only");
         assert_eq!(on.value(Setting::Permissions, "Plan"), "Plan");
-        let long = StartsOn::of(&saved(Some(choice("hf.co/acme/Qwen3-Coder-30B-A3B-Instruct"))));
+        let long = StartsOn::of(&saved(Some(choice(
+            "hf.co/acme/Qwen3-Coder-30B-A3B-Instruct",
+        ))));
         assert_eq!(
             long.value(Setting::Model, "Opus"),
             "Qwen3-Coder-30B-A\u{2026} \u{b7} local"

@@ -545,7 +545,6 @@ mod tests {
         let a = json!({ "text": "likes short answers" });
         let v = vouched(true, "lore_note", &a, &mut app).unwrap().unwrap();
         assert_eq!(v, a);
-        drop(app);
         let ops: Vec<&str> = asked.iter().filter_map(|b| b["op"].as_str()).collect();
         assert_eq!(
             ops,

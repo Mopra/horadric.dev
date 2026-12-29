@@ -1740,8 +1740,8 @@ mod tests {
         // Characters, not bytes.
         assert_eq!(typed_too_long(&"\u{E6}".repeat(TYPED_MOST)), None);
         // In parts, every character is in one and only one of them.
-        assert_eq!(typed_parts(""), [0..0]);
-        assert_eq!(typed_parts("ab"), [0..2]);
+        assert_eq!(typed_parts(""), std::slice::from_ref(&(0..0)));
+        assert_eq!(typed_parts("ab"), std::slice::from_ref(&(0..2)));
         assert_eq!(typed_part_block("ab", &(0..2)), typed_block("ab"));
         let long = format!("{}yz", "\u{E6}".repeat(TYPED_MOST));
         let n = TYPED_MOST;

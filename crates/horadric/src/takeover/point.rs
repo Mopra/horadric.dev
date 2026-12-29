@@ -1173,7 +1173,7 @@ mod tests {
         let one = point_said(
             "Report",
             "the element named \"save\"",
-            &[save.clone()],
+            std::slice::from_ref(&save),
             1,
             false,
         );

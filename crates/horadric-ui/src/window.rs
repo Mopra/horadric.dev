@@ -933,11 +933,7 @@ impl Cluster {
     pub fn need_px(&self) -> i32 {
         let m = &self.shared.metrics;
         let f = self.files.borrow();
-        let git = f.tree.is_some()
-            || self
-                .dir
-                .as_deref()
-                .is_some_and(crate::project::in_git);
+        let git = f.tree.is_some() || self.dir.as_deref().is_some_and(crate::project::in_git);
         let body = git.then(|| {
             if f.collapsed {
                 0.0

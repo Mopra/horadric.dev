@@ -366,17 +366,25 @@ mod tests {
     fn the_end_is_cut_at_a_line_and_at_a_character() {
         assert_eq!(end_of("first\nsecond\nthird", 8), "third");
         assert_eq!(end_of("short", 80), "short");
-        assert_eq!(end_of("\u{e6}\u{f8}\u{e5}\u{e6}\u{f8}\u{e5}", 2), "\u{f8}\u{e5}");
+        assert_eq!(
+            end_of("\u{e6}\u{f8}\u{e5}\u{e6}\u{f8}\u{e5}", 2),
+            "\u{f8}\u{e5}"
+        );
     }
 
     #[test]
     fn a_reading_is_ten_lines_at_most_under_its_heading() {
-        let reply = (1..=30).map(|i| format!("line {i}\n\n")).collect::<String>();
+        let reply = (1..=30)
+            .map(|i| format!("line {i}\n\n"))
+            .collect::<String>();
         let shown = reading(&reply).unwrap();
         // It comes after the digest, which nothing waits for.
         assert!(shown.starts_with("\nhoradric heavy: a local model's reading"));
         assert!(shown.contains("the lines above"));
-        assert_eq!(shown.lines().filter(|l| l.starts_with("line ")).count(), READING_LINES);
+        assert_eq!(
+            shown.lines().filter(|l| l.starts_with("line ")).count(),
+            READING_LINES
+        );
         assert!(!shown.contains("line 11"));
         assert_eq!(reading(" \n\n"), None);
     }

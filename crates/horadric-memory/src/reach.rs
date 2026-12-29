@@ -149,7 +149,10 @@ mod tests {
         assert_eq!(judge(not(ErrorKind::NotFound), || true), Standing::Gone);
         assert_eq!(judge(not(ErrorKind::NotFound), || false), Standing::Away);
         assert_eq!(judge(not(ErrorKind::TimedOut), || true), Standing::Away);
-        assert_eq!(judge(not(ErrorKind::NotADirectory), || false), Standing::Away);
+        assert_eq!(
+            judge(not(ErrorKind::NotADirectory), || false),
+            Standing::Away
+        );
     }
 
     #[test]

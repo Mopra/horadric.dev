@@ -184,7 +184,13 @@ pub(super) fn result_lines(query: &str, found: &Value) -> Option<String> {
     };
     let results: Vec<String> = (found.as_array().map(Vec::as_slice).unwrap_or_default())
         .iter()
-        .map(|r| (squeeze(&r["title"]), squeeze(&r["url"]), squeeze(&r["snippet"])))
+        .map(|r| {
+            (
+                squeeze(&r["title"]),
+                squeeze(&r["url"]),
+                squeeze(&r["snippet"]),
+            )
+        })
         // An advertisement's link leads back to the search engine.
         .filter(|(title, url, _)| {
             !title.is_empty() && url.starts_with("http") && !url.contains("duckduckgo.com/y.js")
@@ -254,7 +260,10 @@ mod tests {
         for told in ["browser_snapshot", "web_search", "lore_recall", "lore_note"] {
             assert!(INSTRUCTIONS.contains(told), "{told}");
         }
-        assert_eq!(names(&tools(false)), ["lore_recall", "lore_note", "lore_find"]);
+        assert_eq!(
+            names(&tools(false)),
+            ["lore_recall", "lore_note", "lore_find"]
+        );
     }
 
     #[test]
@@ -316,6 +325,10 @@ mod tests {
             .collect();
         let said = result_lines("q", &json!(many)).unwrap();
         assert!(said.contains("\n8. T7\n") && !said.contains("\n9. "));
-        assert!(said.len() < 8 * (LONGEST_SNIPPET + 60) + 100, "{}", said.len());
+        assert!(
+            said.len() < 8 * (LONGEST_SNIPPET + 60) + 100,
+            "{}",
+            said.len()
+        );
     }
 }

@@ -563,7 +563,7 @@ pub fn step(key: &str) {
                 if let Err(e) = crate::folders::reachable(&dir)
                     .and_then(|()| Place::of(&dir))
                     .and_then(keep)
-                 {
+                {
                     eprintln!("horadric: cannot keep the sanctuary's layout: {e}");
                 }
             });

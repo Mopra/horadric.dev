@@ -1351,8 +1351,9 @@ pub fn late_pictures() -> Vec<PathBuf> {
         let Ok(chats) = c.try_borrow() else {
             return Vec::new();
         };
-        let mut dirs: Vec<PathBuf> =
-            (chats.values()).flat_map(|c| c.tr.cache.late().cloned()).collect();
+        let mut dirs: Vec<PathBuf> = (chats.values())
+            .flat_map(|c| c.tr.cache.late().cloned())
+            .collect();
         dirs.sort();
         dirs.dedup();
         dirs

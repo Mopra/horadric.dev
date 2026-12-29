@@ -178,7 +178,11 @@ impl Servers {
         self.copies
             .retain(|c| c.server != server || !gone.contains(&c.model));
         for model in made {
-            if !self.copies.iter().any(|c| c.server == server && c.model == *model) {
+            if !self
+                .copies
+                .iter()
+                .any(|c| c.server == server && c.model == *model)
+            {
                 self.copies.push(Copied {
                     server: server.to_string(),
                     model: model.clone(),
@@ -207,8 +211,8 @@ impl Servers {
 /// goes to Anthropic. A file that is not there is the caller's to tell
 /// apart, and is the only case that means nothing was ever chosen.
 pub fn parse(text: &str) -> Result<Servers, String> {
-    let value: Value =
-        serde_json::from_str(text).map_err(|e| format!("{} does not read: {e}", local_llm::FILE))?;
+    let value: Value = serde_json::from_str(text)
+        .map_err(|e| format!("{} does not read: {e}", local_llm::FILE))?;
     // Serde would take a list for the struct, field by field.
     if !value.is_object() {
         return Err(format!(
@@ -379,7 +383,15 @@ pub fn launch(
     picker: &[Model],
     own_args: &[String],
 ) -> Launch {
-    launch_as(backend, Kind::Other, model, context, token, picker, own_args)
+    launch_as(
+        backend,
+        Kind::Other,
+        model,
+        context,
+        token,
+        picker,
+        own_args,
+    )
 }
 
 /// [`launch`] on a server of `kind`, which decides the name a model runs
@@ -447,8 +459,11 @@ pub fn launch_as(
 /// Whether `args` carry `flag`, in the `--flag value` or `--flag=value`
 /// form.
 fn brings(args: &[String], flag: &str) -> bool {
-    args.iter()
-        .any(|a| a == flag || a.strip_prefix(flag).is_some_and(|rest| rest.starts_with('=')))
+    args.iter().any(|a| {
+        a == flag
+            || a.strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+    })
 }
 
 /// Adds `tool` to the tools `args` take away, where they take any away:
@@ -561,9 +576,7 @@ pub fn switch_plan(
     target_window: Option<u32>,
 ) -> Switch {
     let compact_first = match (used_tokens, target_window) {
-        (Some(used), Some(window)) => {
-            used.saturating_mul(100) > u64::from(window) * FITS_PERCENT
-        }
+        (Some(used), Some(window)) => used.saturating_mul(100) > u64::from(window) * FITS_PERCENT,
         _ => false,
     };
     Switch {
@@ -838,12 +851,25 @@ mod tests {
 
     #[test]
     fn a_local_launch_is_lean_unless_the_session_or_the_human_says_otherwise() {
-        let lean = launch(&local(), Some("m"), None, None, &[], &args(&["--effort", "high"]));
-        assert_eq!(lean.flags, ["--strict-mcp-config", "--disallowedTools=WebSearch"]);
+        let lean = launch(
+            &local(),
+            Some("m"),
+            None,
+            None,
+            &[],
+            &args(&["--effort", "high"]),
+        );
+        assert_eq!(
+            lean.flags,
+            ["--strict-mcp-config", "--disallowedTools=WebSearch"]
+        );
         // Never among what is saved with the session, or turning the
         // connectors on would not reach a session that started lean.
         assert_eq!(lean.args, ["--model=m", "--effort", "high"]);
-        assert_eq!(lean.with_connectors().flags, ["--disallowedTools=WebSearch"]);
+        assert_eq!(
+            lean.with_connectors().flags,
+            ["--disallowedTools=WebSearch"]
+        );
         for own in [
             args(&["--mcp-config", "own.json"]),
             args(&["--mcp-config=own.json"]),
@@ -866,10 +892,22 @@ mod tests {
             ),
             (
                 args(&["--disallowed-tools", "Bash", "Edit", "--verbose"]),
-                args(&["--disallowed-tools", "WebSearch", "Bash", "Edit", "--verbose"]),
+                args(&[
+                    "--disallowed-tools",
+                    "WebSearch",
+                    "Bash",
+                    "Edit",
+                    "--verbose",
+                ]),
             ),
-            (args(&["--disallowedTools="]), args(&["--disallowedTools=WebSearch"])),
-            (args(&["--disallowedTools"]), args(&["--disallowedTools", "WebSearch"])),
+            (
+                args(&["--disallowedTools="]),
+                args(&["--disallowedTools=WebSearch"]),
+            ),
+            (
+                args(&["--disallowedTools"]),
+                args(&["--disallowedTools", "WebSearch"]),
+            ),
             // Said already, in either form: nothing is said twice.
             (
                 args(&["--disallowedTools=Bash,WebSearch"]),
@@ -937,7 +975,14 @@ mod tests {
         let l = launch(&local(), None, None, None, &picker, &[]);
         assert_eq!(l.args, ["--model=qwen3:14b"]);
         assert_eq!(get(&l, "ANTHROPIC_MODEL"), Some("qwen3:14b"));
-        let none = launch(&local(), Some(" "), None, None, &[], &args(&["--model=opus"]));
+        let none = launch(
+            &local(),
+            Some(" "),
+            None,
+            None,
+            &[],
+            &args(&["--model=opus"]),
+        );
         assert!(none.args.is_empty());
         assert_eq!(get(&none, "ANTHROPIC_MODEL"), None);
         assert_eq!(get(&none, "CLAUDE_CODE_SUBAGENT_MODEL"), None);
@@ -1040,7 +1085,10 @@ mod tests {
 
     #[test]
     fn a_backend_is_written_as_one_word_or_its_server() {
-        assert_eq!(serde_json::to_string(&Backend::Claude).unwrap(), "\"claude\"");
+        assert_eq!(
+            serde_json::to_string(&Backend::Claude).unwrap(),
+            "\"claude\""
+        );
         let written = serde_json::to_string(&local()).unwrap();
         assert_eq!(written, r#"{"local":{"server":"http://localhost:11434"}}"#);
         assert_eq!(serde_json::from_str::<Backend>(&written).unwrap(), local());
@@ -1056,7 +1104,10 @@ mod tests {
         for url in local_llm::LLAMA_CPP {
             assert_eq!(Kind::guess(url), Kind::LlamaCpp);
         }
-        assert_eq!(Kind::guess("http://192.168.1.104:11434/proxy"), Kind::Ollama);
+        assert_eq!(
+            Kind::guess("http://192.168.1.104:11434/proxy"),
+            Kind::Ollama
+        );
         assert_eq!(Kind::guess("https://gw.lan/llm"), Kind::Other);
         assert_eq!(Kind::guess("http://[fe80::1]"), Kind::Other);
     }
@@ -1113,7 +1164,8 @@ mod tests {
         let other = Backend::Local {
             server: "http://gpu-box:8000".into(),
         };
-        let leaves = |from: &Backend, to: &Backend| switch_plan(from, to, None, None).leaves_machine;
+        let leaves =
+            |from: &Backend, to: &Backend| switch_plan(from, to, None, None).leaves_machine;
         assert!(leaves(&local(), &Backend::Claude));
         assert!(!leaves(&Backend::Claude, &local()));
         assert!(!leaves(&local(), &other));
@@ -1123,9 +1175,8 @@ mod tests {
 
     #[test]
     fn a_conversation_too_big_for_the_target_compacts_first() {
-        let compact = |used, window| {
-            switch_plan(&Backend::Claude, &local(), used, window).compact_first
-        };
+        let compact =
+            |used, window| switch_plan(&Backend::Claude, &local(), used, window).compact_first;
         assert!(!compact(Some(80_000), Some(100_000)));
         assert!(compact(Some(80_001), Some(100_000)));
         assert!(compact(Some(150_000), Some(32_768)));

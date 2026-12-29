@@ -417,7 +417,13 @@ struct List {
 /// below it, or above it when there is no room below, or as high as the
 /// work area lets it when there is room on neither side, as a long list
 /// of fonts can need.
-pub(crate) fn place(top: i32, bottom: i32, h: i32, drop: i32, (work_top, work_bottom): (i32, i32)) -> i32 {
+pub(crate) fn place(
+    top: i32,
+    bottom: i32,
+    h: i32,
+    drop: i32,
+    (work_top, work_bottom): (i32, i32),
+) -> i32 {
     let below = bottom + drop;
     let above = top - drop - h;
     if below + h <= work_bottom {

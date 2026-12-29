@@ -530,7 +530,6 @@ mod tests {
         let moved = (peak(&e) - before).rem_euclid(BUSY_APART);
         assert!((moved - BUSY_SPEED).abs() < 3.0, "{moved}");
         // Handed back, it settles to the bezel again.
-        let mut e = e;
         for i in 1..=120 {
             e.advance(3.0 + i as f64 / 60.0, &Drive::default());
         }

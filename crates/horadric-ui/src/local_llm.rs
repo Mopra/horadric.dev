@@ -420,9 +420,12 @@ static WATCHING: AtomicBool = AtomicBool::new(false);
 static ASKED: Mutex<bool> = Mutex::new(false);
 static BELL: Condvar = Condvar::new();
 
+/// What each model can do, by server and model.
+type Abilities = HashMap<(String, String), Vec<String>>;
+
 /// What Ollama's `/api/show` said each model can do, by server and
 /// model, for an Ollama whose list does not say. Asked once per model.
-static SHOWN: Mutex<Option<HashMap<(String, String), Vec<String>>>> = Mutex::new(None);
+static SHOWN: Mutex<Option<Abilities>> = Mutex::new(None);
 
 /// Starts the discovery thread once. Safe to call again.
 pub fn watch() {
@@ -729,14 +732,21 @@ fn probe_as(url: &str, token: Option<&str>, ms: i32, vouched: bool) -> Seen {
         mark_fit(&mut models, &rules::parse_sizes(&listing), card);
     }
     models.retain(|m| !rules::is_derived(&m.name));
-    let mut contexts = (state.as_deref())
-        .map_or_else(Vec::new, |b| shown_contexts(rules::parse_contexts(b)));
+    let mut contexts =
+        (state.as_deref()).map_or_else(Vec::new, |b| shown_contexts(rules::parse_contexts(b)));
     if !ollama {
         let waiting = lm_studio.map(rules::parse_unloaded_contexts);
         expect(url, waiting.unwrap_or_default());
     }
     if kind == Kind::LlamaCpp {
-        contexts.extend(llama_contexts(url, token, ms, &listing, &models, props.as_deref()));
+        contexts.extend(llama_contexts(
+            url,
+            token,
+            ms,
+            &listing,
+            &models,
+            props.as_deref(),
+        ));
     }
     Seen::Server(Found {
         server: Server {
@@ -768,7 +778,9 @@ fn llama_contexts(
     if let (Some(n), [only]) = (props.and_then(rules::props_context), models) {
         return vec![(only.name.clone(), n)];
     }
-    let loaded = rules::loaded_in_router(listing).into_iter().take(ROUTER_ASKS);
+    let loaded = rules::loaded_in_router(listing)
+        .into_iter()
+        .take(ROUTER_ASKS);
     loaded
         .filter_map(|name| {
             let props = fetch(url, &rules::props_path(&name), token, ms)?;
@@ -777,10 +789,13 @@ fn llama_contexts(
         .collect()
 }
 
+/// Each server with its models and the context of each.
+type Contexts = Vec<(String, Vec<(String, u64)>)>;
+
 /// What each server said its models that are not loaded yet will run
 /// with, by server. Beside the look and not in it: everything in a
 /// `Found`'s contexts is loaded, and callers count on that.
-static EXPECTED: Mutex<Vec<(String, Vec<(String, u64)>)>> = Mutex::new(Vec::new());
+static EXPECTED: Mutex<Contexts> = Mutex::new(Vec::new());
 
 fn expect(server: &str, contexts: Vec<(String, u64)>) {
     let mut all = held(&EXPECTED);
@@ -1146,7 +1161,14 @@ fn ollama_ready(server: &str, model: &str, token: Option<&str>) -> Result<u32, S
     for left in orphans(&listing, &made) {
         let body = json!({ "model": left });
         // One that stays is tried again at the next session.
-        let deleted = send("DELETE", server, "/api/delete", token, Some(&body), PROBE_MS);
+        let deleted = send(
+            "DELETE",
+            server,
+            "/api/delete",
+            token,
+            Some(&body),
+            PROBE_MS,
+        );
         if matches!(deleted, Ok((200 | 404, _))) {
             gone.push(left);
         }
@@ -1292,9 +1314,7 @@ fn offered(listing: &[u8], model: &str, later: &[String]) -> Vec<String> {
         .iter()
         .filter(|m| !m.embedding && !rules::is_derived(&m.name))
         .map(|m| &m.name)
-        .filter(|base| {
-            *base == model || later.contains(base) || has(&run_name(Kind::Ollama, base))
-        })
+        .filter(|base| *base == model || later.contains(base) || has(&run_name(Kind::Ollama, base)))
         .cloned()
         .collect()
 }
@@ -1308,7 +1328,10 @@ fn copies_to_make(listing: &[u8], model: &str) -> Vec<String> {
         .flatten()
         .filter_map(|m| {
             let name = m.get("name").or_else(|| m.get("model"))?.as_str()?;
-            Some((name, m.get("modified_at").and_then(Value::as_str).unwrap_or("")))
+            Some((
+                name,
+                m.get("modified_at").and_then(Value::as_str).unwrap_or(""),
+            ))
         })
         .collect();
     // Both times are the one server's, written the same way, so they
@@ -1657,9 +1680,7 @@ fn helper_choice(saved: &Servers, found: &[Found]) -> Option<Choice> {
         .iter()
         .find(|(f, m, _)| f.context_of(&m.name).is_some());
     loaded
-        .or_else(|| {
-            (chat.iter()).find(|(_, m, size)| *size <= SMALL_BILLIONS && !too_large(m))
-        })
+        .or_else(|| (chat.iter()).find(|(_, m, size)| *size <= SMALL_BILLIONS && !too_large(m)))
         .map(pick)
 }
 
@@ -1715,7 +1736,11 @@ mod tests {
         )];
         assert_eq!(helper_choice(&saved, &up), Some(choice(OLLAMA, "big:31b")));
         // Gone from the list, or its server off: what is loaded answers.
-        let gone = [found(OLLAMA, &[("small:4b", "4.0B")], &[("small:4b", 4096)])];
+        let gone = [found(
+            OLLAMA,
+            &[("small:4b", "4.0B")],
+            &[("small:4b", 4096)],
+        )];
         assert_eq!(
             helper_choice(&saved, &gone),
             Some(choice(OLLAMA, "small:4b"))
@@ -1818,8 +1843,14 @@ mod tests {
             (200, &b"<html>"[..]),
             (200, b"{}"),
             (200, br#"{"content":[]}"#),
-            (200, br#"{"content":[{"type":"thinking","thinking":"only"}]}"#),
-            (200, br#"{"content":[{"type":"text","text":"<think>cut off"}]}"#),
+            (
+                200,
+                br#"{"content":[{"type":"thinking","thinking":"only"}]}"#,
+            ),
+            (
+                200,
+                br#"{"content":[{"type":"text","text":"<think>cut off"}]}"#,
+            ),
             (200, br#"{"message":{"content":"  "}}"#),
             (404, br#"{"error":"model 'x' not found"}"#),
         ] {
@@ -1905,7 +1936,11 @@ mod tests {
     fn a_sessions_own_model_is_kept_when_the_server_no_longer_lists_it() {
         let seen = found(
             OLLAMA,
-            &[("tiny", "270M, no tools"), ("small:4b", "4.0B"), ("big:9b", "9.0B")],
+            &[
+                ("tiny", "270M, no tools"),
+                ("small:4b", "4.0B"),
+                ("big:9b", "9.0B"),
+            ],
             &[],
         );
         let default = choice(OLLAMA, "small:4b");
@@ -1934,8 +1969,14 @@ mod tests {
 
     #[test]
     fn the_last_model_in_the_arguments_is_the_one_asked_for() {
-        assert_eq!(asked_model(&args(&["--model", "a", "--model=b"])), Some("b"));
-        assert_eq!(asked_model(&args(&["--model=a", "--model", "b"])), Some("b"));
+        assert_eq!(
+            asked_model(&args(&["--model", "a", "--model=b"])),
+            Some("b")
+        );
+        assert_eq!(
+            asked_model(&args(&["--model=a", "--model", "b"])),
+            Some("b")
+        );
         assert_eq!(asked_model(&args(&["--effort", "high"])), None);
         assert_eq!(asked_model(&args(&["--model=a", "--model"])), Some("a"));
         assert_eq!(asked_model(&args(&["--model", " "])), None);
@@ -2050,7 +2091,9 @@ mod tests {
                 (rules::LLAMA_CPP[1].to_string(), false),
             ]
         );
-        assert!(targets(&Servers::default()).iter().all(|(_, vouched)| !vouched));
+        assert!(targets(&Servers::default())
+            .iter()
+            .all(|(_, vouched)| !vouched));
     }
 
     #[test]
@@ -2149,7 +2192,12 @@ mod tests {
         let slow = format!("31.3B, {}", rules::TOO_LARGE);
         let seen = found(
             OLLAMA,
-            &[("big:31b", &slow), ("a:1", "4.0B"), ("bad:1", ""), ("b:1", "")],
+            &[
+                ("big:31b", &slow),
+                ("a:1", "4.0B"),
+                ("bad:1", ""),
+                ("b:1", ""),
+            ],
             &[],
         );
         let lacking = names(&["big:31b", "a:1", "bad:1", "b:1", "unseen:1"]);
@@ -2188,7 +2236,10 @@ mod tests {
         // Before anything was made ready, and on servers without copies,
         // every model is a row.
         assert_eq!(names(rows_ready(rows(), Kind::Ollama, None)).len(), 3);
-        assert_eq!(names(rows_ready(rows(), Kind::LmStudio, Some(&ready))).len(), 3);
+        assert_eq!(
+            names(rows_ready(rows(), Kind::LmStudio, Some(&ready))).len(),
+            3
+        );
     }
 
     #[test]
@@ -2307,7 +2358,11 @@ mod tests {
     #[test]
     fn a_model_too_large_for_the_card_is_not_loaded_for_a_helper_question() {
         let slow = format!("8.0B, {}", rules::TOO_LARGE);
-        let cold = [found(OLLAMA, &[("mid:8b", &slow), ("next:9b", "9.0B")], &[])];
+        let cold = [found(
+            OLLAMA,
+            &[("mid:8b", &slow), ("next:9b", "9.0B")],
+            &[],
+        )];
         assert_eq!(
             helper_choice(&Servers::default(), &cold),
             Some(choice(OLLAMA, "next:9b"))
@@ -2394,7 +2449,10 @@ mod tests {
                     println!("  {}: {}", m.name, m.detail);
                 }
             }
-            assert!(!super::found().is_empty(), "no model server is up on this PC");
+            assert!(
+                !super::found().is_empty(),
+                "no model server is up on this PC"
+            );
         }
     }
 
@@ -2523,10 +2581,14 @@ mod tests {
 
         /// What a usage block says was read, fresh and from the cache.
         fn read_in(usage: &Value) -> u64 {
-            ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
-                .iter()
-                .filter_map(|k| usage[k].as_u64())
-                .sum()
+            [
+                "input_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+            ]
+            .iter()
+            .filter_map(|k| usage[k].as_u64())
+            .sum()
         }
 
         /// The prompt of the first request, as the server counted it.
@@ -2542,7 +2604,9 @@ mod tests {
         }
 
         fn written(&self) -> u64 {
-            let n = self.result().and_then(|r| r["usage"]["output_tokens"].as_u64());
+            let n = self
+                .result()
+                .and_then(|r| r["usage"]["output_tokens"].as_u64());
             n.unwrap_or(0)
         }
 
@@ -2732,13 +2796,19 @@ mod tests {
         let first = turn(&launch, &project, READ_TASK, &[]);
         first.say("first turn");
         assert!(first.ok());
-        assert_eq!(first.models(), [run.clone()]);
-        assert!(first.tools().iter().any(|t| t == "Read"), "no file was read");
+        assert_eq!(first.models(), std::slice::from_ref(&run));
+        assert!(
+            first.tools().iter().any(|t| t == "Read"),
+            "no file was read"
+        );
         assert!(first.text().contains('7'), "{}", first.text());
         let copy = loaded_copy(&model).expect("the copy is loaded");
         println!("loaded: {copy}");
         assert_eq!(copy["context_length"], json!(rules::DERIVED_CONTEXT));
-        assert_eq!(copy["size"], copy["size_vram"], "not all on the graphics card");
+        assert_eq!(
+            copy["size"], copy["size_vram"],
+            "not all on the graphics card"
+        );
         // Ollama cuts a prompt longer than the context without a word,
         // and a cut prompt is counted as a few thousand tokens.
         assert!(first.first_input().max(first.all_input()) > 10_000);

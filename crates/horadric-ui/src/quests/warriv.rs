@@ -672,9 +672,10 @@ pub(crate) trait Warriv: Host {
         let dir = self.project_dir(key)?;
         // One whose host does not answer may be at work, and two Warrivs
         // would drive the same quests. One with no tile may be anyone's.
-        let still = self.silent_hosts().into_iter().any(|id| {
-            warriv::is_warriv(&id) && self.project_of(&id).is_none_or(|of| of == key)
-        });
+        let still = self
+            .silent_hosts()
+            .into_iter()
+            .any(|id| warriv::is_warriv(&id) && self.project_of(&id).is_none_or(|of| of == key));
         if still {
             return None;
         }

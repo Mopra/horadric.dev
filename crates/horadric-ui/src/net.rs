@@ -46,7 +46,16 @@ pub fn get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
 /// [`get`], telling `got` how many bytes have come so far as they come,
 /// for a download the human waits on.
 pub fn get_counting(url: &str, limit: usize, got: &dyn Fn(usize)) -> Result<Vec<u8>, String> {
-    let answer = exchange("GET", url, &[], &[], limit, got, MINUTE_MS, Redirects::Follow)?;
+    let answer = exchange(
+        "GET",
+        url,
+        &[],
+        &[],
+        limit,
+        got,
+        MINUTE_MS,
+        Redirects::Follow,
+    )?;
     if answer.status != 200 {
         return Err(format!("{url} answered {}", answer.status));
     }

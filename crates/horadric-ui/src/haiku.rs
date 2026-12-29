@@ -192,7 +192,13 @@ mod tests {
 
     #[test]
     fn no_local_model_falls_back_to_haiku() {
-        let got = first_good(Reach::Either, LONG, |_| None, |_| Some("haiku".into()), whole);
+        let got = first_good(
+            Reach::Either,
+            LONG,
+            |_| None,
+            |_| Some("haiku".into()),
+            whole,
+        );
         assert_eq!(got.as_deref(), Some("haiku"));
     }
 
@@ -243,7 +249,10 @@ mod tests {
         first_good(Reach::Either, LONG, |_| None, haiku, whole);
         assert!(given.get() <= LONG && given.get() > LONG - Duration::from_secs(5));
         let short = Duration::from_secs(1);
-        assert_eq!(first_good(Reach::Either, short, |_| None, haiku, whole), None);
+        assert_eq!(
+            first_good(Reach::Either, short, |_| None, haiku, whole),
+            None
+        );
     }
 
     #[test]

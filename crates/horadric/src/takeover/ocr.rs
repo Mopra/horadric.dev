@@ -148,7 +148,7 @@ fn recognise(
     }
     // GDI leaves the fourth byte as it likes, and the OCR would take it
     // for how see-through each pixel is.
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
     let read = || -> windows::core::Result<Vec<(String, (f32, f32, f32, f32))>> {

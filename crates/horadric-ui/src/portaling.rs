@@ -1500,8 +1500,10 @@ impl Serve for Here<'_> {
             Hireling::Audio(pcm) => {
                 if let Some(bytes) = unb64url(pcm) {
                     let pcm = bytes
-                        .chunks_exact(2)
-                        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| i16::from_le_bytes(*b))
                         .collect();
                     phone::audio(ch, pcm);
                 }

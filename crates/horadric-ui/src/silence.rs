@@ -142,9 +142,11 @@ impl App {
             may && self.still_silent(id)
         });
         match held {
-            true => Err("The session with that conversation may still run, but does not answer \
+            true => Err(
+                "The session with that conversation may still run, but does not answer \
                          yet. Try again in a moment."
-                .into()),
+                    .into(),
+            ),
             false => Ok(()),
         }
     }
@@ -288,8 +290,7 @@ impl App {
             && pictures.is_empty()
             && self.carry_later.is_empty()
             && self.waiting_pages.is_empty();
-        if none || !due(self.silence.looked, LOOK_EVERY)
-        {
+        if none || !due(self.silence.looked, LOOK_EVERY) {
             return;
         }
         self.silence.looked = Some(Instant::now());
@@ -362,7 +363,9 @@ impl App {
     pub(super) fn may_start(&self, id: &str, cwd: &Path) -> Result<(), String> {
         folders::can_start(cwd)?;
         if !folders::programs_start() {
-            return Err("Windows is still busy starting another program. Try again in a moment.".into());
+            return Err(
+                "Windows is still busy starting another program. Try again in a moment.".into(),
+            );
         }
         if let Some((w, _)) = self.new_trees.get(id) {
             made(w);
@@ -455,7 +458,11 @@ impl App {
 
 /// Whether nothing is kept under the project `key`: it is only a guess
 /// for a folder that has not answered, and no earlier run kept it.
-pub(super) fn passing(key: &str, kept: impl Fn(&str) -> bool, guess: impl Fn(&str) -> bool) -> bool {
+pub(super) fn passing(
+    key: &str,
+    kept: impl Fn(&str) -> bool,
+    guess: impl Fn(&str) -> bool,
+) -> bool {
     !kept(key) && guess(key)
 }
 
@@ -477,7 +484,10 @@ mod tests {
         let set = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
         let mut missed = HashSet::new();
         assert!(missed_twice(&mut missed, set(&["a"])).is_empty());
-        assert!(missed_twice(&mut missed, set(&["b"])).is_empty(), "a is back");
+        assert!(
+            missed_twice(&mut missed, set(&["b"])).is_empty(),
+            "a is back"
+        );
         assert!(missed_twice(&mut missed, set(&["a"])).is_empty());
         assert_eq!(missed_twice(&mut missed, set(&["a", "b"])), ["a"]);
     }

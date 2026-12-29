@@ -268,11 +268,8 @@ pub fn draws_here() {
 /// Every key given out without an answer from git.
 static GUESSED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-static KEYS: LazyLock<Looks<Known>> = LazyLock::new(|| {
-    Looks::new(KEY_GRACE, |old, new| {
-        old.map(|k| &k.key) != Some(&new.key)
-    })
-});
+static KEYS: LazyLock<Looks<Known>> =
+    LazyLock::new(|| Looks::new(KEY_GRACE, |old, new| old.map(|k| &k.key) != Some(&new.key)));
 
 /// How long git may take to say where a folder belongs, at first. One
 /// that needs longer is asked again, and given more time.
@@ -326,9 +323,9 @@ fn is_linked(dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(&file) else {
         return true;
     };
-    text.trim().strip_prefix("gitdir:").is_some_and(|to| {
-        horadric_memory::reach::standing(&tree.join(to.trim())) != Standing::Gone
-    })
+    text.trim()
+        .strip_prefix("gitdir:")
+        .is_some_and(|to| horadric_memory::reach::standing(&tree.join(to.trim())) != Standing::Gone)
 }
 
 /// A folder that is not there is a project of its own.
@@ -528,7 +525,12 @@ mod tests {
         let git = |args: &[&str]| {
             let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
             let mut git = Command::new("git");
-            let out = git.args(who).args(args).current_dir(&main).output().unwrap();
+            let out = git
+                .args(who)
+                .args(args)
+                .current_dir(&main)
+                .output()
+                .unwrap();
             assert!(out.status.success(), "{args:?}");
         };
         git(&["init", "-q"]);

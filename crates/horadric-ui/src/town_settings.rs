@@ -55,7 +55,10 @@ pub fn views() -> Vec<View> {
         .map(|t| View {
             folder: t.dir.to_string_lossy().into_owned(),
             login: t.home().map(|h| crate::accounts::email_in(&h)),
-            identity: crate::vault::identity::pick(&t.key).ok().flatten().filter(|s| !s.is_empty()),
+            identity: crate::vault::identity::pick(&t.key)
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty()),
             saved: t.saved,
         })
         .collect()

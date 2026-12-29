@@ -64,7 +64,10 @@ pub fn own_rows(
 /// `claude` being the ids and names learnt from Claude Code.
 pub fn other_rows(backend: &Backend, found: &[Found], claude: &[(String, String)]) -> Vec<Row> {
     let mut rows = Vec::new();
-    for f in found.iter().filter(|f| Some(f.server.url.as_str()) != backend.server()) {
+    for f in found
+        .iter()
+        .filter(|f| Some(f.server.url.as_str()) != backend.server())
+    {
         // A copy Horadric made of a model is never the human's to pick.
         for m in (f.chat_models().into_iter()).filter(|m| !local_llm::is_derived(&m.name)) {
             let place = f.server.kind.name();
@@ -139,9 +142,7 @@ pub fn named<'a>(rows: &'a [Row], name: &str) -> Option<&'a Row> {
     let same = |a: &str| a.eq_ignore_ascii_case(name);
     (rows.iter().find(|r| r.value == name))
         .or_else(|| rows.iter().find(|r| same(&r.value) || same(&r.label)))
-        .or_else(|| {
-            (rows.iter()).find(|r| r.label.split(' ').next().is_some_and(same))
-        })
+        .or_else(|| (rows.iter()).find(|r| r.label.split(' ').next().is_some_and(same)))
 }
 
 /// The window a session on `model` of `to` is started with: Claude's, or
@@ -193,9 +194,7 @@ pub fn plan(from: &Backend, to: &Backend, model: &str, used: Option<u64>, found:
 
 /// What the chat says of a move held back for its size.
 pub fn compact_first_line(label: &str) -> String {
-    format!(
-        "This conversation would not fit {label}. Run /compact first, then pick it again."
-    )
+    format!("This conversation would not fit {label}. Run /compact first, then pick it again.")
 }
 
 /// What the chat says first after a move, and the tile's mark for a
@@ -333,13 +332,26 @@ mod tests {
             line(Some("claude-sonnet-5-5"), "claude-opus-5-5", false).as_deref(),
             Some("Resumed on Opus 5.5. This conversation last ran on Sonnet 5.5.")
         );
-        assert_eq!(line(Some("claude-opus-5-5"), "claude-opus-5-5", false), None);
+        assert_eq!(
+            line(Some("claude-opus-5-5"), "claude-opus-5-5", false),
+            None
+        );
         // A wider context is the same model, either way round.
-        assert_eq!(line(Some("claude-opus-5-5"), "claude-opus-5-5[1m]", false), None);
-        assert_eq!(line(Some("claude-opus-5-5[1m]"), "claude-opus-5-5", false), None);
+        assert_eq!(
+            line(Some("claude-opus-5-5"), "claude-opus-5-5[1m]", false),
+            None
+        );
+        assert_eq!(
+            line(Some("claude-opus-5-5[1m]"), "claude-opus-5-5", false),
+            None
+        );
         // So is its dated snapshot.
         assert_eq!(
-            line(Some("claude-sonnet-4-5-20250929"), "claude-sonnet-4-5", false),
+            line(
+                Some("claude-sonnet-4-5-20250929"),
+                "claude-sonnet-4-5",
+                false
+            ),
             None
         );
         // Another version of the family is another model.
@@ -351,7 +363,10 @@ mod tests {
         assert_eq!(line(Some("claude-sonnet-5-5"), "default", false), None);
         assert_eq!(line(Some("opus[1m]"), "claude-opus-5-5", false), None);
         // The human's own pick is no news to them.
-        assert_eq!(line(Some("claude-sonnet-5-5"), "claude-opus-5-5", true), None);
+        assert_eq!(
+            line(Some("claude-sonnet-5-5"), "claude-opus-5-5", true),
+            None
+        );
     }
 
     #[test]
@@ -490,7 +505,12 @@ mod tests {
             .map(|r| r.value.as_str())
             .collect();
         assert_eq!(current, ["opus"]);
-        let rows = own_rows(&Backend::Claude, &offered, Some("sonnet"), Some("claude-opus-5-5"));
+        let rows = own_rows(
+            &Backend::Claude,
+            &offered,
+            Some("sonnet"),
+            Some("claude-opus-5-5"),
+        );
         assert_eq!(rows.iter().position(|r| r.current), Some(2));
         // Before the first turn: what it was started with, else the default.
         let rows = own_rows(&Backend::Claude, &offered, None, Some("sonnet"));
@@ -516,12 +536,20 @@ mod tests {
         };
         assert_eq!(
             chat(&Backend::Claude, &own, &found()),
-            named(&[("On this PC", 1), ("On 192.168.1.20:1234", 1), ("Claude", 15)])
+            named(&[
+                ("On this PC", 1),
+                ("On 192.168.1.20:1234", 1),
+                ("Claude", 15)
+            ])
         );
         assert_eq!(chat(&Backend::Claude, &own, &[]), named(&[("", 15)]));
         assert_eq!(
             chat(&local(OLLAMA), &own[..1], &found()),
-            named(&[("On this PC", 1), ("On 192.168.1.20:1234", 1), ("Claude", 3)])
+            named(&[
+                ("On this PC", 1),
+                ("On 192.168.1.20:1234", 1),
+                ("Claude", 3)
+            ])
         );
         assert!(on_this_pc("http://127.0.0.1:1234"));
         assert!(!on_this_pc("http://localhost.example:1234"));
@@ -532,7 +560,12 @@ mod tests {
         let base = "gemma4:latest";
         let copy = local_llm::run_name(Kind::Ollama, base);
         assert!(local_llm::is_derived(&copy));
-        let rows = own_rows(&local(OLLAMA), &[info(&copy, &copy, &copy)], None, Some(&copy));
+        let rows = own_rows(
+            &local(OLLAMA),
+            &[info(&copy, &copy, &copy)],
+            None,
+            Some(&copy),
+        );
         assert_eq!(rows[0].label, base);
         assert_eq!(rows[0].value, copy);
         assert_eq!(shown(&local(OLLAMA), &copy), format!("{base} \u{b7} local"));
@@ -557,7 +590,10 @@ mod tests {
         );
         assert!(named(&rows, "claude-haiku-9").is_none());
         let rows = other_rows(&local(OLLAMA), &found(), &claude());
-        assert_eq!(named(&rows, "claude").map(|r| r.value.as_str()), Some("default"));
+        assert_eq!(
+            named(&rows, "claude").map(|r| r.value.as_str()),
+            Some("default")
+        );
         assert_eq!(
             named(&rows, "sonnet").map(|r| r.value.as_str()),
             Some("claude-sonnet-5-5[1m]")

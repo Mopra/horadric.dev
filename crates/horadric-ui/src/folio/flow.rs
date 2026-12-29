@@ -1751,7 +1751,10 @@ mod tests {
             status: Some(529),
             error: "overloaded".into(),
         };
-        assert_eq!(notice(&r, false), "Retrying, 2 of 10, in 2 s: 529 overloaded");
+        assert_eq!(
+            notice(&r, false),
+            "Retrying, 2 of 10, in 2 s: 529 overloaded"
+        );
         assert_eq!(
             notice(&r, true),
             "Local server busy. Retrying, 2 of 10, in 2 s"

@@ -241,7 +241,11 @@ const TROUBLES_TOLD: usize = 5;
 fn recent_local<'a>(quests: &'a [Task], ran: &str) -> Vec<(&'a str, Run)> {
     let runs: Vec<(&str, Run)> = quests
         .iter()
-        .flat_map(|t| t.notes.iter().filter_map(|n| Some((t.title.as_str(), Run::read(n)?))))
+        .flat_map(|t| {
+            t.notes
+                .iter()
+                .filter_map(|n| Some((t.title.as_str(), Run::read(n)?)))
+        })
         .filter(|(_, r)| counted(rung(&r.model)))
         .collect();
     let from = runs.len().saturating_sub(JUDGED_AMONG);
@@ -257,8 +261,12 @@ fn recent_local<'a>(quests: &'a [Task], ran: &str) -> Vec<(&'a str, Run)> {
 pub fn doing_badly(quests: &[Task], ran: &str) -> Option<String> {
     let runs = recent_local(quests, ran);
     let good = runs.iter().filter(|(_, r)| r.ending.good()).count();
-    (runs.len() >= JUDGED_LEAST && good * 2 < runs.len())
-        .then(|| format!("only {good} of the last {} runs on {ran} went well", runs.len()))
+    (runs.len() >= JUDGED_LEAST && good * 2 < runs.len()).then(|| {
+        format!(
+            "only {good} of the last {} runs on {ran} went well",
+            runs.len()
+        )
+    })
 }
 
 /// What Warriv is told of the recent runs on `ran` that went wrong, by
@@ -332,10 +340,14 @@ pub fn escalation(task: &Task, why: &Struggle) -> Option<String> {
 pub fn lift_local(text: &str, line: usize, title: &str, why: &Struggle) -> Option<String> {
     let local = |t: &&Task| t.title == title && t.model() == Some(tasks::LOCAL);
     let all = tasks::parse(text);
-    let task = all.iter().filter(local).find(|t| t.line == line).or_else(|| {
-        let mut named = all.iter().filter(local);
-        named.next().filter(|_| named.next().is_none())
-    })?;
+    let task = all
+        .iter()
+        .filter(local)
+        .find(|t| t.line == line)
+        .or_else(|| {
+            let mut named = all.iter().filter(local);
+            named.next().filter(|_| named.next().is_none())
+        })?;
     let note = step(task, tasks::LOCAL, why)?;
     Some(tasks::insert_note(
         text,
@@ -741,7 +753,9 @@ mod tests {
         let lifted = lift_local(log, 4, "Q", &why).unwrap();
         assert_eq!(lifted, format!("{log}{says}"));
         let lifted = lift_local(log, 2, "Q", &why).unwrap();
-        assert!(lifted.starts_with(&format!("- [ ] Q\n  Model: haiku\n- [ ] Q\n  Model: local\n{says}")));
+        assert!(lifted.starts_with(&format!(
+            "- [ ] Q\n  Model: haiku\n- [ ] Q\n  Model: local\n{says}"
+        )));
         // The first of that title is not on the local rung, and was the
         // one a search by title found: nothing was written.
         assert_eq!(lift_local(log, 0, "Q", &why), None);
@@ -765,7 +779,11 @@ mod tests {
         assert!(!uses_server(Some(&Phase::Done), false, BETWEEN_TURNS));
         assert!(!uses_server(Some(&Phase::Paused), false, 5));
         assert!(!uses_server(Some(&Phase::Idle), false, 5));
-        assert!(!uses_server(Some(&Phase::Waiting(WaitReason::Input)), true, 5));
+        assert!(!uses_server(
+            Some(&Phase::Waiting(WaitReason::Input)),
+            true,
+            5
+        ));
         assert!(!uses_server(Some(&Phase::Ended), true, 0));
         assert!(!uses_server(None, true, 0));
     }
@@ -784,10 +802,18 @@ mod tests {
             escalation(&humans, &Struggle::SentBack).as_deref(),
             Some("Escalated: haiku, from local: sent back by review")
         );
-        assert_eq!(escalation(&quest("  Model: haiku\n"), &Struggle::Blocked), None);
+        assert_eq!(
+            escalation(&quest("  Model: haiku\n"), &Struggle::Blocked),
+            None
+        );
         // The fix-up of a run that says which local model it was.
         assert_eq!(
-            carried(&warrivs, "local:qwen3:14b", &Struggle::Red("cargo test".into())).as_deref(),
+            carried(
+                &warrivs,
+                "local:qwen3:14b",
+                &Struggle::Red("cargo test".into())
+            )
+            .as_deref(),
             Some("Escalated: haiku, from local: checks red on `cargo test`")
         );
         let log = "- [ ] Q @q-1\n  Warriv: Model: local\n  Outcome: local:qwen3:14b, 9m, blocked\n";
@@ -1055,7 +1081,10 @@ mod tests {
         let closed = summary(&log, false).unwrap();
         assert!(!closed.contains("local"), "{closed}");
         assert!(closed.contains("last 1 quest runs"), "{closed}");
-        assert_eq!(summary(&parse("- [x] A\n  Outcome: local:m, green\n"), false), None);
+        assert_eq!(
+            summary(&parse("- [x] A\n  Outcome: local:m, green\n"), false),
+            None
+        );
     }
 
     /// A log with one quest a run, each ending on `model` as said.
@@ -1096,7 +1125,12 @@ mod tests {
     #[test]
     fn warriv_is_told_which_local_runs_went_wrong_the_newest_first() {
         let m = "local:gemma4:8b";
-        let log = parse(&ran(&[(m, "blocked"), (m, "green"), ("haiku", "red"), (m, "red")]));
+        let log = parse(&ran(&[
+            (m, "blocked"),
+            (m, "green"),
+            ("haiku", "red"),
+            (m, "red"),
+        ]));
         assert_eq!(
             local_troubles(&log, m).as_deref(),
             Some(

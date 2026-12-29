@@ -272,7 +272,9 @@ impl Menu {
     pub fn scroll(&mut self, rows: isize) {
         let most = self.items.len().saturating_sub(self.rows);
         self.top = self.top.saturating_add_signed(rows).min(most);
-        let last = (self.top + self.rows).min(self.items.len()).saturating_sub(1);
+        let last = (self.top + self.rows)
+            .min(self.items.len())
+            .saturating_sub(1);
         self.selected = self.selected.clamp(self.top.min(last), last);
         if self.picked().is_none() {
             let shown = self.shown().map(|(i, item)| (i, item.heading));

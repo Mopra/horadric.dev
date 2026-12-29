@@ -1697,6 +1697,10 @@ fn record(stop: &AtomicBool, heard: &mut dyn FnMut(&[f32]) -> bool) -> Result<St
     record_both(stop, false, Some(LONGEST), &mut |plain, _| heard(plain))
 }
 
+/// Handed each stretch of samples, and the same one with the echo taken
+/// out when there is a canceller. True once it is done.
+type Heard<'a> = dyn FnMut(&[f32], Option<&[f32]>) -> bool + 'a;
+
 /// [`record`], and with `cancel` the same microphone through an echo
 /// canceller beside it ([`echo`]), handed over as the second stretch: None
 /// when there is no canceller, so the PC's own sound is not taken out. It
@@ -1705,7 +1709,7 @@ fn record_both(
     stop: &AtomicBool,
     cancel: bool,
     longest: Option<Duration>,
-    heard: &mut dyn FnMut(&[f32], Option<&[f32]>) -> bool,
+    heard: &mut Heard<'_>,
 ) -> Result<String, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1843,7 +1847,7 @@ unsafe fn capture(
     stop: &AtomicBool,
     cancel: bool,
     longest: Option<Duration>,
-    heard: &mut dyn FnMut(&[f32], Option<&[f32]>) -> bool,
+    heard: &mut Heard<'_>,
 ) -> windows::core::Result<String> {
     let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let began = Instant::now();

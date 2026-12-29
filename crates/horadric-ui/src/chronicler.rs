@@ -322,7 +322,8 @@ impl App {
                 eprintln!("horadric: cannot carry on the conversation: {e}");
                 // Unless a dialog says so already.
                 if self.start_failed.is_none() {
-                    self.toasts.show(crate::toast::Kind::Failed, "Not carried on", &e);
+                    self.toasts
+                        .show(crate::toast::Kind::Failed, "Not carried on", &e);
                 }
                 return;
             }

@@ -33,7 +33,9 @@ pub fn cut(pcm: &[f32]) -> Option<usize> {
     }
     let from = LONGEST / 2;
     let steps: Vec<f32> = pcm[from..LONGEST - LEAST_LEFT]
-        .chunks_exact(STEP)
+        .as_chunks::<STEP>()
+        .0
+        .iter()
         .map(|c| c.iter().map(|s| s * s).sum())
         .collect();
     let quietest = steps

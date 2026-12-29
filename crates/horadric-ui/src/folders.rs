@@ -172,8 +172,7 @@ pub fn in_file<T: Clone + Send + 'static>(
 /// Whether `path` in the folder `dir` is a folder itself, false until it
 /// answers.
 pub fn is_folder(dir: &Path, path: &Path) -> bool {
-    static FOLDERS: LazyLock<Looks<bool>> =
-        LazyLock::new(|| Looks::new(FILES_GRACE, |_, _| false));
+    static FOLDERS: LazyLock<Looks<bool>> = LazyLock::new(|| Looks::new(FILES_GRACE, |_, _| false));
     in_file(&FOLDERS, dir, path, Path::is_dir).unwrap_or(false)
 }
 
@@ -192,7 +191,9 @@ pub fn programs_start() -> bool {
         Some(())
     });
     STARTS.wait([LINE]);
-    STARTS.last(LINE).is_some_and(|(_, at)| at + JUST_NOW >= now)
+    STARTS
+        .last(LINE)
+        .is_some_and(|(_, at)| at + JUST_NOW >= now)
 }
 
 /// Has `dir` count as away until it is looked at again.
@@ -350,7 +351,9 @@ impl<T: Send + 'static> Looks<T> {
             .name("horadric-folder".into())
             .spawn(move || {
                 // A panic would leave the look out for good.
-                let got = catch_unwind(AssertUnwindSafe(|| look(&turn))).ok().flatten();
+                let got = catch_unwind(AssertUnwindSafe(|| look(&turn)))
+                    .ok()
+                    .flatten();
                 turn.up();
                 self.heard(&name, got, began);
             });
@@ -445,9 +448,10 @@ impl<T: Send + 'static> Looks<T> {
 
     /// Whether `f` holds for any answer.
     pub fn any(&self, f: impl Fn(&T) -> bool) -> bool {
-        self.held
-            .lock()
-            .is_ok_and(|h| h.values().any(|l| l.answer.as_ref().is_some_and(|(a, _)| f(a))))
+        self.held.lock().is_ok_and(|h| {
+            h.values()
+                .any(|l| l.answer.as_ref().is_some_and(|(a, _)| f(a)))
+        })
     }
 }
 
@@ -477,7 +481,9 @@ pub fn there<'a>(dirs: impl IntoIterator<Item = &'a String>) -> Vec<(String, Str
         .map(|d| (crate::project::normalise(d), d))
         .collect();
     for (key, dir) in &dirs {
-        let old = INTROS.last(key).is_none_or(|(_, at)| at.elapsed() >= INTRO_FOR);
+        let old = INTROS
+            .last(key)
+            .is_none_or(|(_, at)| at.elapsed() >= INTRO_FOR);
         if old {
             let dir = dir.to_string();
             INTROS.ask(key, move || {

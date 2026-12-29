@@ -1198,10 +1198,19 @@ mod tests {
 
     #[test]
     fn leaving_says_what_stayed_and_why() {
-        assert_eq!(left_text(0, 0), "Every session has gone. This PC can be shut down.");
-        assert_eq!(left_text(2, 0), "2 could not be handed off and stayed here.");
+        assert_eq!(
+            left_text(0, 0),
+            "Every session has gone. This PC can be shut down."
+        );
+        assert_eq!(
+            left_text(2, 0),
+            "2 could not be handed off and stayed here."
+        );
         let local = left_text(0, 1);
-        assert!(local.starts_with("1 on a local model stayed here"), "{local}");
+        assert!(
+            local.starts_with("1 on a local model stayed here"),
+            "{local}"
+        );
         let both = left_text(1, 3);
         assert!(both.starts_with("1 could not be handed off and stayed here. 3 on a local"));
         // The question names where it goes and what that sends.

@@ -83,8 +83,10 @@ pub fn main_tree_soon(dir: &Path, limit: Duration) -> io::Result<Option<Place>> 
 /// again.
 const NO_PLACE_FOR: Duration = Duration::from_secs(30);
 
-static PLACES: LazyLock<Mutex<HashMap<PathBuf, (Option<Place>, Instant)>>> =
-    LazyLock::new(Default::default);
+/// Each folder with its place and when git said so.
+type Places = HashMap<PathBuf, (Option<Place>, Instant)>;
+
+static PLACES: LazyLock<Mutex<Places>> = LazyLock::new(Default::default);
 
 fn kept_place(dir: &Path) -> Option<Option<Place>> {
     let known = PLACES.lock().ok()?;

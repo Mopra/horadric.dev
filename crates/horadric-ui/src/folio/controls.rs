@@ -252,7 +252,10 @@ mod tests {
             model("haiku", "claude-haiku-4-5", "Haiku 4.5"),
         ];
         let c = Backend::Claude;
-        assert_eq!(model_label(&c, Some("x"), Some("default"), &models), "Default");
+        assert_eq!(
+            model_label(&c, Some("x"), Some("default"), &models),
+            "Default"
+        );
         assert_eq!(
             model_label(&c, Some("claude-opus-5-5"), None, &models),
             "Opus 5.5"

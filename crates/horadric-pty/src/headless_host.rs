@@ -919,7 +919,10 @@ mod tests {
     #[test]
     fn a_silent_headless_host_times_out() {
         let instance = format!("silent{}", std::process::id());
-        for (id, said) in [("nothing", Vec::new()), ("hello", headless_hello().to_vec())] {
+        for (id, said) in [
+            ("nothing", Vec::new()),
+            ("hello", headless_hello().to_vec()),
+        ] {
             let server = Pipe::serve(&headless_pipe_name(&instance, id), true).unwrap();
             let host = thread::spawn(move || {
                 server.accept().unwrap();
@@ -928,7 +931,9 @@ mod tests {
                 server.read(&mut [0u8; 1]).unwrap()
             });
             let started = Instant::now();
-            let kind = Hosted::attach(&instance, id, |_| {}).err().map(|e| e.kind());
+            let kind = Hosted::attach(&instance, id, |_| {})
+                .err()
+                .map(|e| e.kind());
             let took = started.elapsed();
             assert_eq!(kind, Some(io::ErrorKind::TimedOut));
             assert!(took >= HANDSHAKE, "{took:?}");

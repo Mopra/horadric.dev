@@ -368,12 +368,9 @@ mod tests {
         assert!(go(Do::Rename, "../other.md", &["b.md"])
             .unwrap_err()
             .contains("not in"));
-        assert_eq!(
-            go(Do::Delete, "docs/pla.md", &[])
-                .unwrap_err()
-                .contains("plan.md"),
-            true
-        );
+        assert!(go(Do::Delete, "docs/pla.md", &[])
+            .unwrap_err()
+            .contains("plan.md"));
         assert!(go(Do::Delete, "", &[]).is_err());
         // Words that stand there twice say nothing about which.
         assert!(go(Do::Reword, "docs/plan.md", &["Fix", "Mend"])

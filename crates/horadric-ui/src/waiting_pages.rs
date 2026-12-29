@@ -53,7 +53,10 @@ pub(super) fn with_waiting(
 fn folders_of(key: &str, saved: &SavedPages) -> Vec<PathBuf> {
     let own = afar::split_key(key).is_none() && !key.is_empty();
     let roots = saved.tabs.iter().filter_map(|t| forge::root_of(&t.url));
-    own.then(|| PathBuf::from(key)).into_iter().chain(roots).collect()
+    own.then(|| PathBuf::from(key))
+        .into_iter()
+        .chain(roots)
+        .collect()
 }
 
 impl App {
@@ -125,7 +128,8 @@ impl App {
         }
         let may = town::profile_for(key);
         if let (Err(e), true) = (&may, tell) {
-            self.toasts.show(Kind::Failed, "The browser did not open", &e.to_string());
+            self.toasts
+                .show(Kind::Failed, "The browser did not open", &e.to_string());
         }
         may.is_ok()
     }
@@ -154,19 +158,30 @@ mod tests {
         assert_eq!(now, Some(pages(&["a", "b"], 1)));
         assert_eq!(later, Some(pages(&["away1", "away2"], 0)));
         let (now, later) = part(&pages(&["away1", "a", "away2"], 2), up);
-        assert_eq!((now, later), (Some(pages(&["a"], 0)), Some(pages(&["away1", "away2"], 1))));
+        assert_eq!(
+            (now, later),
+            (Some(pages(&["a"], 0)), Some(pages(&["away1", "away2"], 1)))
+        );
         assert_eq!(part(&pages(&["a"], 0), up), (Some(pages(&["a"], 0)), None));
-        assert_eq!(part(&pages(&["away"], 0), up), (None, Some(pages(&["away"], 0))));
+        assert_eq!(
+            part(&pages(&["away"], 0), up),
+            (None, Some(pages(&["away"], 0)))
+        );
     }
 
     #[test]
     fn pages_that_wait_are_saved_with_the_open_ones() {
         let map = |all: &[(&str, SavedPages)]| -> BTreeMap<String, SavedPages> {
-            all.iter().map(|(k, p)| (k.to_string(), p.clone())).collect()
+            all.iter()
+                .map(|(k, p)| (k.to_string(), p.clone()))
+                .collect()
         };
         let open = map(&[("a", pages(&["x", "y"], 1))]);
         let waiting = map(&[("a", pages(&["z"], 0)), ("b", pages(&["w"], 0))]);
         let all = with_waiting(open, &waiting);
-        assert_eq!(all, map(&[("a", pages(&["x", "y", "z"], 1)), ("b", pages(&["w"], 0))]));
+        assert_eq!(
+            all,
+            map(&[("a", pages(&["x", "y", "z"], 1)), ("b", pages(&["w"], 0))])
+        );
     }
 }

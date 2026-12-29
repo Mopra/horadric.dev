@@ -48,8 +48,8 @@ use windows::Win32::UI::WindowsAndMessaging::GetParent;
 use windows_numerics::Vector2;
 
 use horadric_core::backend::{Backend, Kind};
-use horadric_core::local_llm::shown_name;
 use horadric_core::folio::models::{self, Move};
+use horadric_core::local_llm::shown_name;
 use horadric_core::usage::Setting;
 
 use super::controls;
@@ -1695,8 +1695,7 @@ pub(super) fn on_char(key: &str, c: char, mods: Mods) {
             }
             '\t' if mods.shift => {
                 let now = chat.folio.permission_mode().to_string();
-                let next =
-                    controls::next_mode(&now, chat.input.bypass, chat.backend.is_local());
+                let next = controls::next_mode(&now, chat.input.bypass, chat.backend.is_local());
                 set_mode(chat, next);
                 edit = false;
             }
@@ -1819,14 +1818,15 @@ fn no_images(chat: &Chat) -> Option<String> {
     let server = chat.backend.server()?;
     let name = shown_name(chat.folio.model.as_deref()?);
     let found = crate::local_llm::found();
-    let f = (found.iter())
-        .find(|f| f.server.url == server && f.server.kind == Kind::Ollama)?;
+    let f = (found.iter()).find(|f| f.server.url == server && f.server.kind == Kind::Ollama)?;
     let model = f.models.iter().find(|m| shown_name(&m.name) == name)?;
     (!crate::local_llm::sees_images(model)).then(|| blind_line(&name))
 }
 
 fn blind_line(model: &str) -> String {
-    format!("{model} cannot see images, so none was attached. Pick a model with vision to send one.")
+    format!(
+        "{model} cannot see images, so none was attached. Pick a model with vision to send one."
+    )
 }
 
 /// Whether the file at `path` is small enough to send as an image, known

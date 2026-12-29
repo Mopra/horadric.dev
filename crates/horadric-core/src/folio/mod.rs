@@ -25,8 +25,8 @@ mod edits;
 mod launch;
 pub mod look;
 mod map;
-pub mod models;
 mod mcp;
+pub mod models;
 mod results;
 mod send;
 mod session;
@@ -272,7 +272,12 @@ pub fn local_retry_why(status: Option<u64>, error: &str) -> &'static str {
 /// so there its own words tell.
 fn local_api_kind<'a>(kind: &'a str, text: &str) -> &'a str {
     let text = text.to_ascii_lowercase();
-    let unreached = ["connection error", "econnrefused", "fetch failed", "timed out"];
+    let unreached = [
+        "connection error",
+        "econnrefused",
+        "fetch failed",
+        "timed out",
+    ];
     match kind {
         "unknown" if unreached.iter().any(|w| text.contains(w)) => crate::session::LOCAL_DOWN,
         kind => crate::session::local_failure(kind),
@@ -4878,20 +4883,32 @@ mod tests {
             });
             title.unwrap_or_default()
         };
-        assert_eq!(said(false, "rate_limit", "You've hit your limit"), "Usage limit reached");
+        assert_eq!(
+            said(false, "rate_limit", "You've hit your limit"),
+            "Usage limit reached"
+        );
         assert_eq!(said(true, "rate_limit", "429 busy"), "Local server busy");
-        assert_eq!(said(true, "server_error", "500"), "Local server is not answering");
+        assert_eq!(
+            said(true, "server_error", "500"),
+            "Local server is not answering"
+        );
         assert_eq!(
             said(true, "unknown", "API Error: Connection error."),
             "Local server is not answering"
         );
         assert_eq!(said(true, "unknown", "Prompt is too long"), "API error");
-        assert_eq!(said(false, "unknown", "API Error: Connection error."), "API error");
+        assert_eq!(
+            said(false, "unknown", "API Error: Connection error."),
+            "API error"
+        );
         assert_eq!(
             local_retry_why(Some(401), "authentication_failed"),
             "The local server refused the token"
         );
-        assert_eq!(local_retry_why(None, "unknown"), "Local server is not answering");
+        assert_eq!(
+            local_retry_why(None, "unknown"),
+            "Local server is not answering"
+        );
     }
 
     #[test]

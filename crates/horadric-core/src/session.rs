@@ -1542,7 +1542,10 @@ mod tests {
         assert_eq!(local_failure("authentication_failed"), LOCAL_REFUSED);
         assert_eq!(local_failure("server_error"), LOCAL_DOWN);
         assert_eq!(local_failure("max_output_tokens"), "max_output_tokens");
-        assert_eq!(failure_words(LOCAL_DOWN), Some("local server is not answering"));
+        assert_eq!(
+            failure_words(LOCAL_DOWN),
+            Some("local server is not answering")
+        );
         let mut local = Session::new("l1", "x", "C:/p/x");
         local.backend = crate::backend::Backend::Local {
             server: "http://localhost:11434".into(),

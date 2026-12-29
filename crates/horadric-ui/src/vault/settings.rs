@@ -1639,7 +1639,9 @@ pub fn menu_item(key: &str, base: usize) -> Option<crate::menu::Item> {
     ));
     let name = now
         .and_then(|s| ids.iter().find(|i| i.slug == s))
-        .map_or(if known { "none" } else { "not known yet" }, |i| i.name.as_str());
+        .map_or(if known { "none" } else { "not known yet" }, |i| {
+            i.name.as_str()
+        });
     Some(Item::Submenu(format!("Identity: {name}"), lines))
 }
 

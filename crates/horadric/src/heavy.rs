@@ -258,7 +258,11 @@ fn local_reading(command: String, output: String, code: i32) -> Option<String> {
     let (tell, told) = mpsc::channel();
     std::thread::spawn(move || {
         let prompt = heavy::reading_prompt(&command, &output, code, heavy::READING_INPUT);
-        let _ = tell.send(local_llm::ask(heavy::READING_SYSTEM, &prompt, READING_LONGEST));
+        let _ = tell.send(local_llm::ask(
+            heavy::READING_SYSTEM,
+            &prompt,
+            READING_LONGEST,
+        ));
     });
     heavy::reading(&told.recv_timeout(READING_LONGEST).ok()??)
 }

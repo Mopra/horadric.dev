@@ -309,8 +309,8 @@ fn for_phone(pcm: Pcm, data: &[u8]) -> Vec<i16> {
     let mono: Vec<f32> = data
         .chunks_exact(pcm.frame())
         .map(|f| {
-            let sum: i32 = (f.chunks_exact(2))
-                .map(|b| i32::from(i16::from_le_bytes([b[0], b[1]])))
+            let sum: i32 = (f.as_chunks::<2>().0.iter())
+                .map(|b| i32::from(i16::from_le_bytes(*b)))
                 .sum();
             sum as f32 / channels as f32
         })

@@ -813,7 +813,9 @@ pub fn vault_prompt(cwd: &Path) -> Vec<String> {
     if key.is_empty() {
         return lines;
     }
-    let slug = identity::of_project(cwd).ok().and_then(|r| r.slug().map(str::to_string));
+    let slug = identity::of_project(cwd)
+        .ok()
+        .and_then(|r| r.slug().map(str::to_string));
     let (secrets, logins) = store::names(&key, slug.as_deref());
     let secrets: Vec<String> = secrets.into_iter().map(|(n, _)| n).collect();
     let logins: Vec<String> = logins.into_iter().map(|(n, _)| n).collect();
@@ -1276,7 +1278,11 @@ pub(crate) trait Runner: Host {
             let main = Path::new(&main);
             // The past is read only where there is a rung to judge by it.
             let rung = crate::local_llm::automation() && local_rung(&past_quests(main)).is_ok();
-            system.push(tasks::log_prompt(&horadric_command(), file::rel(main), rung));
+            system.push(tasks::log_prompt(
+                &horadric_command(),
+                file::rel(main),
+                rung,
+            ));
         }
         match &own_tree {
             Some(w) => system.push(worktree::system_prompt(w)),
@@ -1367,16 +1373,20 @@ pub(crate) trait Runner: Host {
                 // the next look on, which the limit then holds.
                 escalate::LocalStart::Lift(why @ escalate::Struggle::Closed(_)) if only_local => {
                     lift_local(&dir, line, title, &why);
-                    return Err("the local rung is closed to it, and a usage limit holds the \
+                    return Err(
+                        "the local rung is closed to it, and a usage limit holds the \
                                 quests on Claude"
-                        .into());
+                            .into(),
+                    );
                 }
                 // The server answered when the runner looked and went
                 // away since. The quest stays open and local.
                 escalate::LocalStart::Lift(_) if only_local => {
-                    return Err("its model server stopped answering, and a usage limit holds \
+                    return Err(
+                        "its model server stopped answering, and a usage limit holds \
                                 the quests on Claude"
-                        .into());
+                            .into(),
+                    );
                 }
                 escalate::LocalStart::Lift(why) => {
                     unwritten = !lift_local(&dir, line, title, &why);
@@ -1384,7 +1394,9 @@ pub(crate) trait Runner: Host {
                 _ => local = rung.ok(),
             }
         } else if only_local {
-            return Err("it is no local quest, and a usage limit holds the quests on Claude".into());
+            return Err(
+                "it is no local quest, and a usage limit holds the quests on Claude".into(),
+            );
         }
         let id = self.unique_id(&tasks::slug(title));
         let taken = file::update(&dir, |text| tasks::take(text, line, title, &id))
@@ -1408,7 +1420,11 @@ pub(crate) trait Runner: Host {
         }
         let claimed = Instant::now();
         self.refresh_boards(true);
-        let read = self.tasks().read_at.get(key).is_some_and(|at| *at >= claimed);
+        let read = self
+            .tasks()
+            .read_at
+            .get(key)
+            .is_some_and(|at| *at >= claimed);
         let parallel = self.boards().borrow().get(key).map(|b| b.parallel > 1);
         // Without the list as it is now the quest could share a tree with
         // another, so it waits.
@@ -1667,7 +1683,9 @@ pub(crate) trait Runner: Host {
     /// `key` run, as the list was last read.
     fn approved(&self, key: &str, c: &str) -> bool {
         let boards = self.boards().borrow();
-        boards.get(key).is_some_and(|b| !b.unapproved.iter().any(|u| u == c))
+        boards
+            .get(key)
+            .is_some_and(|b| !b.unapproved.iter().any(|u| u == c))
     }
 
     /// Whether what the blocked `t` of project `key` waits on is over. The
@@ -2653,9 +2671,8 @@ pub(crate) trait Runner: Host {
         }
         // Without a repository the quest would be lifted to haiku as it
         // is taken, and start on the limit this look works around.
-        let lifts = || {
-            (self.project_dir(key)).is_none_or(|d| crate::worktree::main_tree(&d).is_none())
-        };
+        let lifts =
+            || (self.project_dir(key)).is_none_or(|d| crate::worktree::main_tree(&d).is_none());
         if only_local && lifts() {
             return;
         }
@@ -3630,7 +3647,10 @@ mod tests {
             found("http://b:1234", &[("tooled", "9.7B")]),
         ];
         let none = backend::Servers::default();
-        assert_eq!(local_server_of(&none, &up).as_deref(), Some("http://b:1234"));
+        assert_eq!(
+            local_server_of(&none, &up).as_deref(),
+            Some("http://b:1234")
+        );
         assert_eq!(local_server_of(&none, &up[..1]), None);
         assert_eq!(local_server_of(&none, &[]), None);
         // The human's choice, whether or not its server answers now.
@@ -3641,7 +3661,10 @@ mod tests {
             }),
             ..backend::Servers::default()
         };
-        assert_eq!(local_server_of(&chosen, &up).as_deref(), Some("http://c:8080"));
+        assert_eq!(
+            local_server_of(&chosen, &up).as_deref(),
+            Some("http://c:8080")
+        );
     }
 
     #[test]

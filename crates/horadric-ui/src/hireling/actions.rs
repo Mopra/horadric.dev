@@ -19,8 +19,8 @@ use serde_json::json;
 
 use super::super::runner::{self, runeword};
 use super::super::{
-    account_menu, model_menu, outside, outside_from, portal_key, project_menu, tab_menu, tile_menu, tray_menu,
-    web_menu, with_app, App, Input, ProjectRead,
+    account_menu, model_menu, outside, outside_from, portal_key, project_menu, tab_menu, tile_menu,
+    tray_menu, web_menu, with_app, App, Input, ProjectRead,
 };
 use crate::acting::{self, Script};
 use crate::folio::{self, Card};
@@ -925,7 +925,7 @@ fn do_deed(deed: Deed, t: &Target, w: &mut Wanted) -> Result<String, String> {
             let labels: Vec<String> = app(|a| {
                 let tomes = a.shared.tomes.borrow();
                 let of = |t: &Vec<_>| t.iter().filter_map(stone_label).collect();
-                tomes.get(key).map(|t| of(t)).unwrap_or_default()
+                tomes.get(key).map(of).unwrap_or_default()
             })?;
             let from = labels
                 .iter()

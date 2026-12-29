@@ -368,7 +368,7 @@ mod dsp {
                 .map_err(|e| format!("would not start: {e}"))?;
             Ok(Dsp {
                 dmo,
-                buffer: Buffer::new(BUFFER_BYTES),
+                buffer: Buffer::made(BUFFER_BYTES),
                 pcm16,
                 mic: mic.clone(),
                 devices: devices.clone(),
@@ -432,14 +432,18 @@ mod dsp {
                     if self.pcm16 {
                         chunk.extend(
                             bytes
-                                .chunks_exact(2)
-                                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0),
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|b| i16::from_le_bytes(*b) as f32 / 32768.0),
                         );
                     } else {
                         chunk.extend(
                             bytes
-                                .chunks_exact(4)
-                                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|b| f32::from_le_bytes(*b)),
                         );
                     }
                 }
@@ -491,23 +495,6 @@ mod dsp {
             .filter(|(_, p)| *p >= LOUD)
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map_or_else(|| default.to_string(), |(id, _)| id.clone())
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::pick_output;
-
-        #[test]
-        fn the_canceller_listens_to_the_speakers_that_sound() {
-            let s = |id: &str, p: f32| (id.to_string(), p);
-            // Speakers as the default and sounding: as always.
-            assert_eq!(pick_output("a", &[s("a", 0.3), s("b", 0.5)]), "a");
-            // A headset as the default, a stream on the monitor.
-            assert_eq!(pick_output("head", &[s("mon", 0.3), s("tv", 0.0)]), "mon");
-            // Nothing sounds: the default.
-            assert_eq!(pick_output("head", &[s("mon", 0.001)]), "head");
-            assert_eq!(pick_output("a", &[]), "a");
-        }
     }
 
     /// Where the endpoint `id` is in Windows' list of active ones of
@@ -581,7 +568,7 @@ mod dsp {
     };
 
     impl Buffer {
-        fn new(bytes: usize) -> IMediaBuffer {
+        fn made(bytes: usize) -> IMediaBuffer {
             let b = Box::new(Buffer {
                 vtable: &VTABLE,
                 refs: AtomicU32::new(1),
@@ -650,6 +637,23 @@ mod dsp {
                 *len = (*this).len;
             }
             S_OK
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::pick_output;
+
+        #[test]
+        fn the_canceller_listens_to_the_speakers_that_sound() {
+            let s = |id: &str, p: f32| (id.to_string(), p);
+            // Speakers as the default and sounding: as always.
+            assert_eq!(pick_output("a", &[s("a", 0.3), s("b", 0.5)]), "a");
+            // A headset as the default, a stream on the monitor.
+            assert_eq!(pick_output("head", &[s("mon", 0.3), s("tv", 0.0)]), "mon");
+            // Nothing sounds: the default.
+            assert_eq!(pick_output("head", &[s("mon", 0.001)]), "head");
+            assert_eq!(pick_output("a", &[]), "a");
         }
     }
 }

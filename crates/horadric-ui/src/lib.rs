@@ -217,6 +217,8 @@ mod new_tab;
 pub(crate) mod orb;
 #[cfg(windows)]
 pub use orb::cube_shot::run as cube_shot;
+#[cfg(windows)]
+mod folders;
 /// The Hireling's stops, beside the ghost's input but reached by the
 /// Hireling's session too, which lives outside the app module.
 #[cfg(windows)]
@@ -236,15 +238,13 @@ pub mod portal_link;
 pub mod portal_pair;
 #[cfg(windows)]
 pub mod portal_push;
-#[cfg(windows)]
-mod folders;
 mod project;
-#[cfg(windows)]
-mod quick;
 #[cfg(windows)]
 mod questlog;
 #[cfg(windows)]
 mod quests;
+#[cfg(windows)]
+mod quick;
 #[cfg(windows)]
 mod recent;
 #[cfg(windows)]

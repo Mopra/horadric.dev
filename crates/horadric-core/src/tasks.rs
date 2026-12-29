@@ -2750,7 +2750,10 @@ mod tests {
     #[test]
     fn a_humans_local_line_gives_way_to_an_escalation_and_no_other_does() {
         let model = |notes: &str| parse(&format!("- [ ] Q\n{notes}"))[0].model();
-        assert_eq!(model("  Model: local\n  Warriv: Model: opus\n"), Some(LOCAL));
+        assert_eq!(
+            model("  Model: local\n  Warriv: Model: opus\n"),
+            Some(LOCAL)
+        );
         assert_eq!(
             model("  Model: local\n  Escalated: haiku, from local: blocked\n"),
             Some("haiku")

@@ -174,7 +174,10 @@ pub fn make() {
         }
         return;
     }
-    let keys: Vec<String> = dirs.iter().map(|d| normalise(&d.to_string_lossy())).collect();
+    let keys: Vec<String> = dirs
+        .iter()
+        .map(|d| normalise(&d.to_string_lossy()))
+        .collect();
     for (key, dir) in keys.iter().zip(dirs) {
         MADE.ask(key, move || make_dir(&dir));
     }
@@ -197,8 +200,12 @@ pub fn home_for(cwd: &Path) -> Option<PathBuf> {
     }
     // One taken off the list may still have a session.
     let base = normalise(&horadric_hooks::towns::base()?.to_string_lossy());
-    let within = normalise(&cwd).strip_prefix(&base).is_some_and(|r| r.starts_with('/'));
-    within.then(|| horadric_hooks::towns::home_for(&cwd)).flatten()
+    let within = normalise(&cwd)
+        .strip_prefix(&base)
+        .is_some_and(|r| r.starts_with('/'));
+    within
+        .then(|| horadric_hooks::towns::home_for(&cwd))
+        .flatten()
 }
 
 /// What a session in `cwd` gets when it runs in a town with its own Claude
@@ -277,7 +284,10 @@ pub fn write_all(projects: &[Project]) {
     if last.as_ref() == Some(&now) {
         return;
     }
-    let stands: Vec<_> = towns.iter().map(|t| crate::folders::stands(&t.dir)).collect();
+    let stands: Vec<_> = towns
+        .iter()
+        .map(|t| crate::folders::stands(&t.dir))
+        .collect();
     for (t, _) in (towns.iter().zip(&stands)).filter(|(_, s)| **s == Standing::Up) {
         write(t, projects);
     }

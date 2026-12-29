@@ -85,7 +85,10 @@ pub fn run_name(kind: Kind, model: &str) -> String {
     if kind != Kind::Ollama || is_derived(model) {
         return model.to_string();
     }
-    let tagged = model.rsplit('/').next().is_some_and(|last| last.contains(':'));
+    let tagged = model
+        .rsplit('/')
+        .next()
+        .is_some_and(|last| last.contains(':'));
     match tagged {
         true => format!("{model}{DERIVED_MARK}"),
         false => format!("{model}:latest{DERIVED_MARK}"),
@@ -346,7 +349,8 @@ pub fn model_list(body: &[u8]) -> bool {
     let Some(v) = json(body) else {
         return false;
     };
-    let is = |v: &serde_json::Value, what: &str| v.get("object").and_then(|o| o.as_str()) == Some(what);
+    let is =
+        |v: &serde_json::Value, what: &str| v.get("object").and_then(|o| o.as_str()) == Some(what);
     match v.get("data").and_then(|d| d.as_array()) {
         Some(all) if all.is_empty() => is(&v, "list"),
         Some(all) => all
@@ -626,23 +630,53 @@ mod tests {
         // A list alone, as a development server's API might answer.
         assert!(!believable(false, models, None, None, None));
         let page = &b"<html>"[..];
-        assert!(!believable(false, models, Some(page), Some(page), Some(page)));
+        assert!(!believable(
+            false,
+            models,
+            Some(page),
+            Some(page),
+            Some(page)
+        ));
         let err = &br#"{"error":"Unexpected endpoint"}"#[..];
         assert!(!believable(false, models, Some(err), Some(err), Some(err)));
         // Entries that do not call themselves models, whatever else says.
         let users = br#"{"data":[{"id":"u1","name":"Ann"}]}"#;
-        assert!(!believable(false, users, Some(v0), Some(props), Some(version)));
+        assert!(!believable(
+            false,
+            users,
+            Some(v0),
+            Some(props),
+            Some(version)
+        ));
         let bare = br#"{"data":[]}"#;
         assert!(!believable(false, bare, Some(v0), None, None));
-        assert!(believable(false, br#"{"data":[],"object":"list"}"#, Some(v0), None, None));
+        assert!(believable(
+            false,
+            br#"{"data":[],"object":"list"}"#,
+            Some(v0),
+            None,
+            None
+        ));
     }
 
     #[test]
     fn claudes_names_are_told_from_a_servers() {
-        for name in ["opus", "Sonnet", "haiku", "opus[1m]", "claude-fable-5-2", "default"] {
+        for name in [
+            "opus",
+            "Sonnet",
+            "haiku",
+            "opus[1m]",
+            "claude-fable-5-2",
+            "default",
+        ] {
             assert!(is_claudes(name), "{name}");
         }
-        for name in ["qwen3.5:9b", "gemma4:latest", "meta/muse-glimmer-1.5", "opus-like:7b"] {
+        for name in [
+            "qwen3.5:9b",
+            "gemma4:latest",
+            "meta/muse-glimmer-1.5",
+            "opus-like:7b",
+        ] {
             assert!(!is_claudes(name), "{name}");
         }
     }
@@ -667,12 +701,18 @@ mod tests {
             "params":{"n_predict":-1}},"total_slots":1,"model_path":"m.gguf"}"#;
         assert_eq!(props_context(props), Some(65_536));
         assert_eq!(props_context(br#"{"total_slots":1}"#), None);
-        assert_eq!(props_context(br#"{"default_generation_settings":{"n_ctx":0}}"#), None);
+        assert_eq!(
+            props_context(br#"{"default_generation_settings":{"n_ctx":0}}"#),
+            None
+        );
         assert_eq!(props_context(b"<html>"), None);
         let router = br#"{"data":[
             {"id":"ggml-org/gemma-3-4b-it-GGUF:Q4_K_M","status":{"value":"loaded"}},
             {"id":"other","status":{"value":"unloaded"}}]}"#;
-        assert_eq!(loaded_in_router(router), ["ggml-org/gemma-3-4b-it-GGUF:Q4_K_M"]);
+        assert_eq!(
+            loaded_in_router(router),
+            ["ggml-org/gemma-3-4b-it-GGUF:Q4_K_M"]
+        );
         assert!(loaded_in_router(LM_STUDIO_MODELS.as_bytes()).is_empty());
         assert_eq!(
             props_path("ggml-org/gemma-3-4b-it-GGUF:Q4_K_M"),
@@ -690,10 +730,7 @@ mod tests {
             normalize(" LocalHost ", Some(1234)).unwrap(),
             "http://localhost:1234"
         );
-        assert_eq!(
-            normalize("gpu-box", None).unwrap(),
-            "http://gpu-box"
-        );
+        assert_eq!(normalize("gpu-box", None).unwrap(), "http://gpu-box");
     }
 
     #[test]
@@ -964,7 +1001,10 @@ mod tests {
                 "hf.co/acon96/Home-Llama-3.2-3B:q8_0",
                 "hf.co/acon96/Home-Llama-3.2-3B:q8_0-hd64k",
             ),
-            ("registry.lan:5000/team/m", "registry.lan:5000/team/m:latest-hd64k"),
+            (
+                "registry.lan:5000/team/m",
+                "registry.lan:5000/team/m:latest-hd64k",
+            ),
         ] {
             assert_eq!(run_name(Kind::Ollama, base), run);
             assert!(is_derived(run) && !is_derived(base));
@@ -978,7 +1018,10 @@ mod tests {
         assert_eq!(shown_name("gemma4:latest"), "gemma4:latest");
         assert_eq!(shown_name("-hd64k"), "-hd64k");
         for kind in [Kind::LmStudio, Kind::LlamaCpp, Kind::Other] {
-            assert_eq!(run_name(kind, "qwen/qwen3-coder-30b"), "qwen/qwen3-coder-30b");
+            assert_eq!(
+                run_name(kind, "qwen/qwen3-coder-30b"),
+                "qwen/qwen3-coder-30b"
+            );
         }
     }
 

@@ -2195,10 +2195,14 @@ B.";
         assert_eq!(calls[1]["params"]["expression"], local::RESULTS);
         drop(calls);
         // No query asks the app nothing, and no result is an error.
-        let a = s.handle(&call("web_search", json!({ "query": " " }))).unwrap();
+        let a = s
+            .handle(&call("web_search", json!({ "query": " " })))
+            .unwrap();
         assert_eq!(a["result"]["isError"], true);
         let (mut s, _) = server(|_| Ok(json!({})));
-        let a = s.handle(&call("web_search", json!({ "query": "x" }))).unwrap();
+        let a = s
+            .handle(&call("web_search", json!({ "query": "x" })))
+            .unwrap();
         assert_eq!(a["result"]["isError"], true);
     }
 

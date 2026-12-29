@@ -972,7 +972,10 @@ mod tests {
         let picked = with_pick(&own("--verbose --model haiku"), "opus");
         assert_eq!(picked, own("--model=opus --verbose"));
         assert!(Setting::Model.chosen_by(&picked));
-        assert_eq!(with_pick(&picked, "sonnet"), own("--model=sonnet --verbose"));
+        assert_eq!(
+            with_pick(&picked, "sonnet"),
+            own("--model=sonnet --verbose")
+        );
         assert_eq!(with_pick(&picked, "default"), own("--verbose"));
     }
 

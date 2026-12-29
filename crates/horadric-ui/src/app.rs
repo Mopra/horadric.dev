@@ -112,6 +112,7 @@ use crate::console::{self, Console, Launch};
 use crate::contextpanel::{self, ContextPanel};
 use crate::dialog::{self, Dialog, Tone};
 use crate::dropdown::{self, Dropdown, Whose};
+use crate::folders::{Looks, FILES_GRACE};
 use crate::gaps;
 use crate::glide::Glides;
 use crate::glyphs::{self, Font};
@@ -124,7 +125,6 @@ use crate::model_list::{self, Pick};
 use crate::pick;
 use crate::portal_key;
 use crate::questlog::{self, QuestLog};
-use crate::folders::{Looks, FILES_GRACE};
 use crate::quests::{Runner as _, Warriv as _};
 use crate::render::Gpu;
 use crate::sanctuary;
@@ -5584,7 +5584,9 @@ impl App {
         let branch = name.as_deref().unwrap_or("session").to_string();
         let shown = name.unwrap_or(folder);
         let cwd = self.own_tree(&id, &branch, cwd, &args, agent, own_tree);
-        let cold = self.cold(&backend, &args).filter(|_| self.may_start(&id, &cwd).is_ok());
+        let cold = self
+            .cold(&backend, &args)
+            .filter(|_| self.may_start(&id, &cwd).is_ok());
         if backend.is_local() {
             self.new_backends.insert(id.clone(), backend);
         }
@@ -6061,14 +6063,7 @@ impl App {
             Some(p) => self.held_on(&p.id, &args),
             None => (Backend::Claude, args),
         };
-        let started = self.start_on(
-            None,
-            dir.to_path_buf(),
-            args,
-            Agent::Claude,
-            false,
-            backend,
-        );
+        let started = self.start_on(None, dir.to_path_buf(), args, Agent::Claude, false, backend);
         let id = match started {
             Ok(id) => id,
             Err(e) => {
@@ -6133,7 +6128,9 @@ impl App {
         }
         if !self.list_read(id) {
             self.carry_later.insert(id.to_string());
-            return Err("Its project's quest log is not read yet. It carries on once it is.".into());
+            return Err(
+                "Its project's quest log is not read yet. It carries on once it is.".into(),
+            );
         }
         self.may_start(id, &cwd)?;
         let Some(saved) = self.paused.remove(id) else {
@@ -6695,7 +6692,10 @@ impl App {
         // Nothing else writes the line until the first turn, and a chat
         // that waits for its first prompt would read as loading for good.
         if let Ok(mut r) = self.shared.registry.lock() {
-            if let Some(s) = r.get_mut(id).filter(|s| s.last_line.starts_with(LOADING_LINE)) {
+            if let Some(s) = r
+                .get_mut(id)
+                .filter(|s| s.last_line.starts_with(LOADING_LINE))
+            {
                 s.last_line.clear();
             }
         }
@@ -6802,7 +6802,10 @@ impl App {
     /// nobody to hand a failure to.
     fn set_default_or_log(&mut self, setting: Setting, value: Option<String>) {
         if let Err(e) = self.set_default(setting, value) {
-            eprintln!("horadric: cannot change the default {}: {e}", setting.label());
+            eprintln!(
+                "horadric: cannot change the default {}: {e}",
+                setting.label()
+            );
         }
     }
 
@@ -10053,7 +10056,8 @@ impl App {
         // A chat has a conversation's id from its first moment, and the
         // conversation itself from its first prompt. Resumed before that,
         // claude.exe would find nothing and end.
-        let unwritten = |c: &String| horadric_hooks::transcript::unwritten(&dir.to_string_lossy(), c);
+        let unwritten =
+            |c: &String| horadric_hooks::transcript::unwritten(&dir.to_string_lossy(), c);
         let resume = match (&id, resume) {
             (Some(id), Some(c)) if unwritten(&c) => {
                 if let Ok(mut r) = self.shared.registry.lock() {
@@ -10203,7 +10207,8 @@ impl App {
                 self.new_backends.insert(id.clone(), backend);
             }
             if let Some(cold) = cold {
-                self.cold_specs.insert(id.clone(), ColdSpec { quiet, trace });
+                self.cold_specs
+                    .insert(id.clone(), ColdSpec { quiet, trace });
                 self.start_cold(&id, &name, &dir, own, resume, chat, show, cold);
                 return Ok(id);
             }
@@ -10835,7 +10840,11 @@ impl App {
             *self.shared.staged.borrow_mut() = now;
             // A bot's round has a tile of its own while it is on the
             // stage, so what is there can change a cluster's height.
-            let resized = (self.clusters.iter()).fold(false, |any, c| c.update() || any);
+            // Every cluster is updated, so no `any`, which stops at the first.
+            let mut resized = false;
+            for cluster in self.clusters.iter() {
+                resized |= cluster.update();
+            }
             if resized {
                 push(Input::Arrange);
             }
@@ -13034,7 +13043,11 @@ struct ClaudeStart {
 fn local_defaults(d: &horadric_core::Defaults) -> horadric_core::Defaults {
     horadric_core::Defaults {
         effort: None,
-        permission_mode: d.permission_mode.as_deref().map(local_mode).map(String::from),
+        permission_mode: d
+            .permission_mode
+            .as_deref()
+            .map(local_mode)
+            .map(String::from),
         ..horadric_core::local_llm::without_models(d)
     }
 }
@@ -13298,7 +13311,10 @@ mod tests {
 
     #[test]
     fn a_tile_that_loads_too_long_starts_at_a_click() {
-        let (short, long) = (Duration::from_secs(5), WARM_PATIENCE + Duration::from_secs(1));
+        let (short, long) = (
+            Duration::from_secs(5),
+            WARM_PATIENCE + Duration::from_secs(1),
+        );
         assert!(warm_goes(true, short, false));
         assert!(!warm_goes(false, short, true));
         // Only the human gives the wait up, never a resume made for them.
@@ -13362,7 +13378,10 @@ mod tests {
             permission_mode: Some("plan".into()),
             ..d
         };
-        assert_eq!(local_defaults(&plan).flags(&[]), ["--permission-mode", "plan"]);
+        assert_eq!(
+            local_defaults(&plan).flags(&[]),
+            ["--permission-mode", "plan"]
+        );
     }
 
     fn grid() -> Grid {

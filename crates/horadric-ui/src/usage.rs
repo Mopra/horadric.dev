@@ -42,9 +42,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{self, Input};
+use crate::dropdown::Whose;
 use crate::finder::{Anchor, Search};
 use crate::layout::{self, Rect, UsageHit, UsageLayout};
-use crate::dropdown::Whose;
 use crate::model_list::{self, StartsOn};
 use crate::render::{SettingLook, Target, UsageScene};
 use crate::tip;
@@ -99,7 +99,9 @@ enum Row {
 fn rows(local: bool) -> Vec<Row> {
     let mut rows: Vec<Row> = Setting::ALL.iter().map(|&s| Row::Setting(s)).collect();
     if local {
-        let effort = rows.iter().position(|r| *r == Row::Setting(Setting::Effort));
+        let effort = rows
+            .iter()
+            .position(|r| *r == Row::Setting(Setting::Effort));
         rows.insert(effort.map_or(0, |i| i + 1), Row::LocalModels);
     }
     rows.extend([Row::Account, Row::Version]);
@@ -895,11 +897,14 @@ mod tests {
             ]
         );
         let local = rows(true);
-        assert_eq!(local[1..4], [
-            Row::Setting(Setting::Effort),
-            Row::LocalModels,
-            Row::Setting(Setting::Permissions),
-        ]);
+        assert_eq!(
+            local[1..4],
+            [
+                Row::Setting(Setting::Effort),
+                Row::LocalModels,
+                Row::Setting(Setting::Permissions),
+            ]
+        );
         assert_eq!(local.len(), rows(false).len() + 1);
     }
 
