@@ -2175,8 +2175,10 @@ pub fn system_prompt(horadric: &str, file: &str, list: Option<&str>) -> String {
 /// who speaks of quests in a new project, where no log exists yet, is
 /// understood. Short, since every such session carries it.
 pub fn log_prompt(horadric: &str, file: &str, local: bool) -> String {
-    // Only where a local model is there to run it: elsewhere the line
-    // would only send the quest round by an escalation.
+    // Only where the human lets automation pick a local model and one
+    // is there to run it, as Warriv is told: elsewhere the line would
+    // open a rung the human left closed, or only send the quest round by
+    // an escalation.
     let local = match local {
         true => LOCAL_LINE,
         false => "",

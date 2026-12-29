@@ -32,6 +32,7 @@
 //! reads the `Outcome:` lines back for Warriv.
 
 use crate::tasks::{self, Mark, Task, MODELS};
+use crate::Phase;
 
 /// The word that starts an escalation's notes line.
 pub const ESCALATED: &str = "Escalated:";
@@ -127,6 +128,9 @@ pub enum Struggle {
     NoTree,
     /// A local quest never ran: its session did not start, for this.
     NoStart(String),
+    /// A local quest never ran: its turn on the model server did not
+    /// come in [`LOCAL_WAIT`] seconds.
+    Waited,
 }
 
 impl Struggle {
@@ -140,6 +144,10 @@ impl Struggle {
             Struggle::NoStart(why) => {
                 format!("its local session did not start: {}", tasks::one_line(why))
             }
+            Struggle::Waited => format!(
+                "waited {} minutes for its turn on the model server",
+                LOCAL_WAIT / 60
+            ),
         }
     }
 }
@@ -158,6 +166,32 @@ pub enum LocalStart {
 
 /// How many quests may run on one model server at a time.
 pub const LOCAL_AT_ONCE: usize = 1;
+
+/// How long an open local quest waits for its turn on the server, in
+/// seconds, before it goes to haiku instead: the quest ahead of it may
+/// take hours, and a quest is never left waiting on a server.
+pub const LOCAL_WAIT: u64 = 10 * 60;
+
+/// How long after its turn ended, in seconds, a local quest's session
+/// still counts as using its server: the runner asks one that stopped
+/// without a report to go on, and the next turn follows at once.
+pub const BETWEEN_TURNS: u64 = 60;
+
+/// Whether a local quest's session uses its model server now, so the
+/// next local quest waits. `phase` is None for a session that is gone,
+/// `starting` says the runner started it a moment ago and its model may
+/// still be loading, `quiet` is how many seconds its phase has stood.
+/// Only work in hand counts: a session that stopped, a paused tile and
+/// one brought back paused after a restart use no GPU, and counting them
+/// held every other local quest back for as long as they sat there.
+pub fn uses_server(phase: Option<&Phase>, starting: bool, quiet: u64) -> bool {
+    match phase {
+        Some(Phase::Working) => true,
+        Some(Phase::Idle | Phase::Paused) => starting,
+        Some(Phase::Done) => quiet < BETWEEN_TURNS,
+        Some(Phase::Waiting(_) | Phase::Ended) | None => false,
+    }
+}
 
 /// What becomes of an open local quest: `server_up` whether a model
 /// server with a model to run answers, `repository` whether its project
@@ -207,14 +241,25 @@ pub fn escalation(task: &Task, why: &Struggle) -> Option<String> {
     step(task, task.model()?, why)
 }
 
-/// `text` with the local quest `title` lifted one rung for `why`, before
-/// any run: None when it is not on the local rung, or not in the list.
-pub fn lift_local(text: &str, title: &str, why: &Struggle) -> Option<String> {
-    let task = tasks::parse(text).into_iter().find(|t| t.title == title)?;
-    if task.model() != Some(tasks::LOCAL) {
-        return None;
-    }
-    add_note(text, title, &step(&task, tasks::LOCAL, why)?)
+/// `text` with the local quest `title` on `line` lifted one rung for
+/// `why`, before any run: None when it is not on the local rung, or not
+/// in the list. By its line, as the runner takes it, since two quests
+/// may share a title and the first of them is not always the one meant.
+/// A list that changed since has it on another line, and then the title
+/// finds it where only one quest of that title is on the local rung.
+pub fn lift_local(text: &str, line: usize, title: &str, why: &Struggle) -> Option<String> {
+    let local = |t: &&Task| t.title == title && t.model() == Some(tasks::LOCAL);
+    let all = tasks::parse(text);
+    let task = all.iter().filter(local).find(|t| t.line == line).or_else(|| {
+        let mut named = all.iter().filter(local);
+        named.next().filter(|_| named.next().is_none())
+    })?;
+    let note = step(task, tasks::LOCAL, why)?;
+    Some(tasks::insert_note(
+        text,
+        tasks::end_of(text, task.line),
+        &note,
+    ))
 }
 
 /// The line that starts a fix-up quest for `task`, whose run on `ran`
@@ -450,6 +495,7 @@ pub fn summary(quests: &[Task]) -> Option<String> {
     let runs: Vec<Run> = quests
         .iter()
         .flat_map(|t| t.notes.iter().filter_map(|n| Run::read(n)))
+        .filter(|r| counted(rung(&r.model)))
         .collect();
     let runs = &runs[runs.len().saturating_sub(RECENT)..];
     if runs.is_empty() {
@@ -493,15 +539,22 @@ fn rung(model: &str) -> &str {
     }
 }
 
+/// Whether runs under `name` say anything of the quest models: the
+/// ladder's rungs, a full id of one of Claude's models, and the default.
+/// A run on another agent names no quest model, and a row for it would
+/// read as a rung Warriv could pick.
+fn counted(name: &str) -> bool {
+    MODELS.contains(&name) || name.starts_with("claude-") || name == DEFAULT
+}
+
 /// The names `runs` are counted under: the ladder's from the cheapest up,
-/// then any other in the order first met (a full model id, say), then the
-/// default. A run is never left out for a name not known here.
+/// then Claude's full model ids in the order first met, then the default.
 fn summed(runs: &[Run]) -> Vec<&str> {
     let ran = |name: &str| runs.iter().any(|r| rung(&r.model) == name);
     let mut names: Vec<&str> = MODELS.into_iter().filter(|m| ran(m)).collect();
     for r in runs {
         let name = rung(&r.model);
-        if name != DEFAULT && !names.contains(&name) {
+        if name.starts_with("claude-") && !names.contains(&name) {
             names.push(name);
         }
     }
@@ -571,15 +624,15 @@ mod tests {
     #[test]
     fn a_local_quest_is_lifted_to_haiku_and_still_climbs_once_from_there() {
         let log = "- [ ] Q\n  Warriv: Model: local\n- [ ] Other\n  Model: haiku\n";
-        let lifted = lift_local(log, "Q", &Struggle::NoServer).unwrap();
+        let lifted = lift_local(log, 0, "Q", &Struggle::NoServer).unwrap();
         assert!(lifted.contains("  Escalated: haiku, from local: no local model server answers\n"));
         let q = parse(&lifted).remove(0);
         assert_eq!(q.model(), Some("haiku"));
         assert!(chosen_by_escalation(&q.notes));
         // Lifted once: it is no local quest any more.
-        assert_eq!(lift_local(&lifted, "Q", &Struggle::NoServer), None);
-        assert_eq!(lift_local(log, "Other", &Struggle::NoServer), None);
-        assert_eq!(lift_local(log, "Missing", &Struggle::NoServer), None);
+        assert_eq!(lift_local(&lifted, 0, "Q", &Struggle::NoServer), None);
+        assert_eq!(lift_local(log, 2, "Other", &Struggle::NoServer), None);
+        assert_eq!(lift_local(log, 0, "Missing", &Struggle::NoServer), None);
         // The lift is not the quest's one escalation.
         assert_eq!(
             escalation(&q, &Struggle::Blocked).as_deref(),
@@ -591,8 +644,46 @@ mod tests {
         );
         assert_eq!(escalation(&twice, &Struggle::Blocked), None);
         let why = Struggle::NoStart("The server\nrefused".into());
-        let line = lift_local(log, "Q", &why).unwrap();
+        let line = lift_local(log, 0, "Q", &why).unwrap();
         assert!(line.contains("from local: its local session did not start: The server refused\n"));
+    }
+
+    #[test]
+    fn a_lift_finds_the_quest_the_runner_took_among_quests_of_one_title() {
+        let log = "- [ ] Q\n  Model: haiku\n- [ ] Q\n  Model: local\n- [ ] Q\n  Model: local\n";
+        let why = Struggle::Waited;
+        let says = "  Escalated: haiku, from local: waited 10 minutes for its turn on the \
+                    model server\n";
+        let lifted = lift_local(log, 4, "Q", &why).unwrap();
+        assert_eq!(lifted, format!("{log}{says}"));
+        let lifted = lift_local(log, 2, "Q", &why).unwrap();
+        assert!(lifted.starts_with(&format!("- [ ] Q\n  Model: haiku\n- [ ] Q\n  Model: local\n{says}")));
+        // The first of that title is not on the local rung, and was the
+        // one a search by title found: nothing was written.
+        assert_eq!(lift_local(log, 0, "Q", &why), None);
+        // The list moved under the runner: one local quest of the title
+        // is still the one, two are not told apart.
+        let moved = "- [ ] New\n- [ ] Q\n  Model: haiku\n- [ ] Q\n  Model: local\n";
+        assert!(lift_local(moved, 2, "Q", &why).unwrap().ends_with(says));
+        assert_eq!(lift_local(log, 9, "Q", &why), None);
+    }
+
+    #[test]
+    fn only_work_in_hand_uses_the_model_server() {
+        use crate::session::WaitReason;
+        assert!(uses_server(Some(&Phase::Working), false, 9_000));
+        // Its model loads, or its first prompt is on its way.
+        assert!(uses_server(Some(&Phase::Paused), true, 5));
+        assert!(uses_server(Some(&Phase::Idle), true, 5));
+        // Between two turns of one run.
+        assert!(uses_server(Some(&Phase::Done), false, 10));
+        // A session that stopped, a paused tile, one back from a restart.
+        assert!(!uses_server(Some(&Phase::Done), false, BETWEEN_TURNS));
+        assert!(!uses_server(Some(&Phase::Paused), false, 5));
+        assert!(!uses_server(Some(&Phase::Idle), false, 5));
+        assert!(!uses_server(Some(&Phase::Waiting(WaitReason::Input)), true, 5));
+        assert!(!uses_server(Some(&Phase::Ended), true, 0));
+        assert!(!uses_server(None, true, 0));
     }
 
     #[test]
@@ -835,7 +926,23 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_counts_every_run_whatever_its_model_is_called() {
+    fn the_summary_leaves_out_runs_that_name_no_quest_model() {
+        let log = parse(
+            "- [x] A\n  Outcome: other, 40m, green\n  Outcome: codex, 12m, blocked\n  \
+             Outcome: localai-7b, 3m, green\n",
+        );
+        assert_eq!(summary(&log), None);
+        let log = parse("- [x] A\n  Outcome: other, 40m, green\n  Outcome: haiku, 5m, green\n");
+        assert_eq!(
+            summary(&log).unwrap(),
+            "How the last 1 quest runs went, by the model they ran on (good: landed green, \
+             or approved where nothing lands):\n\
+             - haiku: 1 runs, 100% good, median 5m\n"
+        );
+    }
+
+    #[test]
+    fn the_summary_counts_local_runs_as_one_and_claudes_full_ids_by_name() {
         let log = parse(
             "- [x] A\n  Outcome: claude-opus-5-5, 40m, green\n  \
              Outcome: local:qwen3:14b, 12m, blocked\n\

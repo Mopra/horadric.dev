@@ -179,6 +179,12 @@ pub(crate) struct State {
     /// safeguard refusal, by project key and title, read and cleared by
     /// [`Runner::take_task`].
     rerun_safer: HashSet<(String, String)>,
+    /// When the runner started each local quest's session, by session,
+    /// for [`LOCAL_STARTING`].
+    local_started: HashMap<String, Instant>,
+    /// Since when each open local quest has waited for its turn on the
+    /// server, by project and title.
+    local_waiting: HashMap<(String, String), Instant>,
 }
 
 /// Whether a dev instance leaves a project's list to the installed
@@ -434,21 +440,72 @@ pub(crate) fn write_run(dir: &Path, title: &str, run: Option<&escalate::Run>) {
 
 /// What a quest on the local rung runs on, and whether its server
 /// answers. Whoever wrote `Model: local` chose it for that quest, so this
-/// does not ask whether automation may pick local models by itself.
+/// does not ask whether automation may pick local models by itself. It
+/// may look at the network for about a second, so it is for the moment a
+/// quest is taken and never for the look made every second.
 fn local_choice() -> (Option<Choice>, bool) {
     let choice = crate::local_llm::best_choice();
     let up = (choice.as_ref()).is_some_and(|c| crate::local_llm::up(&c.server));
     (choice, up)
 }
 
-/// Lifts the local quest `title` in `dir` to haiku for `why`, said in the
-/// log line itself and here, so a quest that left the local rung without
-/// a run can be told from one that ran there.
-fn lift_local(dir: &Path, title: &str, why: &escalate::Struggle) {
-    eprintln!("horadric: \"{title}\" leaves the local rung for haiku: {why:?}");
-    if let Err(e) = file::update(dir, |text| escalate::lift_local(text, title, why)) {
-        eprintln!("horadric: cannot write that \"{title}\" was lifted: {e}");
+/// The server [`local_choice`] would pick, and whether it answered the
+/// watcher's last look, from what is kept in memory alone. The runner
+/// asks on the UI thread every second while a local quest is open, so
+/// nothing here may look at the network.
+pub(crate) fn local_server() -> (Option<String>, bool) {
+    let saved = crate::local_llm::servers().unwrap_or_default();
+    let found = crate::local_llm::found();
+    let server = local_server_of(&saved, &found);
+    let up = (server.as_ref()).is_some_and(|s| found.iter().any(|f| &f.server.url == s));
+    (server, up)
+}
+
+/// As `local_llm::best_choice` picks: the server of the model chosen for
+/// new sessions, else the first that answered with a model that can call
+/// tools.
+fn local_server_of(saved: &backend::Servers, found: &[backend::Found]) -> Option<String> {
+    if let Some(chosen) = &saved.default {
+        return Some(chosen.server.clone());
     }
+    found
+        .iter()
+        .find(|f| f.chat_models().iter().any(crate::local_llm::calls_tools))
+        .map(|f| f.server.url.clone())
+}
+
+/// Whether a session may be told of the local rung: the human lets
+/// automation pick a local model, and a server answers. Warriv and the
+/// ordinary sessions are told by the one rule, or a session would file
+/// `Model: local` quests the human never opened the rung for.
+pub(crate) fn local_rung_open() -> (bool, bool) {
+    let automation = crate::local_llm::automation();
+    (automation, automation && local_server().1)
+}
+
+/// Lifts the local quest `title` on `line` in `dir` to haiku for `why`,
+/// said in the log line itself and here, so a quest that left the local
+/// rung without a run can be told from one that ran there. False when
+/// nothing was written.
+fn lift_local(dir: &Path, line: usize, title: &str, why: &escalate::Struggle) -> bool {
+    eprintln!("horadric: \"{title}\" leaves the local rung for haiku: {why:?}");
+    match file::update(dir, |text| escalate::lift_local(text, line, title, why)) {
+        Ok(wrote) => wrote,
+        Err(e) => {
+            eprintln!("horadric: cannot write that \"{title}\" was lifted: {e}");
+            false
+        }
+    }
+}
+
+/// How long after the runner started a local quest's session its model
+/// may still be loading, so the session counts as using its server
+/// though it shows no turn yet.
+const LOCAL_STARTING: Duration = Duration::from_secs(10 * 60);
+
+/// An open quest on the local rung.
+fn open_local(t: &Task) -> bool {
+    t.mark == Mark::Open && t.model() == Some(tasks::LOCAL)
 }
 
 /// A project's list as a thread found it, None when it had not changed.
@@ -1150,7 +1207,7 @@ pub(crate) trait Runner: Host {
             system.push(tasks::log_prompt(
                 &horadric_command(),
                 file::rel(Path::new(&main)),
-                crate::local_llm::servers().is_ok_and(|s| !s.servers.is_empty()),
+                local_rung_open().1,
             ));
         }
         match &own_tree {
@@ -1193,6 +1250,20 @@ pub(crate) trait Runner: Host {
         title: &str,
         show: bool,
     ) -> Result<String, String> {
+        self.take_task_on(key, line, title, show, false)
+    }
+
+    /// [`Runner::take_task`]. With `only_local` the quest starts on a
+    /// model server or not at all: a usage limit of Claude's holds the
+    /// other quests, and one lifted to haiku here would start inside it.
+    fn take_task_on(
+        &mut self,
+        key: &str,
+        line: usize,
+        title: &str,
+        show: bool,
+        only_local: bool,
+    ) -> Result<String, String> {
         let dir = (self.project_dir(key)).ok_or("the project has no folder that answers")?;
         can_start(&dir)?;
         let task = tasks::parse(&file::read(&dir))
@@ -1209,13 +1280,28 @@ pub(crate) trait Runner: Host {
         // the server is `start_next`'s to keep: a human's click takes it
         // whatever else runs there.
         let mut local = None;
+        // A lift that could not be written leaves the notes saying local,
+        // which names no model of Claude's: the quest starts on haiku all
+        // the same, by the session's own flag.
+        let mut unwritten = false;
         if task.model() == Some(tasks::LOCAL) {
             let (choice, up) = local_choice();
             let repository = crate::worktree::main_tree(&dir).is_some();
             match escalate::local_start(up, repository, 0) {
-                escalate::LocalStart::Lift(why) => lift_local(&dir, title, &why),
+                // The server answered when the runner looked and went
+                // away since. The quest stays open and local.
+                escalate::LocalStart::Lift(_) if only_local => {
+                    return Err("its model server stopped answering, and a usage limit holds \
+                                the quests on Claude"
+                        .into());
+                }
+                escalate::LocalStart::Lift(why) => {
+                    unwritten = !lift_local(&dir, line, title, &why);
+                }
                 _ => local = choice,
             }
+        } else if only_local {
+            return Err("it is no local quest, and a usage limit holds the quests on Claude".into());
         }
         let id = self.unique_id(&tasks::slug(title));
         let taken = file::update(&dir, |text| tasks::take(text, line, title, &id))
@@ -1269,6 +1355,7 @@ pub(crate) trait Runner: Host {
             // it: `Task::model_args` gives none for the local rung.
             args: (local.iter())
                 .map(|c| format!("--model={}", c.model))
+                .chain(unwritten.then(|| format!("--model={}", tasks::MODELS[1])))
                 .collect(),
             backend: local.as_ref().map(|c| c.backend()).unwrap_or_default(),
             ..SessionSpec::new(dir.clone(), self.chat_sessions())
@@ -1292,11 +1379,16 @@ pub(crate) trait Runner: Host {
             // Lifted before it is opened again, so the next look starts
             // it on haiku rather than trying the same server once more.
             if local.is_some() {
-                lift_local(&dir, title, &why);
+                lift_local(&dir, line, title, &why);
             }
             self.unclaim(dir, line, title);
             self.refresh_boards(true);
             return Err(e);
+        }
+        if local.is_some() {
+            let started = &mut self.tasks_mut().local_started;
+            started.retain(|_, at| at.elapsed() < LOCAL_STARTING);
+            started.insert(id.clone(), Instant::now());
         }
         if own_tree {
             if let Some(s) = self
@@ -1313,6 +1405,35 @@ pub(crate) trait Runner: Host {
             self.show_session(key, &id);
         }
         Ok(id)
+    }
+
+    /// Session `id` was to work a local quest and can not: its model did
+    /// not get ready, or its paused tile did not resume. Ends the session,
+    /// lifts its quest to haiku with `reason` in the log and opens it
+    /// again, so the project's queue moves. False, and nothing done, when
+    /// `id` holds no quest on the local rung: a session the human put on
+    /// a local model never moves to Claude by itself.
+    // The app calls it where a model's warm up or a resume fails.
+    #[allow(dead_code)]
+    fn local_failed(&mut self, id: &str, reason: &str) -> bool {
+        let Some((key, task)) = self.quest_held_by(id) else {
+            return false;
+        };
+        // Only a quest being worked: one in review has its work done,
+        // and opening it again would have it done twice.
+        if task.model() != Some(tasks::LOCAL) || task.mark != Mark::Working {
+            return false;
+        }
+        let Some(dir) = self.project_place(&key) else {
+            return false;
+        };
+        self.tasks_mut().local_started.remove(id);
+        self.end(id);
+        let why = escalate::Struggle::NoStart(reason.to_string());
+        lift_local(&dir, task.line, &task.title, &why);
+        self.unclaim(dir, task.line, &task.title);
+        self.refresh_boards(true);
+        true
     }
 
     /// Opens the item on `line` again, taken for a session that did not
@@ -2429,8 +2550,12 @@ pub(crate) trait Runner: Host {
                 .insert(key.to_string(), Instant::now());
             return;
         }
+        let standing = self.local_standing(&b.tasks);
+        if !only_local && self.lift_waiting(key, b, standing.as_ref(), now) {
+            return;
+        }
         let next = tasks::next(
-            &self.local_turns(cloud::local(&b.tasks), only_local),
+            &self.local_turns(cloud::local(&b.tasks), only_local, standing.as_ref()),
             b.mode,
             b.parallel,
             |id| self.holder(id),
@@ -2468,7 +2593,7 @@ pub(crate) trait Runner: Host {
             self.resume_blocked(key, t);
             return;
         }
-        match self.take_task(key, t.line, &t.title, false) {
+        match self.take_task_on(key, t.line, &t.title, false, only_local) {
             Ok(_) => {
                 self.tasks_mut().ran.insert(key.to_string());
             }
@@ -2476,26 +2601,89 @@ pub(crate) trait Runner: Host {
         }
     }
 
+    /// What becomes of an open local quest of `tasks` now, None when
+    /// none is open. Asked once a look, of what is kept in memory.
+    fn local_standing(&self, tasks: &[Task]) -> Option<escalate::LocalStart> {
+        tasks.iter().any(open_local).then(|| {
+            let (server, up) = local_server();
+            let running = server.map_or(0, |s| self.local_running(&s));
+            escalate::local_start(up, true, running)
+        })
+    }
+
+    /// Lifts to haiku the local quest that would start now but for the
+    /// server being busy, once it has waited [`escalate::LOCAL_WAIT`] for
+    /// its turn. True when it did, so this look starts nothing more and
+    /// the next reads the list as it is then.
+    fn lift_waiting(
+        &mut self,
+        key: &str,
+        b: &Board,
+        standing: Option<&escalate::LocalStart>,
+        now: u64,
+    ) -> bool {
+        let mut waits = None;
+        if standing == Some(&escalate::LocalStart::Wait) {
+            // The list as it would be worked with the server free: only
+            // a quest whose turn it is waits on the server, not one that
+            // is behind another or in a project with its hands full.
+            let next = tasks::next(
+                &cloud::local(&b.tasks),
+                b.mode,
+                b.parallel,
+                |id| self.holder(id),
+                |t| self.wait_met(key, t, now),
+            );
+            if let Next::Start(i) = next {
+                waits = Some(&b.tasks[i]).filter(|t| open_local(t));
+            }
+        }
+        let waiting = &mut self.tasks_mut().local_waiting;
+        if standing != Some(&escalate::LocalStart::Wait) {
+            waiting.retain(|(k, _), _| k != key);
+            return false;
+        }
+        // A quest whose turn came keeps its count while the project's
+        // hands are full with the quests that passed it by.
+        let open = |title: &str| b.tasks.iter().any(|t| open_local(t) && t.title == title);
+        waiting.retain(|(k, title), _| k != key || open(title));
+        let Some(t) = waits else {
+            return false;
+        };
+        let id = (key.to_string(), t.title.clone());
+        let since = *waiting.entry(id.clone()).or_insert_with(Instant::now);
+        if since.elapsed() < Duration::from_secs(escalate::LOCAL_WAIT) {
+            return false;
+        }
+        waiting.remove(&id);
+        let Some(dir) = self.project_dir(key) else {
+            return false;
+        };
+        if !lift_local(&dir, t.line, &t.title, &escalate::Struggle::Waited) {
+            return false;
+        }
+        self.refresh_boards(true);
+        true
+    }
+
     /// The list `view` as the runner sees it for the local rung, line for
     /// line: an open local quest whose server is busy with another waits
     /// its turn, passed by so the quests behind it start. With
     /// `only_local`, while a limit of Claude's holds, every other open
     /// quest is passed by too, and so is a local one that would be lifted
-    /// to Claude.
-    fn local_turns(&self, view: Vec<Task>, only_local: bool) -> Vec<Task> {
-        let open_local = |t: &Task| t.mark == Mark::Open && t.model() == Some(tasks::LOCAL);
-        if !only_local && !view.iter().any(open_local) {
+    /// to Claude. `standing` is [`Runner::local_standing`] of the list.
+    fn local_turns(
+        &self,
+        view: Vec<Task>,
+        only_local: bool,
+        standing: Option<&escalate::LocalStart>,
+    ) -> Vec<Task> {
+        if !only_local && standing.is_none() {
             return view;
         }
-        // Asked once a look, and only where a local quest is open.
-        let start = (view.iter().any(open_local)).then(|| {
-            let (choice, up) = local_choice();
-            let running = choice.map_or(0, |c| self.local_running(&c.server));
-            escalate::local_start(up, true, running)
-        });
         view.into_iter()
             .map(|t| {
-                let waits = match (open_local(&t), &start) {
+                let waits = match (open_local(&t), standing) {
                     (true, Some(escalate::LocalStart::Run)) => false,
                     (true, Some(escalate::LocalStart::Wait)) => true,
                     (true, _) => only_local,
@@ -2509,12 +2697,23 @@ pub(crate) trait Runner: Host {
             .collect()
     }
 
-    /// How many quests are being worked on the model server at `server`.
-    /// A blocked one is not: its session sits idle until it is answered.
+    /// How many quests are being worked on the model server at `server`:
+    /// those whose session is mid turn, between two turns, or was started
+    /// a moment ago and may still load its model. Not a blocked one, and
+    /// not one whose session stopped, sits paused or came back paused
+    /// after a restart: see [`escalate::uses_server`].
     fn local_running(&self, server: &str) -> usize {
+        let now = SystemTime::now();
+        let started = &self.tasks().local_started;
         let on: HashSet<String> = match self.registry().lock() {
             Ok(r) => (r.all())
                 .filter(|s| s.backend.server() == Some(server))
+                .filter(|s| {
+                    let starting =
+                        (started.get(&s.id)).is_some_and(|at| at.elapsed() < LOCAL_STARTING);
+                    let quiet = now.duration_since(s.since).map_or(0, |d| d.as_secs());
+                    escalate::uses_server(Some(&s.phase), starting, quiet)
+                })
                 .map(|s| s.id.clone())
                 .collect(),
             Err(_) => return 0,
@@ -3323,6 +3522,44 @@ mod tests {
         // A session that came back resets the clock.
         assert!(orphans("k", &list, |_| Holder::Live, &mut since, t0 + GONE_FOR).is_empty());
         assert!(since.is_empty());
+    }
+
+    #[test]
+    fn the_local_server_is_told_from_what_is_kept_as_best_choice_picks_it() {
+        use horadric_core::local_llm::Model;
+        let found = |url: &str, models: &[(&str, &str)]| backend::Found {
+            server: backend::Server {
+                url: url.into(),
+                kind: backend::Kind::guess(url),
+                added_by_hand: false,
+            },
+            models: (models.iter())
+                .map(|(name, detail)| Model {
+                    name: name.to_string(),
+                    detail: detail.to_string(),
+                    embedding: false,
+                })
+                .collect(),
+            contexts: Vec::new(),
+            answered_at: 1,
+        };
+        let up = [
+            found("http://a:11434", &[("plain", "3.2B, no tools")]),
+            found("http://b:1234", &[("tooled", "9.7B")]),
+        ];
+        let none = backend::Servers::default();
+        assert_eq!(local_server_of(&none, &up).as_deref(), Some("http://b:1234"));
+        assert_eq!(local_server_of(&none, &up[..1]), None);
+        assert_eq!(local_server_of(&none, &[]), None);
+        // The human's choice, whether or not its server answers now.
+        let chosen = backend::Servers {
+            default: Some(Choice {
+                server: "http://c:8080".into(),
+                model: "m".into(),
+            }),
+            ..backend::Servers::default()
+        };
+        assert_eq!(local_server_of(&chosen, &up).as_deref(), Some("http://c:8080"));
     }
 
     #[test]
