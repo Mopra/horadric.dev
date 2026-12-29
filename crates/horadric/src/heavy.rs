@@ -219,7 +219,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         if let Some(kept) = &kept {
             let shown = heavy::digest(&output, code, &kept.to_string_lossy());
+            let read = if code == 0 {
+                None
+            } else {
+                local_reading(&me.command, &output, code)
+            };
             let mut stdout = std::io::stdout().lock();
+            let _ = stdout.write_all(read.unwrap_or_default().as_bytes());
             let _ = stdout.write_all(shown.as_bytes());
             let _ = stdout.flush();
         }
@@ -228,6 +234,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let _ = fs::remove_file(&holder_path);
     drop(lock);
     std::process::exit(code)
+}
+
+/// How long a local model gets to read a failure. The digest waits for
+/// it, so it is short.
+const READING_LONGEST: Duration = Duration::from_secs(20);
+
+/// What a local model makes of a failed command's output, when one is up
+/// and answers in time. The digest is line heuristics and shows what
+/// looks like an error; a model can say which of it is the failure.
+#[cfg(not(target_os = "linux"))]
+fn local_reading(command: &str, output: &str, code: i32) -> Option<String> {
+    let prompt = heavy::reading_prompt(command, output, code, heavy::READING_INPUT);
+    let reply = horadric_ui::local_llm::ask(heavy::READING_SYSTEM, &prompt, READING_LONGEST)?;
+    heavy::reading(&reply)
+}
+
+/// A node has no UI crate and so nobody to ask locally.
+#[cfg(target_os = "linux")]
+fn local_reading(_command: &str, _output: &str, _code: i32) -> Option<String> {
+    None
 }
 
 /// Holds the command back until [`ENOUGH_MEMORY`] is free, or for

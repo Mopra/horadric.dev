@@ -259,6 +259,72 @@ pub fn digest(output: &str, code: i32, kept: &str) -> String {
     out
 }
 
+/// The most of a failed command's output a local model is given to read.
+/// About three thousand tokens, which a small model reads in seconds.
+pub const READING_INPUT: usize = 12_000;
+/// The most lines of a local model's reading that are shown.
+pub const READING_LINES: usize = 10;
+
+/// What a local model is told before it reads a failed command's output.
+pub const READING_SYSTEM: &str = "You read the output of a build or test command that failed, \
+    for a programmer who has not seen it. Name the tests that failed, each with the reason \
+    in a few words, or the first real error with its file and line when it did not get as \
+    far as tests. Copy names, files and line numbers exactly as written. At most 10 short \
+    lines, plain text, no introduction and no advice.";
+
+/// `text` cut to its last `most` characters, from the start of a line
+/// where there is one.
+fn end_of(text: &str, most: usize) -> &str {
+    let Some((at, _)) = text.char_indices().rev().nth(most.saturating_sub(1)) else {
+        return text;
+    };
+    let cut = &text[at..];
+    cut.find('\n').map_or(cut, |nl| &cut[nl + 1..])
+}
+
+/// What a local model is asked about a failed command: the lines that
+/// [`tells`] from before the end, then the end itself, in no more than
+/// `most` characters. The end gets two thirds, since a test runner sums
+/// up there, and the lines that tell are cut from their own end, since
+/// the first error is the one that counts.
+pub fn reading_prompt(command: &str, output: &str, code: i32, most: usize) -> String {
+    let tail = end_of(output, most * 2 / 3);
+    let before = &output[..output.len() - tail.len()];
+    let mut told = String::new();
+    for l in before.lines().filter(|l| tells(l)) {
+        if told.chars().count() + l.chars().count() + 1 > most / 3 {
+            break;
+        }
+        told.push_str(l);
+        told.push('\n');
+    }
+    let mut s = format!("`{command}` failed with exit code {code}.\n\n");
+    if !told.is_empty() {
+        s.push_str(&format!("Lines from earlier in its output:\n{told}\n"));
+    }
+    s.push_str(&format!("The end of its output:\n{tail}"));
+    s
+}
+
+/// A local model's reply as it is shown above the digest, under a line
+/// that says whose reading it is: the agent must know it is a guess and
+/// the digest the facts. None for an empty reply.
+pub fn reading(reply: &str) -> Option<String> {
+    let lines: Vec<&str> = reply
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .take(READING_LINES)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "horadric heavy: a local model's reading of the failure, check it against the lines below:\n{}\n\n",
+        lines.join("\n")
+    ))
+}
+
 fn ended(code: i32) -> String {
     if code == 0 {
         "passed".to_string()
@@ -270,6 +336,48 @@ fn ended(code: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reading_prompt_stays_within_its_bound() {
+        let mut output = String::new();
+        for i in 0..5000 {
+            output.push_str(&format!("error[E0308]: mismatched types in file {i}\n"));
+        }
+        output.push_str("test result: FAILED. 3 passed; 1 failed\n");
+        let p = reading_prompt("cargo test", &output, 101, READING_INPUT);
+        let frame = "`cargo test` failed with exit code 101.\n\nLines from earlier in its \
+                     output:\n\nThe end of its output:\n";
+        assert!(p.chars().count() <= READING_INPUT + frame.len());
+        assert!(p.ends_with("test result: FAILED. 3 passed; 1 failed\n"));
+        assert!(p.contains("in file 0\n"), "the first error is kept");
+        assert!(p.starts_with("`cargo test` failed with exit code 101."));
+    }
+
+    #[test]
+    fn a_short_output_is_read_whole_and_once() {
+        let output = "error: it broke\nsecond line\n";
+        let p = reading_prompt("make", output, 2, READING_INPUT);
+        assert_eq!(p.matches("error: it broke").count(), 1);
+        assert!(!p.contains("Lines from earlier"));
+        assert!(p.ends_with(output));
+    }
+
+    #[test]
+    fn the_end_is_cut_at_a_line_and_at_a_character() {
+        assert_eq!(end_of("first\nsecond\nthird", 8), "third");
+        assert_eq!(end_of("short", 80), "short");
+        assert_eq!(end_of("\u{e6}\u{f8}\u{e5}\u{e6}\u{f8}\u{e5}", 2), "\u{f8}\u{e5}");
+    }
+
+    #[test]
+    fn a_reading_is_ten_lines_at_most_under_its_heading() {
+        let reply = (1..=30).map(|i| format!("line {i}\n\n")).collect::<String>();
+        let shown = reading(&reply).unwrap();
+        assert!(shown.starts_with("horadric heavy: a local model's reading"));
+        assert_eq!(shown.lines().filter(|l| l.starts_with("line ")).count(), READING_LINES);
+        assert!(!shown.contains("line 11"));
+        assert_eq!(reading(" \n\n"), None);
+    }
 
     fn held(command: &str, cwd: &str, since: u64) -> Holder {
         Holder {

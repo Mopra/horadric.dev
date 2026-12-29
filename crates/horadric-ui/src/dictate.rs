@@ -647,18 +647,20 @@ pub fn use_tidy(on: bool) {
     TIDY.store(on, Ordering::Relaxed);
 }
 
-/// `raw` tidied by Haiku through the human's own `claude`, run with no
-/// tools, hooks, MCP servers or saved session, so it is no session of
-/// theirs. None when it cannot be asked, is too slow, or answers with
+/// `raw` tidied by a local model when one answers well, else by Haiku
+/// through the human's own `claude`, run with no tools, hooks, MCP
+/// servers or saved session, so it is no session of theirs. None when
+/// neither can be asked, they are too slow together, or they answer with
 /// something that is not `raw` tidied.
 fn tidy(raw: &str) -> Option<String> {
-    let reply = crate::haiku::ask(
+    crate::haiku::ask_checked(
         speech::tidy::MODEL,
         speech::tidy::SYSTEM,
         &speech::tidy::prompt(raw),
         TIDY_LONGEST,
-    )?;
-    speech::tidy::tidied(raw, &reply)
+        crate::haiku::Reach::Either,
+        |reply| speech::tidy::tidied(raw, reply),
+    )
 }
 
 /// Dictation listens to the microphone `id` from now on, None for

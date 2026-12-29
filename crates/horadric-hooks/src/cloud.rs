@@ -290,6 +290,11 @@ pub fn carry(cli: Cli, project: &Path, input: &Value) -> Result<Reply, Failed> {
     for k in cli.unset {
         c.env_remove(k);
     }
+    // The helper works with the Claude login. A local server's address
+    // left in the environment would send that login, and the work, there.
+    for k in horadric_core::backend::LOCAL_ENV {
+        c.env_remove(k);
+    }
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("HORADRIC_") {
             c.env_remove(k);

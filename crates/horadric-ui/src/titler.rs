@@ -11,6 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use horadric_core::retitle::{self, Titles};
+use crate::haiku::Reach;
 use horadric_hooks::transcript::Past;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
@@ -22,7 +23,8 @@ const WORKERS: usize = 3;
 /// for. Older ones are titled as later lists reach them.
 const PER_LIST: usize = 60;
 
-/// A title is a few words; Haiku through `claude` starting takes most of it.
+/// A title is a few words; a local model gets the first part of this,
+/// and Haiku through `claude` starting takes most of the rest.
 const LONGEST: Duration = Duration::from_secs(45);
 
 struct Queue {
@@ -145,8 +147,71 @@ fn work() {
 
 fn title_of(path: &std::path::Path) -> Option<String> {
     let prompt = horadric_hooks::transcript::retitle_input(path)?;
-    let reply = crate::haiku::ask(retitle::MODEL, retitle::SYSTEM, &prompt, LONGEST)?;
-    retitle::titled(&reply)
+    crate::haiku::ask_checked(
+        retitle::MODEL,
+        retitle::SYSTEM,
+        &prompt,
+        LONGEST,
+        reach(answered_by(path)),
+        retitle::titled,
+    )
+}
+
+/// Who answered a conversation, as its transcript tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answered {
+    Claude,
+    /// A model that is not one of Claude's answered at least once.
+    Local,
+    /// No reply names a model, or the transcript does not read.
+    Unknown,
+}
+
+/// Only a conversation every reply of which came from Claude may be shown
+/// to Haiku. One that ran locally stays off Anthropic, and so does one
+/// that can not be told: it is titled when a local model is up, or when
+/// a later turn shows who answers it.
+fn reach(answered: Answered) -> Reach {
+    match answered {
+        Answered::Claude => Reach::Either,
+        Answered::Local | Answered::Unknown => Reach::LocalOnly,
+    }
+}
+
+/// The model that wrote this transcript line, when it is a reply. Claude
+/// Code writes replies of its own (a failed request, a limit reached)
+/// under the model `<synthetic>`, which tell nothing of who answers.
+fn model_of(line: &str) -> Option<String> {
+    // Most of a transcript is tool results, not worth parsing.
+    if !line.contains(r#""type":"assistant""#) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("type")?.as_str()? != "assistant" {
+        return None;
+    }
+    let model = value.get("message")?.get("model")?.as_str()?;
+    (!model.is_empty() && model != "<synthetic>").then(|| model.to_string())
+}
+
+/// One reply from a model that is not Claude's is enough: a conversation
+/// moved to Claude later still holds what was said in private.
+fn answered<'a>(lines: impl Iterator<Item = &'a str>) -> Answered {
+    let mut seen = Answered::Unknown;
+    for model in lines.filter_map(model_of) {
+        if !model.starts_with("claude") {
+            return Answered::Local;
+        }
+        seen = Answered::Claude;
+    }
+    seen
+}
+
+fn answered_by(path: &std::path::Path) -> Answered {
+    match std::fs::read(path) {
+        Ok(bytes) => answered(String::from_utf8_lossy(&bytes).lines()),
+        Err(_) => Answered::Unknown,
+    }
 }
 
 /// Writes the title in, read again under the lock so workers finishing
@@ -173,5 +238,50 @@ fn keep(id: &str, title: String, len: u64) {
         unsafe {
             let _ = InvalidateRect(Some(HWND(view as *mut _)), None, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(model: &str) -> String {
+        format!(
+            r#"{{"parentUuid":"a","type":"assistant","message":{{"model":"{model}","role":"assistant","content":[]}}}}"#
+        )
+    }
+
+    const PROMPT: &str = r#"{"type":"user","message":{"role":"user","content":"hi"}}"#;
+
+    #[test]
+    fn a_claude_conversation_may_reach_haiku() {
+        let lines = [PROMPT.to_string(), reply("claude-opus-5-5"), reply("claude-haiku-4-5")];
+        let a = answered(lines.iter().map(String::as_str));
+        assert_eq!(a, Answered::Claude);
+        assert_eq!(reach(a), Reach::Either);
+    }
+
+    #[test]
+    fn one_local_reply_keeps_the_whole_conversation_local() {
+        let lines = [reply("claude-opus-5-5"), reply("qwen3-coder:30b"), reply("claude-opus-5-5")];
+        let a = answered(lines.iter().map(String::as_str));
+        assert_eq!(a, Answered::Local);
+        assert_eq!(reach(a), Reach::LocalOnly);
+    }
+
+    #[test]
+    fn a_conversation_nobody_answered_stays_local() {
+        let lines = [PROMPT.to_string(), reply("<synthetic>")];
+        let a = answered(lines.iter().map(String::as_str));
+        assert_eq!(a, Answered::Unknown);
+        assert_eq!(reach(a), Reach::LocalOnly);
+    }
+
+    #[test]
+    fn a_model_named_in_a_tool_call_is_not_who_answered() {
+        let line = r#"{"type":"user","message":{"role":"user","content":"\"type\":\"assistant\" \"model\":\"llama\""}}"#;
+        assert_eq!(model_of(line), None);
+        let call = r#"{"type":"assistant","message":{"model":"claude-opus-5-5","content":[{"type":"tool_use","input":{"model":"llama"}}]}}"#;
+        assert_eq!(model_of(call).as_deref(), Some("claude-opus-5-5"));
     }
 }

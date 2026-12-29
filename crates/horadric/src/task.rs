@@ -660,9 +660,9 @@ fn overlap(project: &Path, title: &str, notes: &str, found: Vec<scope::Near>) {
     }
 }
 
-/// Asks a small model which of the quests found are the same work. None
-/// when it can not be asked or did not answer, and the words alone speak.
-/// It runs with no tools, hooks or MCP servers, so it is no session.
+/// Asks a small model which of the quests found are the same work: one
+/// served locally when it answers, else Haiku. None when none can be
+/// asked or answered, and the words alone speak.
 fn judge(
     project: &Path,
     title: &str,
@@ -672,16 +672,66 @@ fn judge(
     if std::env::var(SCOPE_MODEL_ENV).is_ok_and(|v| v == "0") {
         return None;
     }
+    let prompt = scope::judge_prompt(title, notes, found);
+    let began = std::time::Instant::now();
+    if let Some(v) = judge_locally(&prompt).and_then(|r| scope::verdicts(&r, found.len())) {
+        return Some(v);
+    }
+    if !judge_may_ask_claude(std::env::var(BACKEND_ENV).ok().as_deref()) {
+        return None;
+    }
+    let left = JUDGE_LONGEST.saturating_sub(began.elapsed());
+    scope::verdicts(&judge_by_haiku(project, &prompt, left)?, found.len())
+}
+
+/// The mark the app starts a local session with.
+const BACKEND_ENV: &str = "HORADRIC_BACKEND";
+
+/// Whether a quest's title and notes may go to Anthropic. Not from a
+/// session on a local model: what is written there stays on this network,
+/// and the word match is good enough when no local model answers.
+fn judge_may_ask_claude(backend: Option<&str>) -> bool {
+    backend != Some("local")
+}
+
+/// The most of [`JUDGE_LONGEST`] a local model gets, so Haiku has time
+/// left after a slow one.
+const JUDGE_LOCAL_LONGEST: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The prompt says everything; a local model still wants to be told it is
+/// not chatting.
+const JUDGE_SYSTEM: &str = "You compare tasks in a project's task list. Answer in exactly \
+    the format asked for and write nothing else.";
+
+#[cfg(not(target_os = "linux"))]
+fn judge_locally(prompt: &str) -> Option<String> {
+    horadric_ui::local_llm::ask(JUDGE_SYSTEM, prompt, JUDGE_LOCAL_LONGEST)
+}
+
+/// A node has no UI crate and so nobody to ask locally.
+#[cfg(target_os = "linux")]
+fn judge_locally(_prompt: &str) -> Option<String> {
+    None
+}
+
+/// Haiku's answer through `claude`, run with no tools, hooks or MCP
+/// servers, so it is no session.
+fn judge_by_haiku(project: &Path, prompt: &str, longest: std::time::Duration) -> Option<String> {
     let mut c = std::process::Command::new("claude");
     c.current_dir(project)
         .arg("-p")
-        .arg(scope::judge_prompt(title, notes, found))
+        .arg(prompt)
         .args(["--model", "haiku", "--tools", "", "--strict-mcp-config"])
         .arg("--no-session-persistence")
         .args(["--settings", r#"{"disableAllHooks":true}"#])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
+    // `quest add` runs in a session's shell. A shell that carries a local
+    // server's address would send this, and the Claude login, there.
+    for k in horadric_core::backend::LOCAL_ENV {
+        c.env_remove(k);
+    }
     for (k, _) in std::env::vars() {
         if k.starts_with("HORADRIC_") {
             c.env_remove(k);
@@ -694,7 +744,7 @@ fn judge(
         let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
         s
     });
-    let deadline = std::time::Instant::now() + JUDGE_LONGEST;
+    let deadline = std::time::Instant::now() + longest;
     while child.try_wait().ok()?.is_none() {
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
@@ -703,7 +753,7 @@ fn judge(
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    scope::verdicts(&reader.join().ok()?, found.len())
+    reader.join().ok()
 }
 
 /// How long `quest add` waits for the model before the words alone speak.
@@ -1498,6 +1548,13 @@ pub(crate) fn post_app(body: &TasksChanged) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_local_session_keeps_the_judge_off_claude() {
+        assert!(judge_may_ask_claude(None));
+        assert!(judge_may_ask_claude(Some("claude")));
+        assert!(!judge_may_ask_claude(Some("local")));
+    }
 
     fn words(s: &[&str]) -> Vec<String> {
         s.iter().map(|w| w.to_string()).collect()
