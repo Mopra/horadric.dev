@@ -320,13 +320,53 @@ struct StreamState {
 }
 
 /// Ends the body when the last clone goes, whoever else holds the socket.
-/// The watch's copy of it is one a program the app starts inherits, so
-/// closing our handles alone left the CLI waiting for as long as that
-/// program ran, and reset when it exited.
+/// The watch's copy of it was once one a program the app starts inherited,
+/// so closing our handles alone left the CLI waiting for as long as that
+/// program ran, and reset when it exited. [`own_copy`] keeps the copy from
+/// children now, but a program started in the moment between the copy and
+/// that call still gets it, so this stays.
 impl Drop for StreamState {
     fn drop(&mut self) {
         let _ = self.stream.shutdown(std::net::Shutdown::Write);
     }
+}
+
+/// A second handle to `stream` that no program started later inherits.
+///
+/// std makes every socket non inheritable, and asks the same of a clone,
+/// but a clone is made by `WSASocketW` from the `WSADuplicateSocketW`
+/// description of the first, and Windows ignores
+/// `WSA_FLAG_NO_HANDLE_INHERIT` there: the handle comes back inheritable
+/// (seen with `GetHandleInformation`, Rust 1.98, Windows 11). A child
+/// then holds the connection open for as long as it lives.
+fn own_copy(stream: &TcpStream) -> io::Result<TcpStream> {
+    let copy = stream.try_clone()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        // SAFETY: the handle is the open socket `copy` owns for the whole
+        // call, and the call only changes a flag on it: it reads and
+        // writes no memory of ours and takes no ownership.
+        let handle = copy.as_raw_socket() as usize as *mut _;
+        let cleared = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+        if cleared == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(copy)
+}
+
+#[cfg(windows)]
+const HANDLE_FLAG_INHERIT: u32 = 1;
+
+// Declared by hand: one call does not earn this crate the `windows` crate,
+// and kernel32 is linked into every Windows program already.
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    #[cfg(test)]
+    fn GetHandleInformation(handle: *mut std::ffi::c_void, flags: *mut u32) -> i32;
 }
 
 /// One line of the [`SecretStream`] wire, as the CLI reads it.
@@ -430,7 +470,7 @@ impl SecretStream {
             .inner
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().and_then(|s| s.stream.try_clone().ok()))
+            .and_then(|g| g.as_ref().and_then(|s| own_copy(&s.stream).ok()))
         else {
             gone.store(true, Ordering::Relaxed);
             return;
@@ -2349,9 +2389,9 @@ mod tests {
         assert!(lines.iter().all(|l| !l.starts_with("x ")));
     }
 
-    /// The program a run starts inherits the watch's copy of the connection.
-    /// A run the app then drops must still end for the CLI at once, not
-    /// when that program exits.
+    /// A run the app drops must end for the CLI at once, not when a
+    /// program started during it exits, whether or not that program got
+    /// a copy of the connection.
     #[cfg(windows)]
     #[test]
     fn a_dropped_secret_run_ends_though_a_child_holds_the_connection() {
@@ -2384,6 +2424,52 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(lines.unwrap().len(), 1);
         let waited = finished.saturating_duration_since(dropped);
+        assert!(waited < Duration::from_secs(2), "waited {waited:?}");
+    }
+
+    /// Nothing here shuts the write side down, so only the handles
+    /// closing ends the connection: a child holding the copy would keep
+    /// the caller waiting until it exits.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_of_a_connection_is_not_inherited_by_a_child() {
+        use std::os::windows::io::AsRawSocket;
+        let inherited = |s: &TcpStream| {
+            let mut flags = 0u32;
+            // SAFETY: an open socket's handle, and a u32 of ours to fill.
+            let ok =
+                unsafe { GetHandleInformation(s.as_raw_socket() as usize as *mut _, &mut flags) };
+            assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+            flags & HANDLE_FLAG_INHERIT != 0
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut caller = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        caller
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        assert!(!inherited(&accepted));
+        // What own_copy is for: std's own clone is inherited. Should a
+        // later std fix this, the call can go.
+        assert!(inherited(&accepted.try_clone().unwrap()));
+        let copy = own_copy(&accepted).unwrap();
+        assert!(!inherited(&copy));
+
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "4", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(copy);
+        drop(accepted);
+        let closed = std::time::Instant::now();
+        let mut buf = [0u8; 8];
+        let read = caller.read(&mut buf);
+        let waited = closed.elapsed();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(read.unwrap(), 0);
         assert!(waited < Duration::from_secs(2), "waited {waited:?}");
     }
 
