@@ -4030,6 +4030,7 @@ fn account_menu() {
     const NOW: usize = 2;
     const ADD_SERVER: usize = 3;
     const CLAUDE: usize = 4;
+    const AUTOMATION: usize = 5;
     const PICK: usize = 100;
     const FORGET: usize = 200;
     const MODEL: usize = 300;
@@ -4107,10 +4108,21 @@ fn account_menu() {
         // not read, so the menu does not offer to pretend it is empty.
         Err(why) => items.push(Item::Disabled(why.clone())),
     }
+    // Only with a file that reads: the switch is kept in it.
+    let automation = crate::local_llm::automation();
+    if chosen.is_ok() {
+        items.push(Item::Action {
+            id: AUTOMATION,
+            label: "Quests may use local models".into(),
+            checked: automation,
+            bold: false,
+        });
+    }
     items.push(Item::action(ADD_SERVER, "Add a model server..."));
     let picked = menu::popup(&items);
     let done = match picked {
         Some(ADD_SERVER) => add_model_server(),
+        Some(AUTOMATION) => crate::local_llm::set_automation(!automation),
         Some(CLAUDE) => crate::local_llm::choose_default(None),
         Some(i) if (MODEL..MODEL + models.len()).contains(&i) => {
             crate::local_llm::choose_default(Some(models[i - MODEL].clone()))
