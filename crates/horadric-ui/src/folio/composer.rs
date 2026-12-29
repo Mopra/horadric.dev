@@ -742,18 +742,21 @@ pub(super) fn send(chat: &mut Chat, now: bool) {
     if text.len() <= HISTORY_ENTRY_MAX {
         chat.input.history.push(&text);
     }
-    let images = std::mem::take(&mut chat.input.images);
-    let pins = std::mem::take(&mut chat.input.pins);
     chat.input.ed.clear();
     chat.input.scroll = 0.0;
     chat.input.menu = None;
     chat.input.notice = None;
-    chat.input.save();
     // As the picker does it, so the pick is kept for the next start. Where
-    // that cannot go yet, it is sent as the text it is.
+    // that cannot go yet, it is sent as the text it is. Before the images
+    // and pins are taken: a pick sends none, so they stay for the message
+    // they were attached for.
     if matches!(typed(&text), Typed::Model(_)) && prompt(chat, &text, From::Human) {
+        chat.input.save();
         return;
     }
+    let images = std::mem::take(&mut chat.input.images);
+    let pins = std::mem::take(&mut chat.input.pins);
+    chat.input.save();
     let mut data: Vec<ImageData> = images.into_iter().map(|a| a.data).collect();
     let text = with_pins(&pins, &chat.dir, text, &mut data);
     if !chat.folio.busy {
