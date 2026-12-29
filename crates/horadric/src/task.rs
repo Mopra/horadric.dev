@@ -674,10 +674,12 @@ fn judge(
     }
     let prompt = scope::judge_prompt(title, notes, found);
     let began = std::time::Instant::now();
-    if let Some(v) = judge_locally(&prompt).and_then(|r| scope::verdicts(&r, found.len())) {
+    let may_ask_claude = judge_may_ask_claude(std::env::var(BACKEND_ENV).ok().as_deref());
+    let local = judge_locally(&prompt, !may_ask_claude);
+    if let Some(v) = local.and_then(|r| scope::verdicts(&r, found.len())) {
         return Some(v);
     }
-    if !judge_may_ask_claude(std::env::var(BACKEND_ENV).ok().as_deref()) {
+    if !may_ask_claude {
         return None;
     }
     let left = JUDGE_LONGEST.saturating_sub(began.elapsed());
@@ -703,14 +705,21 @@ const JUDGE_LOCAL_LONGEST: std::time::Duration = std::time::Duration::from_secs(
 const JUDGE_SYSTEM: &str = "You compare tasks in a project's task list. Answer in exactly \
     the format asked for and write nothing else.";
 
+/// `private` is a quest written in a session on a local model: its
+/// words go to a local model or nowhere, so it is asked even while the
+/// helper jobs are kept off local models.
 #[cfg(not(target_os = "linux"))]
-fn judge_locally(prompt: &str) -> Option<String> {
-    horadric_ui::local_llm::ask(JUDGE_SYSTEM, prompt, JUDGE_LOCAL_LONGEST)
+fn judge_locally(prompt: &str, private: bool) -> Option<String> {
+    use horadric_ui::local_llm;
+    match private {
+        true => local_llm::ask_private(JUDGE_SYSTEM, prompt, JUDGE_LOCAL_LONGEST),
+        false => local_llm::ask(JUDGE_SYSTEM, prompt, JUDGE_LOCAL_LONGEST),
+    }
 }
 
 /// A node has no UI crate and so nobody to ask locally.
 #[cfg(target_os = "linux")]
-fn judge_locally(_prompt: &str) -> Option<String> {
+fn judge_locally(_prompt: &str, _private: bool) -> Option<String> {
     None
 }
 

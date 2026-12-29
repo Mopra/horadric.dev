@@ -1,7 +1,9 @@
 //! Asking a small model one thing, for the app's own errands: tidying
 //! dictation, titling conversations. A model served on this PC or the
-//! local network is asked first, since it costs no Claude tokens and no
-//! `claude` start up. Haiku through the human's own `claude` is the way
+//! local network is asked first where the human lets the helper jobs
+//! use one, since it costs no Claude tokens and no `claude` start up.
+//! Words that must stay local are asked of it whatever that switch
+//! says. Haiku through the human's own `claude` is the way
 //! back, run with no tools, hooks, MCP servers or saved session, so it is
 //! no session of theirs and leaves no transcript to list.
 
@@ -78,10 +80,20 @@ pub fn ask_checked<T>(
     first_good(
         reach,
         longest,
-        |most| crate::local_llm::ask(system, prompt, most),
+        |most| local(reach, system, prompt, most),
         |most| claude(model, system, prompt, most),
         check,
     )
+}
+
+/// The local model's reply. Words that may go nowhere else are asked of
+/// it even while the helper jobs are kept off local models: the title of
+/// a local conversation is made locally or not at all.
+fn local(reach: Reach, system: &str, prompt: &str, most: Duration) -> Option<String> {
+    match reach {
+        Reach::LocalOnly => crate::local_llm::ask_private(system, prompt, most),
+        Reach::Either => crate::local_llm::ask(system, prompt, most),
+    }
 }
 
 /// The reply to `prompt` under `system`, from a local model when one

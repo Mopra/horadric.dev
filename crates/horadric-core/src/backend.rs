@@ -121,6 +121,29 @@ pub struct Servers {
     /// too. They run unwatched, so it is off until the human says so.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automation: bool,
+    /// Whether the small helper jobs (titles, dictation tidy, the quest
+    /// judge, the `heavy` reading) may ask a local model. Off until the
+    /// human picks a local model or says so: a PC that happens to run a
+    /// model server did not ask for its models to be loaded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub helpers: bool,
+    /// `helpers` was set once, by the first choice of a local model or by
+    /// hand, so a later choice never turns it back on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub helpers_decided: bool,
+    /// The copies Horadric made on Ollama servers, under the names they
+    /// run on. Only these are ever deleted: a model of the human's own
+    /// may end in the same mark.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<Copied>,
+}
+
+/// A copy of a model Horadric made on a server, see
+/// [`local_llm::run_name`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Copied {
+    pub server: String,
+    pub model: String,
 }
 
 impl Servers {
@@ -134,6 +157,43 @@ impl Servers {
     /// The saved server at `url`.
     pub fn server(&self, url: &str) -> Option<&Server> {
         self.servers.iter().find(|s| s.url == url)
+    }
+
+    /// The copies Horadric made on `server`, by the names they run on.
+    pub fn copies_on(&self, server: &str) -> Vec<String> {
+        let made = self.copies.iter().filter(|c| c.server == server);
+        made.map(|c| c.model.clone()).collect()
+    }
+
+    /// Notes copies made on `server` and forgets the ones that are gone.
+    pub fn note_copies(&mut self, server: &str, made: &[String], gone: &[String]) {
+        self.copies
+            .retain(|c| c.server != server || !gone.contains(&c.model));
+        for model in made {
+            if !self.copies.iter().any(|c| c.server == server && c.model == *model) {
+                self.copies.push(Copied {
+                    server: server.to_string(),
+                    model: model.clone(),
+                });
+            }
+        }
+    }
+
+    /// The choice of a default for new sessions. The first local model
+    /// chosen turns the helper jobs on with it, once: someone who turned
+    /// them off since keeps them off.
+    pub fn choose_default(&mut self, choice: Option<Choice>) {
+        if choice.is_some() && !self.helpers_decided {
+            self.helpers = true;
+            self.helpers_decided = true;
+        }
+        self.default = choice;
+    }
+
+    /// Lets the helper jobs ask a local model, or stops them, by hand.
+    pub fn set_helpers(&mut self, on: bool) {
+        self.helpers = on;
+        self.helpers_decided = true;
     }
 }
 
@@ -765,6 +825,46 @@ mod tests {
     }
 
     #[test]
+    fn the_first_local_choice_turns_the_helpers_on_once() {
+        let pick = || {
+            Some(Choice {
+                server: URL.into(),
+                model: "m".into(),
+            })
+        };
+        let mut s = Servers::default();
+        assert!(!s.helpers);
+        // Going back to Claude decides nothing.
+        s.choose_default(None);
+        assert!(!s.helpers && !s.helpers_decided);
+        s.choose_default(pick());
+        assert!(s.helpers && s.helpers_decided);
+        s.set_helpers(false);
+        s.choose_default(None);
+        s.choose_default(pick());
+        assert!(!s.helpers, "turned off by hand, it stays off");
+        // Turned off before any choice, the first choice leaves it off.
+        let mut s = Servers::default();
+        s.set_helpers(false);
+        s.choose_default(pick());
+        assert!(!s.helpers);
+        assert_eq!(s.default, pick());
+    }
+
+    #[test]
+    fn the_copies_made_are_noted_once_and_forgotten_when_gone() {
+        let mut s = Servers::default();
+        let names = |all: &[&str]| all.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        s.note_copies(URL, &names(&["a:1-hd64k", "b:1-hd64k"]), &[]);
+        s.note_copies(URL, &names(&["a:1-hd64k"]), &[]);
+        s.note_copies("http://gpu-box:11434", &names(&["a:1-hd64k"]), &[]);
+        assert_eq!(s.copies_on(URL), ["a:1-hd64k", "b:1-hd64k"]);
+        s.note_copies(URL, &[], &names(&["a:1-hd64k"]));
+        assert_eq!(s.copies_on(URL), ["b:1-hd64k"]);
+        assert_eq!(s.copies_on("http://gpu-box:11434"), ["a:1-hd64k"]);
+    }
+
+    #[test]
     fn the_servers_file_round_trips() {
         let choice = |model: &str| Choice {
             server: URL.into(),
@@ -786,6 +886,12 @@ mod tests {
             default: Some(choice("qwen3:14b")),
             helper: Some(choice("qwen3:4b")),
             automation: true,
+            helpers: true,
+            helpers_decided: true,
+            copies: vec![Copied {
+                server: URL.into(),
+                model: "qwen3:14b-hd64k".into(),
+            }],
         };
         assert_eq!(parse(&to_text(&s)), Ok(s.clone()));
         assert_eq!(s.default_backend(), local());

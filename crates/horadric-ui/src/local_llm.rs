@@ -44,6 +44,11 @@ const KNOCK: Duration = Duration::from_millis(250);
 /// How often the servers are looked at.
 const EVERY: Duration = Duration::from_secs(15);
 
+/// How long an address nobody typed is left alone after it answered and
+/// was no model server. A development server on one of the usual ports
+/// is not asked for its models every few seconds for as long as it runs.
+const QUIET_FOR: Duration = Duration::from_secs(300);
+
 /// The most a listing or an answer may weigh.
 const LIMIT: usize = 4 << 20;
 
@@ -55,6 +60,11 @@ const HELPER_TOKENS: u32 = 200;
 /// to answer a helper question. A bigger one takes a minute to load and
 /// pushes whatever the human runs out of the GPU.
 const SMALL_BILLIONS: f64 = 10.0;
+
+/// The smallest model, in billions of parameters, a helper question goes
+/// to unless the human named it. Under this a model writes titles and
+/// verdicts that are worse than none.
+const LEAST_BILLIONS: f64 = 1.0;
 
 /// What a model's detail says when it cannot call tools, as the core's
 /// listing writes it, and when it can read images.
@@ -192,11 +202,12 @@ fn named(choice: &Option<Choice>) -> Result<(), String> {
 }
 
 /// Makes this model the default for new sessions (None gives them back to
-/// Claude). A command.
+/// Claude). The first local model chosen turns the helper jobs on with
+/// it, see [`helpers`]. A command.
 pub fn choose_default(choice: Option<Choice>) -> Result<(), String> {
     named(&choice)?;
     change(|s| {
-        s.default = choice;
+        s.choose_default(choice);
         Ok(())
     })
     .map(|_| ())
@@ -229,13 +240,34 @@ pub fn set_automation(on: bool) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// Whether the small helper jobs (titles, dictation tidy, the quest
+/// judge, the `heavy` reading) may ask a local model. A file that does
+/// not read says no: nobody asked for a model to be loaded.
+pub fn helpers() -> bool {
+    servers().is_ok_and(|s| s.helpers)
+}
+
+/// Lets the helper jobs ask a local model, or stops them. Said by hand,
+/// it holds whatever is chosen for new sessions later. A command.
+pub fn set_helpers(on: bool) -> Result<(), String> {
+    change(|s| {
+        s.set_helpers(on);
+        Ok(())
+    })
+    .map(|_| ())
+}
+
 /// What an automated or worker job should run on: the model chosen for
 /// new sessions, else, on the first server that is up, the largest model
 /// that calls tools and fits the graphics card. None when nothing is up
-/// to run on. It looks for itself where no watcher runs, so it can block
-/// for about a second.
+/// to run on. With a model chosen it never looks. With none it looks for
+/// itself where no watcher runs, so it can block for about a second.
 pub fn best_choice() -> Option<Choice> {
-    best_of(&servers().unwrap_or_default(), &seen())
+    let saved = servers().unwrap_or_default();
+    if saved.default.is_some() {
+        return saved.default;
+    }
+    best_of(&saved, &seen())
 }
 
 fn best_of(saved: &Servers, found: &[Found]) -> Option<Choice> {
@@ -243,33 +275,39 @@ fn best_of(saved: &Servers, found: &[Found]) -> Option<Choice> {
         return Some(chosen.clone());
     }
     found.iter().find_map(|f| {
-        let mut able: Vec<Model> = f.chat_models();
-        able.retain(calls_tools);
-        let (slow, fits): (Vec<&Model>, Vec<&Model>) = able.iter().partition(|m| too_large(m));
-        // The first listed wins among equals. With nothing that fits the
-        // card every model crawls, and the smallest crawls the least.
-        let best = match fits.is_empty() {
-            false => fits.into_iter().reduce(|best, m| {
-                // A model whose size is not said counts as the smallest.
-                let size = |m: &Model| billions(&m.detail).unwrap_or(0.0);
-                match size(m) > size(best) {
-                    true => m,
-                    false => best,
-                }
-            }),
-            true => slow.into_iter().reduce(|best, m| {
-                let size = |m: &Model| billions(&m.detail).unwrap_or(f64::INFINITY);
-                match size(m) < size(best) {
-                    true => m,
-                    false => best,
-                }
-            }),
-        }?;
         Some(Choice {
             server: f.server.url.clone(),
-            model: best.name.clone(),
+            model: best_on(f)?,
         })
     })
+}
+
+/// The model on one server to run a session nobody picked a model for:
+/// the largest that calls tools and fits the graphics card.
+fn best_on(f: &Found) -> Option<String> {
+    let mut able: Vec<Model> = f.chat_models();
+    able.retain(calls_tools);
+    let (slow, fits): (Vec<&Model>, Vec<&Model>) = able.iter().partition(|m| too_large(m));
+    // The first listed wins among equals. With nothing that fits the
+    // card every model crawls, and the smallest crawls the least.
+    let best = match fits.is_empty() {
+        false => fits.into_iter().reduce(|best, m| {
+            // A model whose size is not said counts as the smallest.
+            let size = |m: &Model| billions(&m.detail).unwrap_or(0.0);
+            match size(m) > size(best) {
+                true => m,
+                false => best,
+            }
+        }),
+        true => slow.into_iter().reduce(|best, m| {
+            let size = |m: &Model| billions(&m.detail).unwrap_or(f64::INFINITY);
+            match size(m) < size(best) {
+                true => m,
+                false => best,
+            }
+        }),
+    }?;
+    Some(best.name.clone())
 }
 
 /// Adds a server typed by hand (address normalised), with an optional
@@ -390,13 +428,17 @@ pub fn watch() {
     }
     let spawned = std::thread::Builder::new()
         .name("local-llm-watch".into())
-        .spawn(|| loop {
-            look();
-            let asked = held(&ASKED);
-            let (mut asked, _) = BELL
-                .wait_timeout_while(asked, EVERY, |asked| !*asked)
-                .unwrap_or_else(PoisonError::into_inner);
-            *asked = false;
+        .spawn(|| {
+            let mut asked_for = false;
+            loop {
+                look(asked_for);
+                let asked = held(&ASKED);
+                let (mut asked, _) = BELL
+                    .wait_timeout_while(asked, EVERY, |asked| !*asked)
+                    .unwrap_or_else(PoisonError::into_inner);
+                asked_for = *asked;
+                *asked = false;
+            }
         });
     if spawned.is_err() {
         WATCHING.store(false, Ordering::SeqCst);
@@ -439,10 +481,12 @@ pub fn sees_images(model: &Model) -> bool {
 }
 
 /// The watcher's turn: a look, and the saved list brought up to date
-/// with it.
-fn look() {
+/// with it. `asked_for` is a look the human is waiting on, which knocks
+/// on the addresses left alone too.
+fn look(asked_for: bool) {
     // A look is a handful of requests to each server, one after another.
-    let mut found = survey(PROBE_MS, Duration::from_millis(4 * PROBE_MS as u64));
+    let longest = Duration::from_millis(4 * PROBE_MS as u64);
+    let mut found = survey(PROBE_MS, longest, asked_for);
     // With a file that does not read nothing is written: the list is the
     // human's to mend, and what answered is still shown.
     if let Ok(settled) = change(|s| {
@@ -473,9 +517,60 @@ pub fn seen() -> Vec<Found> {
     if age <= 2 * EVERY.as_secs() {
         return found();
     }
-    let found = survey(QUICK_MS, Duration::from_millis(QUICK_MS as u64));
+    let found = survey(QUICK_MS, Duration::from_millis(QUICK_MS as u64), false);
     remember(found.clone());
     found
+}
+
+/// The addresses left alone, with when each may be asked again.
+static QUIET: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+fn due(quiet: &[(String, Instant)], url: &str, now: Instant) -> bool {
+    !quiet
+        .iter()
+        .any(|(known, until)| known == url && now < *until)
+}
+
+/// Leaves `url` alone until `until`, or asks it again as before.
+fn hush(url: &str, until: Option<Instant>) {
+    let mut quiet = held(&QUIET);
+    quiet.retain(|(known, _)| known != url);
+    quiet.extend(until.map(|at| (url.to_string(), at)));
+}
+
+/// What a look at one address came back with.
+#[derive(Debug)]
+enum Seen {
+    /// Nothing takes a connection there, or nothing answered in time.
+    Nothing,
+    /// Something answered, and it is no model server.
+    Stranger,
+    Server(Found),
+}
+
+/// Where a look goes: the saved servers, then the usual addresses on
+/// this PC. Each with whether the human vouches for it, by having typed
+/// its address or chosen a model on it. The rest must show they are
+/// model servers, see `rules::believable`.
+fn targets(saved: &Servers) -> Vec<(String, bool)> {
+    let chosen = |url: &str| {
+        [&saved.default, &saved.helper]
+            .into_iter()
+            .flatten()
+            .any(|c| c.server == url)
+    };
+    let mut targets: Vec<(String, bool)> = (saved.servers.iter())
+        .map(|k| (k.url.clone(), k.added_by_hand || chosen(&k.url)))
+        .collect();
+    let usual = [rules::OLLAMA, rules::LM_STUDIO]
+        .into_iter()
+        .chain(rules::LLAMA_CPP);
+    for url in usual {
+        if !targets.iter().any(|(t, _)| t == url) {
+            targets.push((url.to_string(), false));
+        }
+    }
+    targets
 }
 
 /// One look at every saved server and the usual addresses on this PC,
@@ -483,22 +578,18 @@ pub fn seen() -> Vec<Found> {
 /// Whatever has not answered after `longest` is counted as off, and its
 /// thread left to finish by itself: a host that drops what it is sent
 /// must not hold up the ones that answered.
-fn survey(ms: i32, longest: Duration) -> Vec<Found> {
-    let saved = servers();
-    let mut targets: Vec<String> = saved
-        .as_ref()
-        .map(|s| s.servers.iter().map(|k| k.url.clone()).collect())
-        .unwrap_or_default();
-    let usual = [rules::OLLAMA, rules::LM_STUDIO]
-        .into_iter()
-        .chain(rules::LLAMA_CPP);
-    for url in usual {
-        if !targets.iter().any(|t| t == url) {
-            targets.push(url.to_string());
-        }
+///
+/// An address nobody vouches for that answered as something else is
+/// left alone for [`QUIET_FOR`], unless the look was `asked_for`.
+fn survey(ms: i32, longest: Duration, asked_for: bool) -> Vec<Found> {
+    let began = Instant::now();
+    let mut targets = targets(&servers().unwrap_or_default());
+    {
+        let quiet = held(&QUIET);
+        targets.retain(|(url, vouched)| *vouched || asked_for || due(&quiet, url, began));
     }
     let (tell, told) = std::sync::mpsc::channel();
-    for (i, url) in targets.iter().cloned().enumerate() {
+    for (i, (url, vouched)) in targets.iter().cloned().enumerate() {
         let tell = tell.clone();
         let _ = std::thread::Builder::new()
             .name("local-llm-probe".into())
@@ -506,14 +597,22 @@ fn survey(ms: i32, longest: Duration) -> Vec<Found> {
                 // A token that cannot be read looks without one: the
                 // server then says no, and is not listed as up.
                 let token = token_or_why(&url).ok().flatten();
-                let _ = tell.send((i, probe(&url, token.as_deref(), ms)));
+                let _ = tell.send((i, probe_as(&url, token.as_deref(), ms, vouched)));
             });
     }
     drop(tell);
-    let until = Instant::now() + longest;
+    let until = began + longest;
     let mut found: Vec<(usize, Found)> = Vec::new();
     while let Ok((i, seen)) = told.recv_timeout(until.saturating_duration_since(Instant::now())) {
-        found.extend(seen.map(|f| (i, f)));
+        let (url, vouched) = &targets[i];
+        match seen {
+            Seen::Server(f) => {
+                hush(url, None);
+                found.push((i, f));
+            }
+            Seen::Stranger if !vouched => hush(url, Some(Instant::now() + QUIET_FOR)),
+            Seen::Stranger | Seen::Nothing => hush(url, None),
+        }
     }
     // In the order of the saved list, not of who answered first.
     found.sort_by_key(|(i, _)| *i);
@@ -561,29 +660,63 @@ fn settle(saved: &Servers, found: &[Found]) -> Servers {
     out
 }
 
-/// Asks the server at `url` for its models, then for the contexts of the
-/// loaded ones. None when nothing answers there or what answers is no
-/// model server. Nothing more is asked once it cannot be reached, so an
-/// address with nothing behind it costs one wait.
+/// A look at an address the human vouches for, as the tests against
+/// this PC make it.
+#[cfg(test)]
 fn probe(url: &str, token: Option<&str>, ms: i32) -> Option<Found> {
-    if !listening(url) {
-        return None;
+    match probe_as(url, token, ms, true) {
+        Seen::Server(found) => Some(found),
+        Seen::Nothing | Seen::Stranger => None,
     }
+}
+
+/// Asks the server at `url` for its models, then for the contexts of the
+/// loaded ones. Nothing more is asked once it cannot be reached, so an
+/// address with nothing behind it costs one wait. An address not
+/// `vouched` for must also show it is a model server and not something
+/// else with a list at that path.
+fn probe_as(url: &str, token: Option<&str>, ms: i32, vouched: bool) -> Seen {
+    if !listening(url) {
+        return Seen::Nothing;
+    }
+    let mut answered = false;
     let mut listed = None;
     for path in rules::MODEL_PATHS {
-        let (status, body) = send("GET", url, path, token, None, ms).ok()?;
+        let Ok((status, body)) = send("GET", url, path, token, None, ms) else {
+            break;
+        };
+        answered = true;
         if let Some(models) = rules::parse_models(&body).filter(|_| status == 200) {
             listed = Some((path, models, body));
             break;
         }
     }
-    let (path, mut models, listing) = listed?;
+    let Some((path, mut models, listing)) = listed else {
+        return match answered {
+            true => Seen::Stranger,
+            false => Seen::Nothing,
+        };
+    };
     // Only Ollama answers its own list, the first one asked.
     let ollama = path == rules::MODEL_PATHS[0];
     let state = fetch(url, rules::CONTEXT_PATHS[usize::from(!ollama)], token, ms);
+    let lm_studio = (state.as_deref()).filter(|b| !ollama && rules::says_lm_studio(b));
+    let props = match ollama || lm_studio.is_some() {
+        true => None,
+        false => fetch(url, rules::PROPS_PATH, token, ms),
+    };
+    if !vouched {
+        let sure = |version: Option<&[u8]>| {
+            rules::believable(ollama, &listing, lm_studio, props.as_deref(), version)
+        };
+        // The version is asked last and only when the rest left it open.
+        if !sure(None) && !sure(fetch(url, rules::VERSION_PATH, token, ms).as_deref()) {
+            return Seen::Stranger;
+        }
+    }
     let kind = match ollama {
         true => Kind::Ollama,
-        false => kind_from(url, &listing, state.as_deref()),
+        false => kind_from(url, &listing, lm_studio, props.as_deref()),
     };
     if ollama {
         abilities(url, token, &listing, &mut models);
@@ -593,16 +726,72 @@ fn probe(url: &str, token: Option<&str>, ms: i32) -> Option<Found> {
         mark_fit(&mut models, &rules::parse_sizes(&listing), card);
     }
     models.retain(|m| !rules::is_derived(&m.name));
-    Some(Found {
+    let mut contexts = (state.as_deref())
+        .map_or_else(Vec::new, |b| shown_contexts(rules::parse_contexts(b)));
+    if !ollama {
+        let waiting = lm_studio.map(rules::parse_unloaded_contexts);
+        expect(url, waiting.unwrap_or_default());
+    }
+    if kind == Kind::LlamaCpp {
+        contexts.extend(llama_contexts(url, token, ms, &listing, &models, props.as_deref()));
+    }
+    Seen::Server(Found {
         server: Server {
             url: url.to_string(),
             kind,
             added_by_hand: false,
         },
         models,
-        contexts: state.map_or_else(Vec::new, |b| shown_contexts(rules::parse_contexts(&b))),
+        contexts,
         answered_at: now(),
     })
+}
+
+/// The most of a llama.cpp router's loaded models asked for their
+/// context in one look.
+const ROUTER_ASKS: usize = 4;
+
+/// The context llama.cpp runs each loaded model with. A server with one
+/// model says it for the whole server; a router is asked per model it
+/// has loaded, and loads none for the question.
+fn llama_contexts(
+    url: &str,
+    token: Option<&str>,
+    ms: i32,
+    listing: &[u8],
+    models: &[Model],
+    props: Option<&[u8]>,
+) -> Vec<(String, u64)> {
+    if let (Some(n), [only]) = (props.and_then(rules::props_context), models) {
+        return vec![(only.name.clone(), n)];
+    }
+    let loaded = rules::loaded_in_router(listing).into_iter().take(ROUTER_ASKS);
+    loaded
+        .filter_map(|name| {
+            let props = fetch(url, &rules::props_path(&name), token, ms)?;
+            Some((name, rules::props_context(&props)?))
+        })
+        .collect()
+}
+
+/// What each server said its models that are not loaded yet will run
+/// with, by server. Beside the look and not in it: everything in a
+/// `Found`'s contexts is loaded, and callers count on that.
+static EXPECTED: Mutex<Vec<(String, Vec<(String, u64)>)>> = Mutex::new(Vec::new());
+
+fn expect(server: &str, contexts: Vec<(String, u64)>) {
+    let mut all = held(&EXPECTED);
+    all.retain(|(known, _)| known != server);
+    if !contexts.is_empty() {
+        all.push((server.to_string(), contexts));
+    }
+}
+
+fn expected(server: &str, model: &str) -> Option<u32> {
+    let all = held(&EXPECTED);
+    let (_, contexts) = all.iter().find(|(known, _)| known == server)?;
+    let (_, n) = contexts.iter().find(|(name, _)| name == model)?;
+    Some(u32::try_from(*n).unwrap_or(u32::MAX))
 }
 
 /// The loaded contexts under the names the human sees: a copy that is
@@ -619,26 +808,13 @@ fn shown_contexts(loaded: Vec<(String, u64)>) -> Vec<(String, u64)> {
 }
 
 /// The kind of a server that is not Ollama, from its OpenAI style list
-/// and what it answered at LM Studio's own. The port is only a guess, so
-/// what the server says of itself comes first.
-fn kind_from(url: &str, listing: &[u8], lm_studio: Option<&[u8]>) -> Kind {
-    let lists = |body: &[u8]| {
-        serde_json::from_slice::<Value>(body)
-            .ok()
-            .is_some_and(|v| v.get("data").is_some_and(Value::is_array))
-    };
-    if lm_studio.is_some_and(lists) {
+/// and what it answered at LM Studio's own path and at llama.cpp's. The
+/// port is only a guess, so what the server says of itself comes first.
+fn kind_from(url: &str, listing: &[u8], lm_studio: Option<&[u8]>, props: Option<&[u8]>) -> Kind {
+    if lm_studio.is_some_and(rules::says_lm_studio) {
         return Kind::LmStudio;
     }
-    let owners = serde_json::from_slice::<Value>(listing).ok();
-    let llama_cpp = owners
-        .as_ref()
-        .and_then(|v| v.get("data")?.as_array())
-        .is_some_and(|all| {
-            all.iter()
-                .any(|m| m.get("owned_by").and_then(Value::as_str) == Some("llamacpp"))
-        });
-    match llama_cpp {
+    match rules::says_llama_cpp(listing, props) {
         true => Kind::LlamaCpp,
         false => Kind::guess(url),
     }
@@ -782,19 +958,20 @@ fn kind_of(server: &str) -> Kind {
 /// picker rows, then calls `backend::launch_as`. For `Backend::Claude` it
 /// is `backend::launch` straight.
 ///
-/// A `--model` the server does not list is one of Claude's names left in
-/// the arguments, and gives way to the saved choice. One that names a
-/// copy made by [`ready`] is the model it was made from. On Ollama the
-/// launch names the copies, for the session and every picker row.
+/// A `--model` that is one of Claude's names was left in the arguments
+/// and gives way to the saved choice. Any other is kept, listed or not,
+/// see [`model_for`]. One that names a copy made by [`ready`] is the
+/// model it was made from. On Ollama the launch names the copies, for
+/// the session and every picker row, and the picker offers the models
+/// whose copy is there or being made.
 pub fn launch_for(backend: &Backend, own_args: &[String]) -> Launch {
     let Some(server) = backend.server() else {
         return backend::launch(backend, None, None, None, &[], own_args);
     };
-    let seen = held(&LOOK)
-        .iter()
-        .find(|f| f.server.url == server)
-        .cloned();
+    let seen = on_server(server);
+    let kind = kind_of(server);
     let rows = seen.as_ref().map(Found::chat_models).unwrap_or_default();
+    let rows = rows_ready(rows, kind, offered_on(server).as_deref());
     // A file that does not read has no choice to offer. The session stays
     // on its server either way, so nothing of it goes anywhere else.
     let saved = servers().unwrap_or_default();
@@ -805,11 +982,10 @@ pub fn launch_for(backend: &Backend, own_args: &[String]) -> Launch {
         saved.default.as_ref(),
         seen.as_ref(),
     );
-    let kind = kind_of(server);
-    let reported = seen
-        .as_ref()
-        .zip(model.as_deref())
-        .and_then(|(f, m)| f.context_of(m));
+    let reported = model.as_deref().and_then(|m| {
+        let loaded = seen.as_ref().and_then(|f| f.context_of(m));
+        loaded.or_else(|| expected(server, m))
+    });
     // Unreadable is sent as none: the server then refuses the session,
     // which goes nowhere else for it.
     let token = token_or_why(server).ok().flatten();
@@ -850,27 +1026,47 @@ fn asked_model(args: &[String]) -> Option<&str> {
     asked.map(str::trim).filter(|m| !m.is_empty())
 }
 
-/// Which model a session on `server` runs.
+/// What the last look found at `server`.
+fn on_server(server: &str) -> Option<Found> {
+    let look = held(&LOOK);
+    look.iter().find(|f| f.server.url == server).cloned()
+}
+
+/// Which model a session on `server` runs. The one its arguments name
+/// is kept even when the server does not list it: the model was removed
+/// or the list is not read yet, and the CLI saying the model is missing
+/// is honest where a conversation quietly resumed on another model is
+/// not. Only one of Claude's names gives way, and an embedding model,
+/// which can never chat. With no model named it is the saved choice for
+/// this server, else what [`best_on`] picks, never just the first listed.
 fn model_for(
     server: &str,
     asked: Option<&str>,
     default: Option<&Choice>,
     seen: Option<&Found>,
 ) -> Option<String> {
-    let chat = seen.map(Found::chat_models).unwrap_or_default();
-    let lists = |name: &str| chat.iter().any(|m| m.name == name);
+    let listed = seen.map_or(&[][..], |f| f.models.as_slice());
+    let lists = |name: &str| listed.iter().any(|m| m.name == name);
+    let cannot_chat = |name: &str| listed.iter().any(|m| m.name == name && m.embedding);
+    let kept = asked
+        .filter(|m| !cannot_chat(m))
+        .filter(|m| lists(m) || !rules::is_claudes(m));
     let chosen = default
         .filter(|c| c.server == server)
         .map(|c| c.model.as_str());
-    let asked_and_listed = asked.filter(|m| lists(m));
-    // With no answer from the server there is no list to hold the name
-    // against, and a session resumed on its own model keeps it.
-    let asked_unchecked = asked.filter(|_| seen.is_none());
-    asked_and_listed
-        .or(chosen)
-        .or(asked_unchecked)
-        .or(chat.first().map(|m| m.name.as_str()))
+    kept.or(chosen)
         .map(str::to_string)
+        .or_else(|| seen.and_then(best_on))
+}
+
+/// The picker rows of a session: on Ollama only the models whose copy is
+/// there or being made, once [`ready`] has said which, since a row
+/// without its copy fails when the human switches to it.
+fn rows_ready(mut rows: Vec<Model>, kind: Kind, offered: Option<&[String]>) -> Vec<Model> {
+    if let (Kind::Ollama, Some(offered)) = (kind, offered) {
+        rows.retain(|m| offered.contains(&m.name));
+    }
+    rows
 }
 
 /// Makes sure a session can start on `model` at `server`, and gives the
@@ -878,24 +1074,47 @@ fn model_for(
 /// off the UI thread, before the session starts. `model` is either of
 /// its names. Nothing is loaded here: the session's first turn does that.
 ///
-/// On Ollama it makes the copies sessions run on (see [`run_name`]), of
-/// this model and of every other the picker offers, since the human can
-/// switch to any of them and they share the session's one context.
-/// Elsewhere it reads what the server has the model loaded with.
+/// On Ollama it makes the copy the session runs on (see [`run_name`])
+/// and returns. In the app the copies of the other models the picker
+/// offers are made afterwards on a thread of their own, so the human can
+/// switch to them a moment later and no session waits for them. A short
+/// lived command makes its own copy only.
+/// Elsewhere it reads what the server has the model loaded with, or
+/// says it will load it with.
 pub fn ready(server: &str, model: &str) -> Result<Option<u32>, String> {
     let token = token_or_why(server)?;
     let token = token.as_deref();
-    if kind_of(server) == Kind::Ollama {
+    let kind = kind_of(server);
+    if kind == Kind::Ollama {
         return ollama_ready(server, &shown_name(model), token).map(Some);
     }
-    let context = fetch(server, rules::CONTEXT_PATHS[1], token, PROBE_MS)
-        .map(|b| rules::parse_contexts(&b))
-        .and_then(|all| all.into_iter().find(|(name, _)| name == model))
-        .map(|(_, n)| u32::try_from(n).unwrap_or(u32::MAX));
-    if let Some(n) = context {
+    let of = |all: Vec<(String, u64)>| {
+        let (_, n) = all.into_iter().find(|(name, _)| name == model)?;
+        Some(u32::try_from(n).unwrap_or(u32::MAX))
+    };
+    let state = match kind {
+        Kind::LlamaCpp => None,
+        _ => fetch(server, rules::CONTEXT_PATHS[1], token, PROBE_MS),
+    };
+    let loaded = match kind {
+        Kind::LlamaCpp => llama_context(server, model, token),
+        _ => state.as_deref().and_then(|b| of(rules::parse_contexts(b))),
+    };
+    if let Some(n) = loaded {
         note_context(server, model, n);
+        return Ok(Some(n));
     }
-    Ok(context)
+    Ok(state
+        .as_deref()
+        .and_then(|b| of(rules::parse_unloaded_contexts(b))))
+}
+
+/// The context llama.cpp runs `model` with: the server's own when it
+/// serves one model, else what its router says of this one.
+fn llama_context(server: &str, model: &str, token: Option<&str>) -> Option<u32> {
+    let said = |path: &str| rules::props_context(&fetch(server, path, token, PROBE_MS)?);
+    let n = said(rules::PROPS_PATH).or_else(|| said(&rules::props_path(model)))?;
+    Some(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 /// Ollama takes no context with a request on the Messages API, and a
@@ -904,38 +1123,174 @@ pub fn ready(server: &str, model: &str) -> Result<Option<u32>, String> {
 /// holds, so each model gets a copy that says it. Making one takes under
 /// a second and no room, as it shares the weights. A copy is made again
 /// when its model was pulled anew since, or it would run the old weights.
-/// Failing to make another row's copy is not this session's trouble.
+///
+/// Only the session's own copy is waited for. With sixty models pulled,
+/// making every copy first held the first session up for as many
+/// requests. The others are made later, and only by the app: a short
+/// lived command has no later.
 fn ollama_ready(server: &str, model: &str, token: Option<&str>) -> Result<u32, String> {
     let (status, listing) = send("GET", server, rules::MODEL_PATHS[0], token, None, PROBE_MS)?;
     if status != 200 {
         return Err(said(status, &listing));
     }
-    for left in orphans(&listing) {
-        let gone = json!({ "model": left });
+    // A file that does not read names no copy, so nothing is deleted.
+    let made = servers().map_or_else(|_| Vec::new(), |s| s.copies_on(server));
+    let mut gone = vanished(&listing, &made);
+    for left in orphans(&listing, &made) {
+        let body = json!({ "model": left });
         // One that stays is tried again at the next session.
-        let _ = send("DELETE", server, "/api/delete", token, Some(&gone), PROBE_MS);
-    }
-    for base in copies_to_make(&listing, model) {
-        let copy = json!({
-            "model": run_name(Kind::Ollama, &base),
-            "from": base,
-            "parameters": { "num_ctx": rules::DERIVED_CONTEXT },
-            "stream": false,
-        });
-        let made = send("POST", server, "/api/create", token, Some(&copy), CREATE_MS)
-            .and_then(|(status, body)| match status {
-                200 => Ok(()),
-                _ => Err(said(status, &body)),
-            });
-        if base == model {
-            made?;
+        let deleted = send("DELETE", server, "/api/delete", token, Some(&body), PROBE_MS);
+        if matches!(deleted, Ok((200 | 404, _))) {
+            gone.push(left);
         }
     }
+    let mut lacking = copies_to_make(&listing, model);
+    let mut new = Vec::new();
+    if lacking.first().is_some_and(|base| base == model) {
+        lacking.remove(0);
+        make_copy(server, model, token)?;
+        new.push(run_name(Kind::Ollama, model));
+    }
+    note_copies(server, &new, &gone);
+    let later = match WATCHING.load(Ordering::SeqCst) {
+        true => later_copies(lacking, on_server(server).as_ref(), &failed_on(server)),
+        false => Vec::new(),
+    };
+    offer(server, offered(&listing, model, &later));
+    copy_later(server, token, later);
     Ok(rules::DERIVED_CONTEXT)
 }
 
 /// How long Ollama may take to write a copy's few lines.
 const CREATE_MS: i32 = 20_000;
+
+/// The most copies made after a session's own, for one start. Whoever
+/// has more models than that gets the rest at later starts.
+const LATER_COPIES: usize = 12;
+
+/// The copies that could not be made in this run, by server and model,
+/// so a model Ollama cannot copy is not tried again at every start.
+static FAILED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// The servers a thread is making copies on.
+static COPYING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The models each Ollama's picker may offer, see [`offered`].
+static OFFERED: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
+
+fn make_copy(server: &str, base: &str, token: Option<&str>) -> Result<(), String> {
+    let copy = json!({
+        "model": run_name(Kind::Ollama, base),
+        "from": base,
+        "parameters": { "num_ctx": rules::DERIVED_CONTEXT },
+        "stream": false,
+    });
+    let (status, body) = send("POST", server, "/api/create", token, Some(&copy), CREATE_MS)?;
+    match status {
+        200 => Ok(()),
+        _ => Err(said(status, &body)),
+    }
+}
+
+/// Keeps the list of the copies Horadric made up to date. A file that
+/// cannot be written costs only this: a copy not listed is never deleted.
+fn note_copies(server: &str, made: &[String], gone: &[String]) {
+    if made.is_empty() && gone.is_empty() {
+        return;
+    }
+    let _ = change(|s| {
+        s.note_copies(server, made, gone);
+        Ok(())
+    });
+}
+
+fn failed_on(server: &str) -> Vec<String> {
+    let failed = held(&FAILED);
+    let here = failed.iter().filter(|(known, _)| known == server);
+    here.map(|(_, base)| base.clone()).collect()
+}
+
+fn offer(server: &str, models: Vec<String>) {
+    let mut all = held(&OFFERED);
+    all.retain(|(known, _)| known != server);
+    all.push((server.to_string(), models));
+}
+
+fn offered_on(server: &str) -> Option<Vec<String>> {
+    let all = held(&OFFERED);
+    let (_, models) = all.iter().find(|(known, _)| known == server)?;
+    Some(models.clone())
+}
+
+/// Makes the copies of `bases` on a thread of its own, one at a time.
+/// Failing to make another row's copy is no session's trouble: the row
+/// goes from the picker, and is not tried again in this run.
+fn copy_later(server: &str, token: Option<&str>, bases: Vec<String>) {
+    if bases.is_empty() {
+        return;
+    }
+    {
+        // One thread a server: a second session starting meanwhile would
+        // ask for the same copies.
+        let mut busy = held(&COPYING);
+        if busy.iter().any(|known| known == server) {
+            return;
+        }
+        busy.push(server.to_string());
+    }
+    let done = |server: &str| held(&COPYING).retain(|known| known != server);
+    let (at, token) = (server.to_string(), token.map(str::to_string));
+    let spawned = std::thread::Builder::new()
+        .name("local-llm-copies".into())
+        .spawn(move || {
+            for base in bases {
+                match make_copy(&at, &base, token.as_deref()) {
+                    Ok(()) => note_copies(&at, &[run_name(Kind::Ollama, &base)], &[]),
+                    Err(_) => {
+                        if let Some((_, offered)) =
+                            held(&OFFERED).iter_mut().find(|(known, _)| *known == at)
+                        {
+                            offered.retain(|known| *known != base);
+                        }
+                        held(&FAILED).push((at.clone(), base));
+                    }
+                }
+            }
+            done(&at);
+        });
+    if spawned.is_err() {
+        done(server);
+    }
+}
+
+/// Which of the models still lacking a copy get one after the session's
+/// own: not one that failed in this run, the ones that fit the graphics
+/// card first, and [`LATER_COPIES`] at most.
+fn later_copies(lacking: Vec<String>, seen: Option<&Found>, failed: &[String]) -> Vec<String> {
+    let slow = |base: &String| {
+        seen.is_some_and(|f| f.models.iter().any(|m| m.name == *base && too_large(m)))
+    };
+    let (large, fit): (Vec<String>, Vec<String>) = lacking
+        .into_iter()
+        .filter(|base| !failed.contains(base))
+        .partition(slow);
+    fit.into_iter().chain(large).take(LATER_COPIES).collect()
+}
+
+/// The models of Ollama's list a session's picker may offer: the
+/// session's own, those whose copy is listed, and those in `later`,
+/// whose copy is being made.
+fn offered(listing: &[u8], model: &str, later: &[String]) -> Vec<String> {
+    let listed = rules::parse_models(listing).unwrap_or_default();
+    let has = |name: &str| listed.iter().any(|m| m.name == name);
+    listed
+        .iter()
+        .filter(|m| !m.embedding && !rules::is_derived(&m.name))
+        .map(|m| &m.name)
+        .filter(|base| {
+            *base == model || later.contains(base) || has(&run_name(Kind::Ollama, base))
+        })
+        .cloned()
+        .collect()
+}
 
 /// The models of Ollama's list that need their copy made: `model` first,
 /// whether listed or not, so its own failure is the one reported.
@@ -970,15 +1325,28 @@ fn copies_to_make(listing: &[u8], model: &str) -> Vec<String> {
 
 /// The copies in Ollama's list whose model is no longer in it: they
 /// would run weights the human removed, and nothing else clears them
-/// away. Only ever names with our mark, so never a model of the human's.
-fn orphans(listing: &[u8]) -> Vec<String> {
+/// away. Only ever one of `made`, the copies Horadric made itself: a
+/// model of the human's own may end in the same mark.
+fn orphans(listing: &[u8], made: &[String]) -> Vec<String> {
     let listed = rules::parse_models(listing).unwrap_or_default();
     let has = |name: &str| listed.iter().any(|m| m.name == name);
     listed
         .iter()
-        .filter(|m| rules::is_derived(&m.name) && !has(&shown_name(&m.name)))
+        .filter(|m| rules::is_derived(&m.name) && made.contains(&m.name))
+        .filter(|m| !has(&shown_name(&m.name)))
         .map(|m| m.name.clone())
         .collect()
+}
+
+/// The copies of `made` Ollama no longer lists, removed by the human or
+/// with the whole server, which are then forgotten. None while the list
+/// does not read, or every copy would be forgotten with it.
+fn vanished(listing: &[u8], made: &[String]) -> Vec<String> {
+    let Some(listed) = rules::parse_models(listing) else {
+        return Vec::new();
+    };
+    let has = |name: &String| listed.iter().any(|m| m.name == *name);
+    made.iter().filter(|name| !has(name)).cloned().collect()
 }
 
 /// A model Ollama has loaded, under the name it runs on.
@@ -1018,11 +1386,24 @@ fn note_context(server: &str, model: &str, context: u32) {
 // Asking.
 
 /// A one shot question to the helper model over HTTP, for small jobs like
-/// titles. Blocks, so call it off the UI thread. None when no server is
-/// up, no suitable model, it timed out or answered nonsense; the caller
-/// then falls back. It needs no watcher: where none runs it looks for
-/// itself, and says None within about a second when nothing is up.
+/// titles. Blocks, so call it off the UI thread. None at once while the
+/// human has not let the helper jobs use a local model, see [`helpers`]:
+/// a PC that happens to run a model server is not made to load one. None
+/// too when no server is up, no suitable model, it timed out or answered
+/// nonsense; the caller then falls back. It needs no watcher: where none
+/// runs it looks for itself, and says None within about a second when
+/// nothing is up.
 pub fn ask(system: &str, prompt: &str, longest: Duration) -> Option<String> {
+    match helpers() {
+        true => ask_private(system, prompt, longest),
+        false => None,
+    }
+}
+
+/// [`ask`] for words that must stay on this network, those of a session
+/// on a local model: whatever [`helpers`] says. The human chose a local
+/// model for that conversation, and the only other one to ask is Claude.
+pub fn ask_private(system: &str, prompt: &str, longest: Duration) -> Option<String> {
     // A file that does not read names no helper, and a model a server
     // has loaded can still answer.
     let saved = servers().unwrap_or_default();
@@ -1239,7 +1620,8 @@ fn billions(detail: &str) -> Option<f64> {
 /// The model a helper question goes to: the one the human named for it
 /// while its server lists it, else the smallest model some server already
 /// has loaded, else the smallest model there is when it is small and
-/// fits the graphics card. A big model is never loaded for a title.
+/// fits the graphics card. A big model is never loaded for a title, and
+/// one under [`LEAST_BILLIONS`] is never picked.
 fn helper_choice(saved: &Servers, found: &[Found]) -> Option<Choice> {
     let named = saved.helper.as_ref().filter(|h| {
         found
@@ -1253,7 +1635,9 @@ fn helper_choice(saved: &Servers, found: &[Found]) -> Option<Choice> {
     for f in found {
         for m in f.chat_models() {
             let size = billions(&m.detail).unwrap_or(f64::INFINITY);
-            chat.push((f, m, size));
+            if size >= LEAST_BILLIONS {
+                chat.push((f, m, size));
+            }
         }
     }
     // Stable, so models of one size keep the order they are listed in.
@@ -1365,8 +1749,28 @@ mod tests {
             &[("big:31b", "31.3B"), ("mid:8b", "8.0B"), ("tiny", "270M")],
             &[],
         )];
-        assert_eq!(helper_choice(&none, &small), Some(choice(OLLAMA, "tiny")));
+        assert_eq!(helper_choice(&none, &small), Some(choice(OLLAMA, "mid:8b")));
         assert_eq!(helper_choice(&none, &[]), None);
+    }
+
+    #[test]
+    fn a_model_under_a_billion_parameters_is_never_picked_as_helper() {
+        let none = Servers::default();
+        let cold = [found(OLLAMA, &[("tiny", "270M"), ("half", "0.5B")], &[])];
+        assert_eq!(helper_choice(&none, &cold), None);
+        // Loaded or not: its titles are worse than none.
+        let loaded = [found(
+            OLLAMA,
+            &[("tiny", "270M"), ("one", "1.0B")],
+            &[("tiny", 4096)],
+        )];
+        assert_eq!(helper_choice(&none, &loaded), Some(choice(OLLAMA, "one")));
+        // The human's own word stands.
+        let named = Servers {
+            helper: Some(choice(OLLAMA, "tiny")),
+            ..Servers::default()
+        };
+        assert_eq!(helper_choice(&named, &loaded), Some(choice(OLLAMA, "tiny")));
     }
 
     #[test]
@@ -1475,14 +1879,40 @@ mod tests {
     #[test]
     fn a_launch_on_a_server_that_is_off_keeps_what_it_can() {
         let default = choice(OLLAMA, "b");
+        // With no list to hold it against, a session's own model stays.
         assert_eq!(
             model_for(OLLAMA, Some("mine"), Some(&default), None).unwrap(),
+            "mine"
+        );
+        assert_eq!(
+            model_for(OLLAMA, Some("opus"), Some(&default), None).unwrap(),
             "b"
         );
         assert_eq!(model_for(OLLAMA, Some("mine"), None, None).unwrap(), "mine");
         assert_eq!(model_for(OLLAMA, None, None, None), None);
         let empty = found(OLLAMA, &[], &[]);
         assert_eq!(model_for(OLLAMA, Some("opus"), None, Some(&empty)), None);
+    }
+
+    #[test]
+    fn a_sessions_own_model_is_kept_when_the_server_no_longer_lists_it() {
+        let seen = found(
+            OLLAMA,
+            &[("tiny", "270M, no tools"), ("small:4b", "4.0B"), ("big:9b", "9.0B")],
+            &[],
+        );
+        let default = choice(OLLAMA, "small:4b");
+        let pick = |asked, default| model_for(OLLAMA, asked, default, Some(&seen));
+        // Removed from the server: the CLI says so, nothing is swapped in.
+        assert_eq!(pick(Some("gone:7b"), Some(&default)).unwrap(), "gone:7b");
+        assert_eq!(pick(Some("gone:7b"), None).unwrap(), "gone:7b");
+        // No model named: the saved choice, else the best that calls
+        // tools, and never the first listed for being first.
+        assert_eq!(pick(None, Some(&default)).unwrap(), "small:4b");
+        assert_eq!(pick(None, None).unwrap(), "big:9b");
+        assert_eq!(pick(Some("claude-fable-5-2"), None).unwrap(), "big:9b");
+        let no_tools = found(OLLAMA, &[("tiny", "270M, no tools")], &[]);
+        assert_eq!(model_for(OLLAMA, None, None, Some(&no_tools)), None);
     }
 
     #[test]
@@ -1572,14 +2002,60 @@ mod tests {
         let openai = br#"{"data":[{"id":"m","owned_by":"organization_owner"}]}"#;
         let llama = br#"{"data":[{"id":"m","owned_by":"llamacpp"}]}"#;
         let v0 = br#"{"data":[{"id":"m","state":"not-loaded"}]}"#;
-        assert_eq!(kind_from(BOX, openai, Some(v0)), Kind::LmStudio);
-        assert_eq!(kind_from(BOX, llama, None), Kind::LlamaCpp);
-        assert_eq!(kind_from(BOX, openai, None), Kind::Other);
+        let props = br#"{"default_generation_settings":{"n_ctx":8192},"total_slots":1}"#;
+        assert_eq!(kind_from(BOX, openai, Some(v0), None), Kind::LmStudio);
+        assert_eq!(kind_from(BOX, llama, None, None), Kind::LlamaCpp);
+        assert_eq!(kind_from(BOX, openai, None, Some(props)), Kind::LlamaCpp);
+        assert_eq!(kind_from(BOX, openai, None, None), Kind::Other);
         assert_eq!(
-            kind_from(BOX, openai, Some(br#"{"error":"nope"}"#)),
+            kind_from(BOX, openai, Some(br#"{"error":"nope"}"#), None),
             Kind::Other
         );
-        assert_eq!(kind_from(rules::LM_STUDIO, openai, None), Kind::LmStudio);
+        assert_eq!(
+            kind_from(rules::LM_STUDIO, openai, None, None),
+            Kind::LmStudio
+        );
+    }
+
+    #[test]
+    fn a_look_vouches_only_for_what_the_human_typed_or_chose() {
+        let server = |url: &str, added_by_hand| Server {
+            url: url.into(),
+            kind: Kind::Other,
+            added_by_hand,
+        };
+        let saved = Servers {
+            servers: vec![
+                server(BOX, true),
+                server(rules::LLAMA_CPP[0], false),
+                server(rules::LM_STUDIO, false),
+            ],
+            default: Some(choice(rules::LM_STUDIO, "m")),
+            ..Servers::default()
+        };
+        assert_eq!(
+            targets(&saved),
+            [
+                (BOX.to_string(), true),
+                (rules::LLAMA_CPP[0].to_string(), false),
+                (rules::LM_STUDIO.to_string(), true),
+                (OLLAMA.to_string(), false),
+                (rules::LLAMA_CPP[1].to_string(), false),
+            ]
+        );
+        assert!(targets(&Servers::default()).iter().all(|(_, vouched)| !vouched));
+    }
+
+    #[test]
+    fn an_address_that_was_no_model_server_is_left_alone_for_a_while() {
+        let now = Instant::now();
+        let quiet = [(rules::LLAMA_CPP[0].to_string(), now + QUIET_FOR)];
+        assert!(!due(&quiet, rules::LLAMA_CPP[0], now));
+        assert!(!due(&quiet, rules::LLAMA_CPP[0], now + QUIET_FOR / 2));
+        assert!(due(&quiet, rules::LLAMA_CPP[0], now + QUIET_FOR));
+        assert!(due(&quiet, OLLAMA, now));
+        assert!(due(&[], OLLAMA, now));
+        assert!(QUIET_FOR > 10 * EVERY);
     }
 
     #[test]
@@ -1658,6 +2134,54 @@ mod tests {
         // why it cannot be run.
         assert_eq!(copies_to_make(tags, "gone:1"), ["gone:1", "b:1", "c:1"]);
         assert_eq!(copies_to_make(b"{}", "a:1"), ["a:1"]);
+    }
+
+    #[test]
+    fn the_other_copies_come_later_the_ones_that_fit_first_and_not_all() {
+        let names = |all: &[&str]| args(all);
+        let slow = format!("31.3B, {}", rules::TOO_LARGE);
+        let seen = found(
+            OLLAMA,
+            &[("big:31b", &slow), ("a:1", "4.0B"), ("bad:1", ""), ("b:1", "")],
+            &[],
+        );
+        let lacking = names(&["big:31b", "a:1", "bad:1", "b:1", "unseen:1"]);
+        assert_eq!(
+            later_copies(lacking.clone(), Some(&seen), &names(&["bad:1"])),
+            ["a:1", "b:1", "unseen:1", "big:31b"]
+        );
+        // With no look to say what fits, in the order listed.
+        assert_eq!(later_copies(lacking.clone(), None, &[]), lacking);
+        let many: Vec<String> = (0..60).map(|i| format!("m{i}:1")).collect();
+        let first = later_copies(many.clone(), None, &[]);
+        assert_eq!(first.len(), LATER_COPIES);
+        assert_eq!(first[..], many[..LATER_COPIES]);
+        assert!(later_copies(Vec::new(), Some(&seen), &[]).is_empty());
+    }
+
+    #[test]
+    fn the_picker_offers_only_models_whose_copy_is_there_or_coming() {
+        let tags = br#"{"models":[
+            {"name":"a:1"},
+            {"name":"a:1-hd64k"},
+            {"name":"b:1"},
+            {"name":"c:1"},
+            {"name":"d:1"},
+            {"name":"nomic-embed-text:latest","capabilities":["embedding"]}]}"#;
+        let later = args(&["c:1"]);
+        assert_eq!(offered(tags, "b:1", &later), ["a:1", "b:1", "c:1"]);
+        assert_eq!(offered(tags, "b:1", &[]), ["a:1", "b:1"]);
+        let rows = || vec![model("a:1", ""), model("b:1", ""), model("d:1", "")];
+        let names = |rows: Vec<Model>| rows.into_iter().map(|m| m.name).collect::<Vec<_>>();
+        let ready = offered(tags, "b:1", &later);
+        assert_eq!(
+            names(rows_ready(rows(), Kind::Ollama, Some(&ready))),
+            ["a:1", "b:1"]
+        );
+        // Before anything was made ready, and on servers without copies,
+        // every model is a row.
+        assert_eq!(names(rows_ready(rows(), Kind::Ollama, None)).len(), 3);
+        assert_eq!(names(rows_ready(rows(), Kind::LmStudio, Some(&ready))).len(), 3);
     }
 
     #[test]
@@ -1812,12 +2336,17 @@ mod tests {
             {"name":"registry.lan:5000/team/m:latest-hd64k"},
             {"name":"mine-64k:latest"},
             {"name":"-hd64k"}]}"#;
-        assert_eq!(
-            orphans(tags),
-            ["gone:1-hd64k", "registry.lan:5000/team/m:latest-hd64k"]
-        );
-        assert!(orphans(b"{}").is_empty());
-        assert!(orphans(b"not json").is_empty());
+        let made = args(&["a:1-hd64k", "gone:1-hd64k", "left:1-hd64k", "-hd64k"]);
+        assert_eq!(orphans(tags, &made), ["gone:1-hd64k"]);
+        // A model of the human's own that ends in the mark is not ours
+        // to delete, whatever became of the model it is named after.
+        assert!(orphans(tags, &[]).is_empty());
+        assert!(orphans(b"{}", &made).is_empty());
+        assert!(orphans(b"not json", &made).is_empty());
+        // What the human removed is forgotten, and nothing while the
+        // list does not read.
+        assert_eq!(vanished(tags, &made), ["left:1-hd64k"]);
+        assert!(vanished(b"not json", &made).is_empty());
     }
 
     #[test]
@@ -2240,7 +2769,7 @@ mod tests {
         let mut last = None;
         for round in ["first", "again"] {
             let started = Instant::now();
-            last = ask("You write short titles.", about, Duration::from_secs(20));
+            last = ask_private("You write short titles.", about, Duration::from_secs(20));
             println!("{round}: {last:?} in {:?}", started.elapsed());
         }
         println!("best choice: {:?}", best_choice());

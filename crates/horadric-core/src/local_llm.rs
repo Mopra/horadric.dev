@@ -27,6 +27,12 @@ pub const NO_TOKEN: &str = "local";
 /// asking loads no model.
 pub const CONTEXT_PATHS: [&str; 2] = ["/api/ps", "/api/v0/models"];
 
+/// Where Ollama says its version, which nothing else on that port does.
+pub const VERSION_PATH: &str = "/api/version";
+
+/// Where llama.cpp says what it runs with, the context among it.
+pub const PROPS_PATH: &str = "/props";
+
 /// The smallest window `CLAUDE_CODE_AUTO_COMPACT_WINDOW` takes as given:
 /// Claude Code raises a smaller one to this.
 pub const AUTO_COMPACT_MIN: u64 = 100_000;
@@ -294,7 +300,7 @@ pub fn parse_models(body: &[u8]) -> Option<Vec<Model>> {
         else {
             continue;
         };
-        if name.trim().is_empty() || models.iter().any(|k| k.name == name) {
+        if name.trim().is_empty() || is_remote(m) || models.iter().any(|k| k.name == name) {
             continue;
         }
         models.push(Model {
@@ -304,6 +310,125 @@ pub fn parse_models(body: &[u8]) -> Option<Vec<Model>> {
         });
     }
     Some(models)
+}
+
+/// Whether Ollama serves this model from its cloud and not from this
+/// machine. Such a model is left out of every list: a conversation
+/// started on a local model for privacy must not leave the network.
+fn is_remote(m: &serde_json::Value) -> bool {
+    ["remote_host", "remote_model"].iter().any(|k| {
+        m.get(k)
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| !v.trim().is_empty())
+    })
+}
+
+fn json(body: &[u8]) -> Option<serde_json::Value> {
+    serde_json::from_slice(body).ok()
+}
+
+/// Whether `body` reads as Ollama's `/api/tags` with a model in it. An
+/// empty list says too little: any service may answer that.
+pub fn ollama_list(body: &[u8]) -> bool {
+    let named = |m: &serde_json::Value| {
+        let name = m.get("name").or_else(|| m.get("model"));
+        m.is_object() && name.is_some_and(|n| n.is_string())
+    };
+    json(body)
+        .as_ref()
+        .and_then(|v| v.get("models")?.as_array())
+        .is_some_and(|all| !all.is_empty() && all.iter().all(named))
+}
+
+/// Whether `body` reads as an OpenAI style `/v1/models`: every entry
+/// calls itself a model, and an empty list calls itself a list.
+pub fn model_list(body: &[u8]) -> bool {
+    let Some(v) = json(body) else {
+        return false;
+    };
+    let is = |v: &serde_json::Value, what: &str| v.get("object").and_then(|o| o.as_str()) == Some(what);
+    match v.get("data").and_then(|d| d.as_array()) {
+        Some(all) if all.is_empty() => is(&v, "list"),
+        Some(all) => all
+            .iter()
+            .all(|m| is(m, "model") && m.get("id").is_some_and(|id| id.is_string())),
+        None => false,
+    }
+}
+
+/// Whether `body` is Ollama's answer at [`VERSION_PATH`].
+pub fn says_ollama(body: &[u8]) -> bool {
+    json(body).is_some_and(|v| v.get("version").is_some_and(|n| n.is_string()))
+}
+
+/// Whether `body` is LM Studio's own list, at the second of
+/// [`CONTEXT_PATHS`]: its entries say whether each model is loaded.
+pub fn says_lm_studio(body: &[u8]) -> bool {
+    let Some(v) = json(body) else {
+        return false;
+    };
+    match v.get("data").and_then(|d| d.as_array()) {
+        Some(all) if all.is_empty() => v.get("object").and_then(|o| o.as_str()) == Some("list"),
+        Some(all) => all
+            .iter()
+            .all(|m| m.get("id").is_some_and(|id| id.is_string()) && m.get("state").is_some()),
+        None => false,
+    }
+}
+
+/// Whether `body` is llama.cpp's answer at [`PROPS_PATH`], or `listing`
+/// its list of models, which names it as their owner.
+pub fn says_llama_cpp(listing: &[u8], props: Option<&[u8]>) -> bool {
+    let owned = json(listing)
+        .as_ref()
+        .and_then(|v| v.get("data")?.as_array())
+        .is_some_and(|all| {
+            all.iter()
+                .any(|m| m.get("owned_by").and_then(|o| o.as_str()) == Some("llamacpp"))
+        });
+    let props = props.and_then(json).is_some_and(|v| {
+        ["default_generation_settings", "build_info", "total_slots"]
+            .iter()
+            .any(|k| v.get(k).is_some())
+    });
+    owned || props
+}
+
+/// Whether what answered at an address nobody typed is a model server.
+/// A model list alone is not enough there: a development server on a
+/// usual port may answer one, and would be saved and offered to every
+/// session. Ollama's own list with a model in it says so by its shape.
+/// Anything else needs its OpenAI style list to look like models, and
+/// one answer only its kind of server gives. `ollama` says the listing
+/// came from Ollama's own path; the rest are the bodies that answered
+/// 200 at each server's own path.
+pub fn believable(
+    ollama: bool,
+    listing: &[u8],
+    lm_studio: Option<&[u8]>,
+    props: Option<&[u8]>,
+    version: Option<&[u8]>,
+) -> bool {
+    let version = version.is_some_and(says_ollama);
+    match ollama {
+        true => ollama_list(listing) || version,
+        false => {
+            let own = lm_studio.is_some_and(says_lm_studio) || says_llama_cpp(listing, props);
+            model_list(listing) && (own || version)
+        }
+    }
+}
+
+/// Whether `model` is one of Claude's names and not a server's: an alias
+/// Claude Code knows, or a full name of a Claude model.
+pub fn is_claudes(model: &str) -> bool {
+    let name = model.trim().to_ascii_lowercase();
+    let name = name.split('[').next().unwrap_or("");
+    name.starts_with("claude-")
+        || matches!(
+            name,
+            "opus" | "sonnet" | "haiku" | "fable" | "opusplan" | "default" | "best"
+        )
 }
 
 /// Ollama says what a model can do; elsewhere only the name tells, and
@@ -406,9 +531,154 @@ pub fn parse_contexts(body: &[u8]) -> Vec<(String, u64)> {
     found
 }
 
+/// The context LM Studio says a model that is not loaded yet will have,
+/// from its `/api/v0/models`: the one it was last loaded with when the
+/// entry says, else the largest the model takes. A guess at what the
+/// load will give, and a better one than a number that fits no model.
+pub fn parse_unloaded_contexts(body: &[u8]) -> Vec<(String, u64)> {
+    let v = json(body).unwrap_or_default();
+    let models = v.get("data").and_then(|m| m.as_array());
+    let mut found = Vec::new();
+    for m in models.into_iter().flatten() {
+        if m.get("state").and_then(|s| s.as_str()) == Some("loaded") {
+            continue;
+        }
+        let said = |key: &str| m.get(key).and_then(|n| n.as_u64()).filter(|n| *n > 0);
+        let n = said("loaded_context_length").or_else(|| said("max_context_length"));
+        if let (Some(name), Some(n)) = (m.get("id").and_then(|x| x.as_str()), n) {
+            found.push((name.to_string(), n));
+        }
+    }
+    found
+}
+
+/// The context llama.cpp runs its model with, from [`PROPS_PATH`]: what
+/// one slot holds, which is the limit a session meets.
+pub fn props_context(body: &[u8]) -> Option<u64> {
+    json(body)?
+        .pointer("/default_generation_settings/n_ctx")?
+        .as_u64()
+        .filter(|n| *n > 0)
+}
+
+/// The models llama.cpp's router has loaded, from its `/v1/models`. A
+/// server with one model lists no status and gives none.
+pub fn loaded_in_router(listing: &[u8]) -> Vec<String> {
+    let v = json(listing).unwrap_or_default();
+    let models = v.get("data").and_then(|m| m.as_array());
+    models
+        .into_iter()
+        .flatten()
+        .filter(|m| m.pointer("/status/value").and_then(|s| s.as_str()) == Some("loaded"))
+        .filter_map(|m| m.get("id")?.as_str().map(str::to_string))
+        .collect()
+}
+
+/// Where llama.cpp's router says what `model` runs with. It is told not
+/// to load the model for the question: a look must load nothing.
+pub fn props_path(model: &str) -> String {
+    let mut named = String::new();
+    for b in model.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                named.push(b as char)
+            }
+            _ => named.push_str(&format!("%{b:02X}")),
+        }
+    }
+    format!("{PROPS_PATH}?model={named}&autoload=false")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_served_from_ollamas_cloud_is_in_no_list() {
+        let tags = br#"{"models":[
+            {"name":"here:1","size":5},
+            {"name":"cloud:1","remote_host":"https://ollama.com:443","remote_model":"cloud"},
+            {"name":"far:1","remote_model":"far"},
+            {"name":"blank:1","remote_host":""}]}"#;
+        let names: Vec<String> = (parse_models(tags).unwrap().into_iter())
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(names, ["here:1", "blank:1"]);
+    }
+
+    #[test]
+    fn a_server_nobody_typed_needs_more_than_a_list_to_be_believed() {
+        let tags = OLLAMA_TAGS.as_bytes();
+        let models = LM_STUDIO_MODELS.as_bytes();
+        let v0 = &br#"{"data":[{"id":"m","state":"not-loaded"}],"object":"list"}"#[..];
+        let props = &br#"{"default_generation_settings":{"n_ctx":8192},"total_slots":1}"#[..];
+        let version = &br#"{"version":"0.34.0"}"#[..];
+        assert!(believable(true, tags, None, None, None));
+        // An Ollama with nothing pulled yet says who it is by its version.
+        let empty = br#"{"models":[]}"#;
+        assert!(!believable(true, empty, None, None, None));
+        assert!(believable(true, empty, None, None, Some(version)));
+        assert!(believable(false, models, Some(v0), None, None));
+        assert!(believable(false, models, None, Some(props), None));
+        assert!(believable(false, models, None, None, Some(version)));
+        let llama = br#"{"data":[{"id":"m","object":"model","owned_by":"llamacpp"}]}"#;
+        assert!(believable(false, llama, None, None, None));
+        // A list alone, as a development server's API might answer.
+        assert!(!believable(false, models, None, None, None));
+        let page = &b"<html>"[..];
+        assert!(!believable(false, models, Some(page), Some(page), Some(page)));
+        let err = &br#"{"error":"Unexpected endpoint"}"#[..];
+        assert!(!believable(false, models, Some(err), Some(err), Some(err)));
+        // Entries that do not call themselves models, whatever else says.
+        let users = br#"{"data":[{"id":"u1","name":"Ann"}]}"#;
+        assert!(!believable(false, users, Some(v0), Some(props), Some(version)));
+        let bare = br#"{"data":[]}"#;
+        assert!(!believable(false, bare, Some(v0), None, None));
+        assert!(believable(false, br#"{"data":[],"object":"list"}"#, Some(v0), None, None));
+    }
+
+    #[test]
+    fn claudes_names_are_told_from_a_servers() {
+        for name in ["opus", "Sonnet", "haiku", "opus[1m]", "claude-fable-5-2", "default"] {
+            assert!(is_claudes(name), "{name}");
+        }
+        for name in ["qwen3.5:9b", "gemma4:latest", "meta/muse-glimmer-1.5", "opus-like:7b"] {
+            assert!(!is_claudes(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn lm_studio_says_what_a_model_not_loaded_will_have() {
+        let list = br#"{"data":[
+            {"id":"a","state":"loaded","max_context_length":1048576,"loaded_context_length":131072},
+            {"id":"b","state":"not-loaded","max_context_length":8192},
+            {"id":"c","state":"not-loaded","max_context_length":262144,"loaded_context_length":16384},
+            {"id":"d","state":"not-loaded"}]}"#;
+        assert_eq!(
+            parse_unloaded_contexts(list),
+            [("b".to_string(), 8192), ("c".to_string(), 16_384)]
+        );
+        assert!(parse_unloaded_contexts(b"not json").is_empty());
+    }
+
+    #[test]
+    fn llama_cpp_says_its_context_in_its_props() {
+        let props = br#"{"default_generation_settings":{"id":0,"id_task":-1,"n_ctx":65536,
+            "params":{"n_predict":-1}},"total_slots":1,"model_path":"m.gguf"}"#;
+        assert_eq!(props_context(props), Some(65_536));
+        assert_eq!(props_context(br#"{"total_slots":1}"#), None);
+        assert_eq!(props_context(br#"{"default_generation_settings":{"n_ctx":0}}"#), None);
+        assert_eq!(props_context(b"<html>"), None);
+        let router = br#"{"data":[
+            {"id":"ggml-org/gemma-3-4b-it-GGUF:Q4_K_M","status":{"value":"loaded"}},
+            {"id":"other","status":{"value":"unloaded"}}]}"#;
+        assert_eq!(loaded_in_router(router), ["ggml-org/gemma-3-4b-it-GGUF:Q4_K_M"]);
+        assert!(loaded_in_router(LM_STUDIO_MODELS.as_bytes()).is_empty());
+        assert_eq!(
+            props_path("ggml-org/gemma-3-4b-it-GGUF:Q4_K_M"),
+            "/props?model=ggml-org%2Fgemma-3-4b-it-GGUF%3AQ4_K_M&autoload=false"
+        );
+    }
 
     #[test]
     fn a_bare_host_gets_the_port_asked_for_and_http() {
