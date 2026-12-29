@@ -4072,6 +4072,7 @@ fn account_menu() {
     const ADD_SERVER: usize = 3;
     const CLAUDE: usize = 4;
     const AUTOMATION: usize = 5;
+    const HELPERS: usize = 6;
     const PICK: usize = 100;
     const FORGET: usize = 200;
     const MODEL: usize = 300;
@@ -4154,11 +4155,19 @@ fn account_menu() {
     }
     // Only with a file that reads: the switch is kept in it.
     let automation = crate::local_llm::automation();
+    let helpers = crate::local_llm::helpers();
     if chosen.is_ok() {
         items.push(Item::Action {
             id: AUTOMATION,
             label: "Quests may use local models".into(),
             checked: automation,
+            bold: false,
+        });
+        // Titles, dictation tidy and the like.
+        items.push(Item::Action {
+            id: HELPERS,
+            label: "Small jobs use a local model".into(),
+            checked: helpers,
             bold: false,
         });
     }
@@ -4167,6 +4176,7 @@ fn account_menu() {
     let done = match picked {
         Some(ADD_SERVER) => add_model_server(),
         Some(AUTOMATION) => crate::local_llm::set_automation(!automation),
+        Some(HELPERS) => crate::local_llm::set_helpers(!helpers),
         Some(CLAUDE) => crate::local_llm::choose_default(None),
         Some(i) if (MODEL..MODEL + models.len()).contains(&i) => {
             crate::local_llm::choose_default(Some(models[i - MODEL].0.clone()))
