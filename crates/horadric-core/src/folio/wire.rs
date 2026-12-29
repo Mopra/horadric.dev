@@ -993,6 +993,15 @@ pub fn apply(f: &mut Folio, act: &Act) -> Result<Vec<Typed>, &'static str> {
             if text.is_empty() && images.is_empty() {
                 return Ok(Vec::new());
             }
+            // With pictures it is a message about them, not a command.
+            let pick = if images.is_empty() {
+                afar::model_pick(f, text)
+            } else {
+                None
+            };
+            if let Some(line) = pick {
+                return Ok(vec![Typed::Write(line)]);
+            }
             if f.busy {
                 return Ok(vec![Typed::Write(f.queue_prompt(
                     text,
@@ -1476,6 +1485,29 @@ mod tests {
         assert_eq!(f.queued.len(), 1);
         let stop = act(&json!({"t": "folio_stop"})).unwrap().unwrap();
         assert_eq!(apply(&mut f, &stop).unwrap(), [Typed::Interrupt]);
+    }
+
+    #[test]
+    fn a_model_sent_from_a_phone_is_the_sessions_pick() {
+        let mut f = Folio::new();
+        let send = Act::Send {
+            text: "/model opus".into(),
+            images: Vec::new(),
+        };
+        let acts = apply(&mut f, &send).unwrap();
+        let [Typed::Write(line)] = &acts[..] else {
+            panic!("a pick is a request, not a prompt: {acts:?}");
+        };
+        let asked: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(asked["request"]["subtype"], "set_model");
+        f.feed(
+            &json!({"type": "control_response", "response": {
+                "subtype": "success", "request_id": asked["request_id"],
+                "response": {"model": "claude-opus-5-5"}}})
+            .to_string(),
+        );
+        assert_eq!(f.picked.as_deref(), Some("opus"));
+        assert!(!f.busy);
     }
 
     #[test]

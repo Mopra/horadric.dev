@@ -423,6 +423,9 @@ fn enter(f: &mut Folio, text: &str) -> Option<Typed> {
         if text.is_empty() {
             return None;
         }
+        if let Some(line) = model_pick(f, text) {
+            return Some(Typed::Write(line));
+        }
         if f.busy {
             return Some(Typed::Write(f.queue_prompt(text, &[], Priority::Next)));
         }
@@ -447,6 +450,17 @@ fn enter(f: &mut Folio, text: &str) -> Option<Typed> {
         _ => None,
     };
     line.map(Typed::Write)
+}
+
+/// The line for a `/model <name>` in `text`, None for anything else. Sent
+/// as a prompt the CLI would switch too, but the pick would not be kept
+/// for the session's next start, which would then undo it. So it goes the
+/// way the composer's goes.
+pub(super) fn model_pick(f: &mut Folio, text: &str) -> Option<String> {
+    match super::typed(text) {
+        super::Typed::Model(model) => Some(f.pick_model(model)),
+        _ => None,
+    }
 }
 
 /// Declines the request that waits: no to a permission, a question left
@@ -563,6 +577,32 @@ mod tests {
         assert!(typed(&mut f, &mut draft, "1 more").is_empty());
         assert_eq!(draft, "1 more");
         assert_eq!(f.pending_asks(), ["r1"]);
+    }
+
+    #[test]
+    fn a_model_typed_from_afar_is_kept_as_the_sessions_pick() {
+        let mut f = Folio::new();
+        let mut draft = String::new();
+        let acts = typed(&mut f, &mut draft, "/model sonnet\r");
+        let [Typed::Write(line)] = &acts[..] else {
+            panic!("a pick is a request, not a prompt: {acts:?}");
+        };
+        // No turn starts, and nothing is shown as said.
+        assert!(!f.busy && f.blocks.is_empty());
+        let asked: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(asked["request"]["subtype"], "set_model");
+        assert_eq!(asked["request"]["model"], "sonnet");
+        f.feed(
+            &json!({"type": "control_response", "response": {
+                "subtype": "success", "request_id": asked["request_id"],
+                "response": {"model": "claude-sonnet-5-5"}}})
+            .to_string(),
+        );
+        assert_eq!(f.picked.as_deref(), Some("sonnet"));
+        // A bare `/model` opens a picker only a terminal has, so it stays
+        // the prompt it was.
+        let acts = typed(&mut f, &mut draft, "/model\r");
+        assert!(matches!(&acts[..], [Typed::Start(l)] if l.contains("/model")));
     }
 
     #[test]
