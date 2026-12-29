@@ -4119,7 +4119,8 @@ fn account_menu() {
         items.push(Item::Submenu("Forget".into(), others));
     }
     let chosen = crate::local_llm::servers().map(|s| s.default);
-    let models = model_choices(&crate::local_llm::found());
+    let found = crate::local_llm::found();
+    let models = model_choices(&found);
     items.push(Item::Separator);
     items.push(Item::Disabled("Models for new sessions".into()));
     match &chosen {
@@ -4130,18 +4131,20 @@ fn account_menu() {
                 checked: chosen.is_none(),
                 bold: false,
             });
-            items.extend(models.iter().enumerate().map(|(i, c)| Item::Action {
+            items.extend(models.iter().enumerate().map(|(i, (c, label))| Item::Action {
                 id: MODEL + i,
-                label: model_label(c),
+                label: label.clone(),
                 checked: chosen.as_ref() == Some(c),
                 bold: false,
             }));
-            // Chosen, and its server is not answering: still said, so the
-            // check mark is never silently on nothing.
-            if let Some(c) = chosen.as_ref().filter(|c| !models.contains(c)) {
+            // Chosen, and not among those offered: still said, with why,
+            // so the check mark is never silently on nothing.
+            let offered = |c: &&horadric_core::backend::Choice| models.iter().all(|(m, _)| m != *c);
+            if let Some(c) = chosen.as_ref().filter(offered) {
                 items.push(Item::Disabled(format!(
-                    "{}, not answering",
-                    model_label(c)
+                    "{}, {}",
+                    model_label(c),
+                    not_offered(&found, c)
                 )));
             }
         }
@@ -4166,7 +4169,7 @@ fn account_menu() {
         Some(AUTOMATION) => crate::local_llm::set_automation(!automation),
         Some(CLAUDE) => crate::local_llm::choose_default(None),
         Some(i) if (MODEL..MODEL + models.len()).contains(&i) => {
-            crate::local_llm::choose_default(Some(models[i - MODEL].clone()))
+            crate::local_llm::choose_default(Some(models[i - MODEL].0.clone()))
         }
         _ => Ok(()),
     };
@@ -4235,20 +4238,53 @@ fn confirm_leaves(m: &FolioMove) -> bool {
     }) == Some(1)
 }
 
-/// Every model a session can run on, of every server that answered, in
-/// the order the Account menu lists them.
-fn model_choices(found: &[horadric_core::backend::Found]) -> Vec<horadric_core::backend::Choice> {
+/// Every model new sessions can be put on, of every server that
+/// answered, each with its line in the Account menu, in the menu's order.
+/// One that cannot call tools is left out: a session cannot work without
+/// them, though the small helper jobs can. One too large for its graphics
+/// card is offered, and says so.
+fn model_choices(
+    found: &[horadric_core::backend::Found],
+) -> Vec<(horadric_core::backend::Choice, String)> {
     found
         .iter()
         .flat_map(|f| {
-            f.chat_models()
-                .into_iter()
-                .map(|m| horadric_core::backend::Choice {
-                    server: f.server.url.clone(),
-                    model: m.name,
+            (f.chat_models().into_iter())
+                .filter(crate::local_llm::calls_tools)
+                .map(|m| {
+                    let slow = crate::local_llm::too_large(&m);
+                    let choice = horadric_core::backend::Choice {
+                        server: f.server.url.clone(),
+                        model: m.name,
+                    };
+                    let label = match slow {
+                        true => format!(
+                            "{}, {}",
+                            model_label(&choice),
+                            horadric_core::local_llm::TOO_LARGE
+                        ),
+                        false => model_label(&choice),
+                    };
+                    (choice, label)
                 })
         })
         .collect()
+}
+
+/// Why the model chosen for new sessions is not among those the menu
+/// offers: its server lists it and it cannot call tools, or nothing
+/// answered for it.
+fn not_offered(
+    found: &[horadric_core::backend::Found],
+    chosen: &horadric_core::backend::Choice,
+) -> &'static str {
+    let listed = found.iter().any(|f| {
+        f.server.url == chosen.server && f.chat_models().iter().any(|m| m.name == chosen.model)
+    });
+    match listed {
+        true => "cannot call tools",
+        false => "not answering",
+    }
 }
 
 fn model_label(c: &horadric_core::backend::Choice) -> String {
@@ -13247,6 +13283,11 @@ mod tests {
             detail: String::new(),
             embedding,
         };
+        let detailed = |name: &str, detail: &str| Model {
+            name: name.into(),
+            detail: detail.into(),
+            embedding: false,
+        };
         let on = |url: &str, models| Found {
             server: Server {
                 url: url.into(),
@@ -13264,8 +13305,30 @@ mod tests {
             ),
             on("http://gpu-box:8000", vec![model("coder", false)]),
         ];
-        let labels: Vec<String> = model_choices(&found).iter().map(model_label).collect();
-        assert_eq!(labels, ["qwen3:14b on localhost:11434", "coder on gpu-box:8000"]);
+        let labels = |found: &[Found]| -> Vec<String> {
+            model_choices(found).into_iter().map(|(_, l)| l).collect()
+        };
+        assert_eq!(labels(&found), ["qwen3:14b on localhost:11434", "coder on gpu-box:8000"]);
+        // One that cannot call tools is no default for sessions, and one
+        // larger than the graphics card says so.
+        let slow = format!("14B, {}", horadric_core::local_llm::TOO_LARGE);
+        let found = [on(
+            "http://localhost:11434",
+            vec![
+                detailed("gemma3:4b", "4B, no tools"),
+                detailed("big:70b", &slow),
+            ],
+        )];
+        assert_eq!(
+            labels(&found),
+            ["big:70b on localhost:11434, larger than the graphics card, slow"]
+        );
+        let choice = |model: &str| horadric_core::backend::Choice {
+            server: "http://localhost:11434".into(),
+            model: model.into(),
+        };
+        assert_eq!(not_offered(&found, &choice("gemma3:4b")), "cannot call tools");
+        assert_eq!(not_offered(&found, &choice("gone:1b")), "not answering");
     }
 
     fn grid() -> Grid {
