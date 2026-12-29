@@ -727,11 +727,9 @@ fn judge_by_haiku(project: &Path, prompt: &str, longest: std::time::Duration) ->
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    // `quest add` runs in a session's shell. A shell that carries a local
-    // server's address would send this, and the Claude login, there.
-    for k in horadric_core::backend::LOCAL_ENV {
-        c.env_remove(k);
-    }
+    // The human's own `ANTHROPIC_*` variables stay: an API key or a
+    // gateway is how they reach Claude. A local session's never get
+    // here, see `judge_may_ask_claude`.
     for (k, _) in std::env::vars() {
         if k.starts_with("HORADRIC_") {
             c.env_remove(k);
