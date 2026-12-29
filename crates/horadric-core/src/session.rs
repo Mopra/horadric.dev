@@ -775,7 +775,10 @@ impl Session {
                 if let Some(to) = event.to_model.as_deref().filter(|m| !m.is_empty()) {
                     self.model = Some(to.to_string());
                     if let Some(status) = &mut self.status {
-                        status.model = Some(pretty_id(to));
+                        status.model = Some(match self.backend.is_local() {
+                            true => crate::local_llm::shown_name(to),
+                            false => pretty_id(to),
+                        });
                     }
                 }
                 None
@@ -1766,6 +1769,17 @@ mod tests {
         // The same words as wherever else a model is named.
         assert_eq!(pretty_id("claude-haiku-4-5-20251001"), "Haiku 4.5");
         assert_eq!(s.phase, Phase::Idle);
+        // An alias reads as a name too, as after `/model opus`.
+        s.apply(&hook(r#"{"session_id":"c1","hook_event_name":"PostModelSwitch","from_model":"claude-opus-5-5","to_model":"opus","source":"command"}"#), now());
+        assert_eq!(s.status.as_ref().unwrap().model.as_deref(), Some("Opus"));
+        // A model server's is the name the human picked, as it is written.
+        s.backend = crate::backend::Backend::Local {
+            server: "http://localhost:11434".into(),
+        };
+        s.apply(&hook(r#"{"session_id":"c1","hook_event_name":"PostModelSwitch","from_model":"opus","to_model":"qwen3-coder:30b","source":"command"}"#), now());
+        let said = s.status.as_ref().unwrap();
+        assert_eq!(said.model.as_deref(), Some("qwen3-coder:30b"));
+        s.backend = crate::backend::Backend::Claude;
 
         s.apply(&hook(r#"{"session_id":"c1","hook_event_name":"PreToolUse","tool_name":"Bash","effort":{"level":"low"}}"#), now());
         assert_eq!(s.status.as_ref().unwrap().effort.as_deref(), Some("low"));

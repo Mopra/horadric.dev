@@ -55,14 +55,23 @@ pub fn model_label(
     picked: Option<&str>,
     models: &[ModelInfo],
 ) -> String {
-    let name = claude_label(id, picked, models);
     match backend.is_local() {
-        true => format!("{} \u{b7} {LOCAL_MARK}", shown_name(&name)),
-        false => name,
+        // Its id is the name the human picked, not one to take apart.
+        true => {
+            let name = label(id, picked, models, str::to_string);
+            format!("{} \u{b7} {LOCAL_MARK}", shown_name(&name))
+        }
+        false => label(id, picked, models, pretty_id),
     }
 }
 
-fn claude_label(id: Option<&str>, picked: Option<&str>, models: &[ModelInfo]) -> String {
+/// The label, with `named` for an id the CLI's list does not hold.
+fn label(
+    id: Option<&str>,
+    picked: Option<&str>,
+    models: &[ModelInfo],
+    named: fn(&str) -> String,
+) -> String {
     if let Some(m) = picked.and_then(|p| models.iter().find(|m| m.value == p)) {
         return short_name(&m.display_name);
     }
@@ -79,7 +88,7 @@ fn claude_label(id: Option<&str>, picked: Option<&str>, models: &[ModelInfo]) ->
     {
         return short_name(&m.display_name);
     }
-    pretty_id(id)
+    named(id)
 }
 
 /// "Default (recommended)" is "Default".
@@ -284,9 +293,9 @@ mod tests {
     fn ids_read_as_names() {
         assert_eq!(pretty_id("claude-opus-5-5"), "Opus 5.5");
         assert_eq!(pretty_id("claude-opus-4-6[1m]"), "Opus 4.6");
-        // Not one of Claude's: left as it is written.
-        assert_eq!(pretty_id("custom"), "custom");
-        assert_eq!(pretty_id("qwen3-coder-30b"), "qwen3-coder-30b");
+        // An alias, as `/model opus` leaves a session on.
+        assert_eq!(pretty_id("opus"), "Opus");
+        assert_eq!(pretty_id("custom"), "Custom");
     }
 
     #[test]
