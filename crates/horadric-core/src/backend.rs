@@ -209,8 +209,14 @@ impl Found {
     }
 }
 
+/// A copy Horadric made of a model stands for that model and is never a
+/// row of its own.
 fn chat_only(models: &[Model]) -> Vec<Model> {
-    models.iter().filter(|m| !m.embedding).cloned().collect()
+    models
+        .iter()
+        .filter(|m| !m.embedding && !local_llm::is_derived(&m.name))
+        .cloned()
+        .collect()
 }
 
 /// Every environment variable a local launch sets. A Claude session and
@@ -228,6 +234,8 @@ pub const LOCAL_ENV: &[&str] = &[
     "CLAUDE_CODE_SUBAGENT_MODEL",
     "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+    "CLAUDE_CODE_MAX_RETRIES",
     "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
     "CLAUDE_CODE_ATTRIBUTION_HEADER",
@@ -273,6 +281,23 @@ pub fn launch(
     picker: &[Model],
     own_args: &[String],
 ) -> Launch {
+    launch_as(backend, Kind::Other, model, context, token, picker, own_args)
+}
+
+/// [`launch`] on a server of `kind`, which decides the name a model runs
+/// under: [`local_llm::run_name`] of the one the human picked. `model`
+/// may be either name, and `picker` holds the names the human sees. The
+/// rows of the picker run under the same kind of name, since a session
+/// has one context for every model it can switch to.
+pub fn launch_as(
+    backend: &Backend,
+    kind: Kind,
+    model: Option<&str>,
+    context: Option<u32>,
+    token: Option<&str>,
+    picker: &[Model],
+    own_args: &[String],
+) -> Launch {
     let Backend::Local { server } = backend else {
         return Launch {
             env_remove: LOCAL_ENV.to_vec(),
@@ -284,7 +309,9 @@ pub fn launch(
     let model = model
         .map(str::trim)
         .filter(|m| !m.is_empty())
-        .or(rows.first().map(|m| m.name.as_str()));
+        .or(rows.first().map(|m| m.name.as_str()))
+        .map(|m| local_llm::run_name(kind, &local_llm::shown_name(m)));
+    let model = model.as_deref();
     let mut args = without_models(own_args);
     let mut env_set = local_llm::env(server, model.unwrap_or(""), context.map(u64::from), token);
     match model {
@@ -300,7 +327,7 @@ pub fn launch(
         .collect();
     let mut settings = Map::new();
     settings.insert("skipWebFetchPreflight".into(), Value::Bool(true));
-    if let Some(picker) = model_picker(&rows, model) {
+    if let Some(picker) = model_picker(kind, &rows, model) {
         settings.insert("modelPicker".into(), picker);
     }
     Launch {
@@ -335,18 +362,21 @@ fn without_models(args: &[String]) -> Vec<String> {
 ///
 /// Claude Code falls back to its built in list when no row survives, so
 /// with no model listed the one in use is the only row.
-fn model_picker(rows: &[Model], model: Option<&str>) -> Option<Value> {
-    let mut options: Vec<Value> = rows.iter().map(picker_row).collect();
+fn model_picker(kind: Kind, rows: &[Model], model: Option<&str>) -> Option<Value> {
+    let mut options: Vec<Value> = rows.iter().map(|m| picker_row(kind, m)).collect();
     if options.is_empty() {
-        options.push(json!({ "model": model? }));
+        let model = model?;
+        options.push(json!({ "model": model, "label": local_llm::shown_name(model) }));
     }
     Some(json!({ "options": options, "replaceBuiltInOptions": true }))
 }
 
-fn picker_row(m: &Model) -> Value {
+/// A row runs under one name and is shown under the one the human knows.
+fn picker_row(kind: Kind, m: &Model) -> Value {
+    let run = local_llm::run_name(kind, &m.name);
     match m.detail.as_str() {
-        "" => json!({ "model": m.name }),
-        detail => json!({ "model": m.name, "description": detail }),
+        "" => json!({ "model": run, "label": m.name }),
+        detail => json!({ "model": run, "label": m.name, "description": detail }),
     }
 }
 
@@ -407,6 +437,7 @@ mod tests {
     use super::*;
 
     const URL: &str = "http://localhost:11434";
+    const DIALLED: &str = "http://127.0.0.1:11434";
     const CLAUDE_NAMES: [&str; 5] = [
         "opus",
         "sonnet",
@@ -456,7 +487,7 @@ mod tests {
                     assert!(!sent.is_empty());
                     assert_eq!(sent == "s3cret", token == Some("s3cret"));
                     assert_eq!(get(&l, "ANTHROPIC_API_KEY"), Some(""));
-                    assert_eq!(get(&l, "ANTHROPIC_BASE_URL"), Some(URL));
+                    assert_eq!(get(&l, "ANTHROPIC_BASE_URL"), Some(DIALLED));
                 }
             }
         }
@@ -488,6 +519,8 @@ mod tests {
             Some("1")
         );
         assert_eq!(get(&l, "CLAUDE_CODE_ATTRIBUTION_HEADER"), Some("0"));
+        assert_eq!(get(&l, "CLAUDE_CODE_MAX_OUTPUT_TOKENS"), Some("16384"));
+        assert_eq!(get(&l, "CLAUDE_CODE_MAX_RETRIES"), Some("3"));
         assert!(l.env_remove.is_empty());
     }
 
@@ -495,13 +528,15 @@ mod tests {
     fn a_small_or_unknown_context_removes_what_it_does_not_set() {
         let small = launch(&local(), Some("m"), Some(32_768), None, &[], &[]);
         assert_eq!(get(&small, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"), Some("32768"));
+        assert_eq!(get(&small, "CLAUDE_CODE_MAX_OUTPUT_TOKENS"), Some("8192"));
         assert_eq!(small.env_remove, ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]);
         let unknown = launch(&local(), Some("m"), None, None, &[], &[]);
         assert_eq!(
             unknown.env_remove,
             [
                 "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
-                "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+                "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+                "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
             ]
         );
     }
@@ -616,8 +651,8 @@ mod tests {
             l.settings["modelPicker"],
             json!({
                 "options": [
-                    { "model": "qwen3:14b", "description": "14.8B" },
-                    { "model": "qwen/qwen3-coder-30b" },
+                    { "model": "qwen3:14b", "label": "qwen3:14b", "description": "14.8B" },
+                    { "model": "qwen/qwen3-coder-30b", "label": "qwen/qwen3-coder-30b" },
                 ],
                 "replaceBuiltInOptions": true,
             })
@@ -625,11 +660,68 @@ mod tests {
     }
 
     #[test]
+    fn on_ollama_a_session_and_its_picker_run_on_the_copies() {
+        let run = "qwen3:14b-hd64k";
+        // The model comes as the human picked it, or as the app pinned it
+        // into the session's arguments the first time it started.
+        for named in ["qwen3:14b", run] {
+            let l = launch_as(
+                &local(),
+                Kind::Ollama,
+                Some(named),
+                Some(65_536),
+                None,
+                &listed(),
+                &args(&["--model", named]),
+            );
+            assert_eq!(l.args, [format!("--model={run}")]);
+            for k in local_llm::MODEL_ENV {
+                assert_eq!(get(&l, k), Some(run), "{k}");
+            }
+            assert_eq!(
+                l.settings["modelPicker"]["options"],
+                json!([
+                    { "model": run, "label": "qwen3:14b", "description": "14.8B" },
+                    { "model": "qwen/qwen3-coder-30b:latest-hd64k", "label": "qwen/qwen3-coder-30b" },
+                ])
+            );
+        }
+        let first = launch_as(&local(), Kind::Ollama, None, None, None, &listed(), &[]);
+        assert_eq!(first.args, [format!("--model={run}")]);
+        let alone = launch_as(&local(), Kind::Ollama, Some("m:1"), None, None, &[], &[]);
+        assert_eq!(
+            alone.settings["modelPicker"]["options"],
+            json!([{ "model": "m:1-hd64k", "label": "m:1" }])
+        );
+    }
+
+    #[test]
+    fn a_copy_is_never_a_model_of_its_own() {
+        let mut models = listed();
+        models.push(model("qwen3:14b-hd64k", "14.8B", false));
+        let f = Found {
+            server: Server {
+                url: URL.into(),
+                kind: Kind::Ollama,
+                added_by_hand: false,
+            },
+            models,
+            contexts: Vec::new(),
+            answered_at: 1,
+        };
+        let names: Vec<String> = f.chat_models().into_iter().map(|m| m.name).collect();
+        assert_eq!(names, ["qwen3:14b", "qwen/qwen3-coder-30b"]);
+    }
+
+    #[test]
     fn an_empty_picker_offers_the_model_in_use_and_never_claudes() {
         let l = launch(&local(), Some("qwen3:14b"), None, None, &[], &[]);
         assert_eq!(
             l.settings["modelPicker"],
-            json!({ "options": [{ "model": "qwen3:14b" }], "replaceBuiltInOptions": true })
+            json!({
+                "options": [{ "model": "qwen3:14b", "label": "qwen3:14b" }],
+                "replaceBuiltInOptions": true,
+            })
         );
         let bare = launch(&local(), None, None, None, &[], &[]);
         assert!(!bare.settings.contains_key("modelPicker"));

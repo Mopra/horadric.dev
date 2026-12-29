@@ -4,6 +4,7 @@
 //! it from its environment alone, so a session needs no flag, and its
 //! hooks and MCP servers run in the client as before.
 
+use crate::backend::Kind;
 use crate::usage::Defaults;
 
 /// Where it is kept, in Horadric's state folder.
@@ -37,6 +38,85 @@ pub const LM_STUDIO: &str = "http://localhost:1234";
 /// llama.cpp's own server, then the port its router mode uses.
 pub const LLAMA_CPP: [&str; 2] = ["http://localhost:8080", "http://localhost:9931"];
 
+/// The context every model a session runs on through Ollama is given.
+/// Claude Code's own prompt and tools take about 21k tokens and it keeps
+/// room for its answer on top, so 32k compacts before the first turn is
+/// over; 64k works.
+pub const DERIVED_CONTEXT: u32 = 65_536;
+
+/// The context assumed for a model whose server does not say what it
+/// runs with. Claude Code takes a name it does not know for a model with
+/// a million tokens and would never compact, so a low guess is the safe
+/// one: it compacts early, where a high one overflows without a word.
+pub const UNKNOWN_CONTEXT: u32 = 32_768;
+
+/// What ends the name of a model Horadric derived from one of Ollama's.
+const DERIVED_MARK: &str = "-hd64k";
+
+/// Whether Horadric made this model, as [`run_name`] names them. Such a
+/// model is never listed: the human sees the one it was made from.
+pub fn is_derived(model: &str) -> bool {
+    model.len() > DERIVED_MARK.len() && model.ends_with(DERIVED_MARK)
+}
+
+/// The model the human sees for the one a session runs on, for tiles and
+/// menus: a derived model's is the one it was made from.
+pub fn shown_name(model: &str) -> String {
+    match is_derived(model) {
+        true => model[..model.len() - DERIVED_MARK.len()].to_string(),
+        false => model.to_string(),
+    }
+}
+
+/// The model a session runs on for the one the human picked. Ollama
+/// takes no context with a request on the Messages API and loads a model
+/// with a few thousand tokens, cutting a longer prompt without a word.
+/// The context it does honour is one written into a model, so a session
+/// runs on a copy of the picked one that says [`DERIVED_CONTEXT`]. The
+/// copy shares the weights and takes no room. The mark goes on the tag,
+/// which every Ollama name has, so the name reads back as it was.
+pub fn run_name(kind: Kind, model: &str) -> String {
+    if kind != Kind::Ollama || is_derived(model) {
+        return model.to_string();
+    }
+    let tagged = model.rsplit('/').next().is_some_and(|last| last.contains(':'));
+    match tagged {
+        true => format!("{model}{DERIVED_MARK}"),
+        false => format!("{model}:latest{DERIVED_MARK}"),
+    }
+}
+
+/// The address requests are sent to. Windows tries `localhost` over IPv6
+/// first, where none of these servers listen, and that costs two seconds
+/// for every new connection. The saved address stays as it was typed.
+pub fn dial(url: &str) -> String {
+    for scheme in ["http://", "https://"] {
+        let rest = url
+            .strip_prefix(scheme)
+            .and_then(|r| r.strip_prefix("localhost"))
+            .filter(|r| r.is_empty() || r.starts_with([':', '/']));
+        if let Some(rest) = rest {
+            return format!("{scheme}127.0.0.1{rest}");
+        }
+    }
+    url.to_string()
+}
+
+/// The most a model may answer in one turn, out of a window of
+/// `context`. Claude Code keeps 32k for the answer unless told, which
+/// leaves a 64k window half empty before it compacts.
+pub fn output_tokens(context: u64) -> u64 {
+    match context < AUTO_COMPACT_MIN {
+        true => 8192,
+        false => 16_384,
+    }
+}
+
+/// How often Claude Code tries a turn again. Left alone it tries ten
+/// times over more than two minutes at a server that is off or refuses
+/// the token, and the human waits that long to hear it.
+pub const RETRIES: &str = "3";
+
 /// What a quest's run on `model` is recorded as launched on, and its
 /// `Outcome:` line says: no Claude model, so Warriv leaves it out of what
 /// it learns of each. One word, as that line reads it.
@@ -69,9 +149,10 @@ pub const MODEL_ENV: [&str; 6] = [
 /// it and read the whole conversation again every turn.
 ///
 /// A known context sets the window Claude Code assumes for the model,
-/// which it compacts at, whatever its size. The auto-compact window is
-/// set too where it can be, at 100k or more, so a window saved with
-/// `/autocompact` cannot outgrow the server.
+/// which it compacts at, whatever its size, and how much of it an answer
+/// may take. The auto-compact window is set too where it can be, at 100k
+/// or more, so a window saved with `/autocompact` cannot outgrow the
+/// server. The address is the one [`dial`] gives.
 pub fn env(
     url: &str,
     model: &str,
@@ -81,7 +162,7 @@ pub fn env(
     let token = token.map(str::trim).filter(|t| !t.is_empty());
     let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
     let mut env = vec![
-        pair("ANTHROPIC_BASE_URL", url),
+        pair("ANTHROPIC_BASE_URL", &dial(url)),
         pair("ANTHROPIC_AUTH_TOKEN", token.unwrap_or(NO_TOKEN)),
         pair("ANTHROPIC_API_KEY", ""),
     ];
@@ -89,8 +170,13 @@ pub fn env(
     env.push(pair("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1"));
     env.push(pair("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"));
     env.push(pair("CLAUDE_CODE_ATTRIBUTION_HEADER", "0"));
+    env.push(pair("CLAUDE_CODE_MAX_RETRIES", RETRIES));
     if let Some(n) = context {
         env.push(pair("CLAUDE_CODE_MAX_CONTEXT_TOKENS", &n.to_string()));
+        env.push(pair(
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            &output_tokens(n).to_string(),
+        ));
         if n >= AUTO_COMPACT_MIN {
             env.push(pair("CLAUDE_CODE_AUTO_COMPACT_WINDOW", &n.to_string()));
         }
@@ -525,13 +611,59 @@ mod tests {
         assert_eq!(get(small, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"), None);
         assert_eq!(get(None, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"), None);
         assert_eq!(get(None, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"), None);
+        assert_eq!(
+            get(big, "CLAUDE_CODE_MAX_OUTPUT_TOKENS").as_deref(),
+            Some("16384")
+        );
+        assert_eq!(
+            get(small, "CLAUDE_CODE_MAX_OUTPUT_TOKENS").as_deref(),
+            Some("8192")
+        );
+        assert_eq!(get(None, "CLAUDE_CODE_MAX_OUTPUT_TOKENS"), None);
+    }
+
+    #[test]
+    fn a_session_on_ollama_runs_on_a_copy_that_reads_back_as_the_model() {
+        for (base, run) in [
+            ("gemma4:latest", "gemma4:latest-hd64k"),
+            ("qwen3-coder:30b", "qwen3-coder:30b-hd64k"),
+            ("gemma4", "gemma4:latest-hd64k"),
+            (
+                "hf.co/acon96/Home-Llama-3.2-3B:q8_0",
+                "hf.co/acon96/Home-Llama-3.2-3B:q8_0-hd64k",
+            ),
+            ("registry.lan:5000/team/m", "registry.lan:5000/team/m:latest-hd64k"),
+        ] {
+            assert_eq!(run_name(Kind::Ollama, base), run);
+            assert!(is_derived(run) && !is_derived(base));
+            // Made once: the copy of a copy is the copy.
+            assert_eq!(run_name(Kind::Ollama, run), run);
+            if base.rsplit('/').next().unwrap().contains(':') {
+                assert_eq!(shown_name(run), base);
+            }
+        }
+        assert_eq!(shown_name("gemma4:latest-hd64k"), "gemma4:latest");
+        assert_eq!(shown_name("gemma4:latest"), "gemma4:latest");
+        assert_eq!(shown_name("-hd64k"), "-hd64k");
+        for kind in [Kind::LmStudio, Kind::LlamaCpp, Kind::Other] {
+            assert_eq!(run_name(kind, "qwen/qwen3-coder-30b"), "qwen/qwen3-coder-30b");
+        }
+    }
+
+    #[test]
+    fn localhost_is_dialled_by_number() {
+        assert_eq!(dial("http://localhost:11434"), "http://127.0.0.1:11434");
+        assert_eq!(dial("http://localhost"), "http://127.0.0.1");
+        assert_eq!(dial("https://localhost/llm"), "https://127.0.0.1/llm");
+        assert_eq!(dial("http://localhost.lan:80"), "http://localhost.lan:80");
+        assert_eq!(dial("http://gpu-box:8000"), "http://gpu-box:8000");
     }
 
     #[test]
     fn the_env_points_claude_code_and_every_alias_at_the_server() {
         let env = env(URL, MODEL, None, Some(" secret "));
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-        assert_eq!(get("ANTHROPIC_BASE_URL"), Some(URL));
+        assert_eq!(get("ANTHROPIC_BASE_URL"), Some("http://127.0.0.1:1235"));
         assert_eq!(get("ANTHROPIC_AUTH_TOKEN"), Some("secret"));
         assert_eq!(get("ANTHROPIC_API_KEY"), Some(""));
         for k in MODEL_ENV {
@@ -540,7 +672,8 @@ mod tests {
         assert_eq!(get("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"), Some("1"));
         assert_eq!(get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"), Some("1"));
         assert_eq!(get("CLAUDE_CODE_ATTRIBUTION_HEADER"), Some("0"));
-        assert_eq!(env.len(), 12);
+        assert_eq!(get("CLAUDE_CODE_MAX_RETRIES"), Some("3"));
+        assert_eq!(env.len(), 13);
     }
 
     #[test]
