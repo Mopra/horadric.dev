@@ -93,6 +93,7 @@ mod tests {
                 created: None,
                 prompts: Vec::new(),
                 rested: false,
+                backend: Default::default(),
             },
             project: project.into(),
             at: 0,

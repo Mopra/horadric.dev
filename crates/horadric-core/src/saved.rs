@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::agent::Agent;
+use crate::backend::Backend;
 use crate::rarity::Loot;
 use crate::runeword::{Armed, OnProject, Runeword};
 use crate::session::{Phase, Session};
@@ -661,6 +662,13 @@ pub struct SavedSession {
     /// It was at rest and showed none, as [`crate::prompts::at_rest`] asks.
     #[serde(default, skip_serializing_if = "is_false")]
     pub rested: bool,
+    /// What answers it. Kept with the session and never worked out again
+    /// from its arguments or the settings of the day: a conversation held
+    /// on a local model for privacy must not resume on Anthropic because
+    /// a default changed. Claude writes nothing, so a file from before
+    /// there was a choice and one written now read the same.
+    #[serde(default, skip_serializing_if = "Backend::is_claude")]
+    pub backend: Backend,
 }
 
 fn is_default(loot: &Loot) -> bool {
@@ -698,10 +706,18 @@ impl SavedSession {
                 .map(|d| d.as_secs()),
             prompts: s.prompts.open(),
             rested: !s.unsure && matches!(s.phase, Phase::Idle | Phase::Done),
+            // A live session does not say its backend. Whoever saves a
+            // local one sets it, with [`SavedSession::on`].
+            backend: Backend::Claude,
         }
     }
 
     /// The session as a paused tile.
+    /// The same session, answered by `backend`.
+    pub fn on(self, backend: Backend) -> Self {
+        SavedSession { backend, ..self }
+    }
+
     pub fn to_session(&self, now: SystemTime) -> Session {
         let mut s = Session::new(&self.id, &self.name, &self.cwd);
         s.title = self.title.clone();
@@ -955,7 +971,46 @@ mod tests {
             created: None,
             prompts: Vec::new(),
             rested: false,
+            backend: Backend::Claude,
         }
+    }
+
+    #[test]
+    fn a_session_from_before_backends_is_claudes_and_claude_writes_no_mark() {
+        let claude = saved(&["--model", "opus"], true);
+        let written = serde_json::to_string(&claude).unwrap();
+        assert!(!written.contains("backend"), "{written}");
+        let read: SavedSession = serde_json::from_str(&written).unwrap();
+        assert_eq!(read.backend, Backend::Claude);
+        assert_eq!(read, claude);
+        // A file from before there was a choice, as it was written then.
+        let old = r#"{"id":"fix-1","name":"fix","cwd":"C:/app","args":["--model","opus"],
+            "claude_session_id":"abc","prompted":true,"running":true}"#;
+        let read: SavedSession = serde_json::from_str(old).unwrap();
+        assert_eq!(read.backend, Backend::Claude);
+    }
+
+    #[test]
+    fn a_local_session_comes_back_on_its_own_server() {
+        let local = Backend::Local {
+            server: "http://localhost:11434".into(),
+        };
+        let kept = saved(&["--model=qwen3:14b"], true).on(local.clone());
+        let written = serde_json::to_string(&kept).unwrap();
+        let read: SavedSession = serde_json::from_str(&written).unwrap();
+        assert_eq!(read.backend, local);
+        assert_eq!(read, kept);
+        let state = SavedState {
+            sessions: vec![kept.clone()],
+            ..Default::default()
+        };
+        let (back, damaged) = SavedState::read(&serde_json::to_vec(&state).unwrap());
+        assert!(!damaged);
+        assert_eq!(back.sessions[0].backend, local);
+        // One that does not read is dropped with the session, never
+        // turned into Claude's.
+        let broken = written.replace(r#"{"local":{"server":"#, r#"{"lokal":{"server":"#);
+        assert!(serde_json::from_str::<SavedSession>(&broken).is_err());
     }
 
     #[test]
