@@ -4251,8 +4251,9 @@ fn model_label(c: &horadric_core::backend::Choice) -> String {
     format!("{} on {host}", c.model)
 }
 
-/// "Add a model server...": asks for its address and keeps it. Its models
-/// are in the menu the next time it opens.
+/// "Add a model server...": asks for its address, then for its token,
+/// and keeps both. Its models are in the menu the next time it opens.
+/// Adding a server that is known again is how its token is put right.
 fn add_model_server() -> Result<(), String> {
     let question = ask::Ask {
         title: "Add a model server",
@@ -4268,7 +4269,20 @@ fn add_model_server() -> Result<(), String> {
     let Some(a) = ask_beside(None, &question) else {
         return Ok(());
     };
-    crate::local_llm::add_server(a.text.trim(), None)?;
+    let address = a.text.trim();
+    // A slip in the address is said before a token is asked for.
+    horadric_core::local_llm::normalize(address, None)?;
+    let token = ask_secret(
+        "Its token",
+        "The token or API key the server asks for. It is kept in Windows Credential Manager, \
+         never in a file. Leave it empty for a server that asks for none, which also forgets \
+         a token kept for this server before.",
+        "add the server",
+    );
+    let Some(token) = token else {
+        return Ok(());
+    };
+    crate::local_llm::add_server(address, Some(token.trim()))?;
     crate::local_llm::refresh();
     Ok(())
 }
