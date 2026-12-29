@@ -30,6 +30,11 @@ model never comes back on Claude by itself.
 
 - A session the human starts takes the saved default choice, or Claude
   when none is saved. The menu that starts it can say otherwise.
+- A session keeps the model it names. When the server no longer lists
+  that model, the session starts on it anyway and the CLI says it is
+  missing: nothing is swapped in. Only a session that names no model
+  (or one of Claude's) gets the saved choice for its server, else the
+  largest model there that calls tools and fits the graphics card.
 - What Horadric starts by itself (quests, Warriv, errands) runs on
   Claude, whatever the human's default is. The exception is a quest
   whose notes say `Model: local`, see below.
@@ -49,6 +54,29 @@ it wants one, which is kept in the Windows credential store and never in
 a file. The list and the choices are in `local-llm.json` in Horadric's
 state folder.
 
+Those ports are popular, so a list of models is not enough for an
+address nobody typed. It is saved only when it shows what it is
+(`local_llm::believable`): Ollama's own `/api/tags` with a model in it,
+or a `/v1/models` whose entries call themselves models plus one answer
+only that kind of server gives (Ollama's `/api/version`, LM Studio's
+`/api/v0/models`, llama.cpp's `/props`). An address that answers as
+something else is left alone for five minutes, or until a look is asked
+for (`local_llm::refresh`). A server typed by hand, or one a saved choice
+names, needs only
+the list.
+
+"Local" means served here. A model Ollama serves from its cloud (its
+entry has a `remote_host` or `remote_model`) is in no list.
+
+## The context a session is told
+
+Claude Code compacts at the window it is told, so each session is told
+one. On Ollama it is the 64k of the copies, see below. LM Studio says
+what a loaded model runs with, and for one not loaded yet what it was
+last loaded with or the most it takes. llama.cpp says it in `/props`
+(`default_generation_settings.n_ctx`), per model when it runs as a
+router. A server that says nothing gets a guess of 32k.
+
 ## The Ollama context detail
 
 Ollama loads a model with a context of about 4k tokens unless the model
@@ -61,6 +89,17 @@ picked, with a 64k context written into it (its name ends in `-hd64k`),
 and runs the session on that. Menus and tiles show the picked model, not
 the copy.
 
+A session waits only for its own copy. The app then makes the copies of
+the other models on a thread of its own, at most 12 a start and the ones
+that fit the graphics card first, so `/model` can switch to them a moment
+later. The picker offers the models whose copy is there or being made. A
+copy that fails is not tried again until Horadric restarts. A short
+lived command (`horadric mcp`) makes its own copy only.
+
+The copies Horadric made are listed in `local-llm.json` (`copies`). Only
+those are deleted when their model is gone: a model of the human's own
+may end in `-hd64k` too.
+
 ## What runs locally
 
 - **Sessions** the human starts on a local model, terminal or Folio.
@@ -72,8 +111,20 @@ the copy.
   of files to the local model so only its short answer costs tokens.
 - **`Model: local` quests**, see the next section.
 
-The small helper jobs ask a local model first and fall back to Claude
-only where the privacy rules below allow it.
+The small helper jobs (titles, dictation tidy, the overlap check, the
+`heavy` reading) ask a local model only while `helpers` in
+`local-llm.json` is on (`local_llm::helpers`, `set_helpers`). It is off
+on a fresh install: a PC that happens to run Ollama did not ask for its
+models to be loaded. Choosing a local model for new sessions the first
+time turns it on, and turning it off by hand sticks. While it is on, the
+jobs ask a local model first and fall back to Claude only where the
+privacy rules below allow it. A helper is never a model under about a
+billion parameters, unless the human named it.
+
+The switch does not govern what must stay local: the title and the
+overlap check of a session on a local model are asked of a local model
+whatever it says (`local_llm::ask_private`). Nor does it govern
+`local_ask`, which picks its own model.
 
 ## `Model: local` quests
 
