@@ -47,7 +47,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::GetParent;
 use windows_numerics::Vector2;
 
-use horadric_core::backend::Backend;
+use horadric_core::backend::{Backend, Kind};
+use horadric_core::local_llm::shown_name;
 use horadric_core::folio::models::{self, Move};
 use horadric_core::usage::Setting;
 
@@ -1739,6 +1740,10 @@ fn paste(chat: &mut Chat) {
         return;
     }
     if clipboard::has_image() {
+        if let Some(why) = no_images(chat) {
+            chat.input.notice = Some(why);
+            return;
+        }
         let Some(path) = clipboard::save_image() else {
             chat.input.notice = Some("That image could not be read.".to_string());
             return;
@@ -1764,6 +1769,24 @@ fn paste(chat: &mut Chat) {
     }
 }
 
+/// Why the session's model cannot be sent an image, None when it can or
+/// nobody knows. Only a server that says what its models can do is taken
+/// at its word, which of those Horadric finds is Ollama: elsewhere a
+/// model with no "vision" in its listing may still see.
+fn no_images(chat: &Chat) -> Option<String> {
+    let server = chat.backend.server()?;
+    let name = shown_name(chat.folio.model.as_deref()?);
+    let found = crate::local_llm::found();
+    let f = (found.iter())
+        .find(|f| f.server.url == server && f.server.kind == Kind::Ollama)?;
+    let model = f.models.iter().find(|m| shown_name(&m.name) == name)?;
+    (!crate::local_llm::sees_images(model)).then(|| blind_line(&name))
+}
+
+fn blind_line(model: &str) -> String {
+    format!("{model} cannot see images, so none was attached. Pick a model with vision to send one.")
+}
+
 /// Whether the file at `path` is small enough to send as an image, known
 /// before it is read.
 fn small_enough(path: &Path) -> bool {
@@ -1786,6 +1809,8 @@ fn attach(chat: &mut Chat, bytes: &[u8]) -> bool {
 fn add_paths(chat: &mut Chat, paths: &[PathBuf]) {
     let mut mentions = Vec::new();
     let mut too_big = false;
+    let blind = no_images(chat);
+    let mut refused = false;
     for p in paths {
         let image = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
             matches!(
@@ -1793,6 +1818,11 @@ fn add_paths(chat: &mut Chat, paths: &[PathBuf]) {
                 "png" | "jpg" | "jpeg" | "gif" | "webp"
             )
         });
+        // Not as its path either: read from there it is an image still.
+        if image && blind.is_some() {
+            refused = true;
+            continue;
+        }
         // One too big to send goes as its path, for Claude to read.
         if image && !small_enough(p) {
             too_big = true;
@@ -1815,6 +1845,9 @@ fn add_paths(chat: &mut Chat, paths: &[PathBuf]) {
     chat.input.edited();
     if too_big {
         chat.input.notice = Some(TOO_BIG.to_string());
+    }
+    if let Some(why) = blind.filter(|_| refused) {
+        chat.input.notice = Some(why);
     }
 }
 
