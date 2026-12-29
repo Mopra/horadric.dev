@@ -21,6 +21,7 @@ use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 use horadric_core::backend::{Choice, Found, Kind, Servers};
+use horadric_core::escalate;
 use horadric_ui::local_llm;
 use serde_json::{json, Value};
 
@@ -84,20 +85,31 @@ const CUT_MARK: &str = "[cut here: the rest did not fit]\n";
 
 const WORDS: u64 = 300;
 
+const OFF: &str =
+    "The user has local models turned off, so nothing was read: read the files yourself.";
 const NONE_UP: &str = "No local model server is up, so nothing was read: read the files yourself.";
 
-/// The tool, for a session on Claude. Listed only where the saved file
-/// names a server, so an install without a local model does not pay for
-/// the definition in every session. A file that does not read lists
-/// nothing either.
-pub(super) fn tools() -> Vec<Value> {
-    tools_for(&local_llm::servers().unwrap_or_default())
+/// What a Claude session is told of the tool at its start: the tool's own
+/// description is behind a tool search, so a session that never thinks of
+/// a local model never reads it. Short, since every session and every
+/// subagent carries it.
+pub(super) const INSTRUCTIONS: &str = "For a long log, a large file, a first pass over a diff, \
+    or finding which of many files matter, call local_ask first: a free local model reads them \
+    and you pay only for its short answer. Check that answer before anything rests on it.";
+
+/// Whether a Claude session has the tool: the human lets local models help
+/// and a server is saved. Read from the file alone, never the network. A
+/// file that does not read says no.
+pub(super) fn offered() -> bool {
+    offered_by(&local_llm::servers().unwrap_or_default())
 }
 
-fn tools_for(saved: &Servers) -> Vec<Value> {
-    if saved.servers.is_empty() {
-        return Vec::new();
-    }
+fn offered_by(saved: &Servers) -> bool {
+    saved.helpers && !saved.servers.is_empty()
+}
+
+/// The tool, for a session it is [`offered`] to.
+pub(super) fn tools() -> Vec<Value> {
     let said = |what: &str| json!({ "type": "string", "description": what });
     vec![tool(
         NAME,
@@ -133,6 +145,11 @@ fn answer(args: &Value) -> Result<String, String> {
         return Err("local_ask needs files or text to read.".into());
     }
     let saved = local_llm::servers()?;
+    // A session keeps the list it started with after the human turns
+    // local models off.
+    if !saved.helpers {
+        return Err(OFF.into());
+    }
     // `horadric mcp` runs no watcher, so this looks for itself.
     let found = local_llm::seen();
     if found.is_empty() {
@@ -248,7 +265,7 @@ fn choose(saved: &Servers, found: &[Found]) -> Option<Choice> {
             let Some(context) = f.context_of(&m.name).filter(|n| *n >= LEAST_LOADED) else {
                 continue;
             };
-            let size = billions(&m.detail).unwrap_or(0.0);
+            let size = escalate::billions(&m.detail).unwrap_or(0.0);
             // Only a larger one takes the place, so of two alike the
             // first listed stays.
             let larger = largest
@@ -264,19 +281,6 @@ fn choose(saved: &Servers, found: &[Found]) -> Option<Choice> {
         .or_else(|| default.cloned())
         .or_else(|| saved.helper.as_ref().filter(listed).cloned())
         .or(calls_tools)
-}
-
-/// A model's size in billions of parameters, from a detail such as
-/// "9.7B, no tools". None where the server does not say.
-fn billions(detail: &str) -> Option<f64> {
-    let size = detail.split(',').next()?.trim();
-    let scale = match size.chars().last()?.to_ascii_uppercase() {
-        'B' => 1.0,
-        'M' => 0.001,
-        _ => return None,
-    };
-    let number = size[..size.len() - 1].trim().parse::<f64>().ok()?;
-    Some(number * scale)
 }
 
 /// How the model that reads stands on its server.
@@ -774,9 +778,28 @@ mod tests {
     }
 
     #[test]
-    fn the_tool_is_listed_only_where_a_server_is_saved() {
-        assert!(tools_for(&Servers::default()).is_empty());
-        let listed = tools_for(&one_server());
+    fn the_tool_is_offered_only_where_local_models_help_and_a_server_is_saved() {
+        let on = Servers {
+            helpers: true,
+            ..one_server()
+        };
+        assert!(offered_by(&on));
+        assert!(!offered_by(&one_server()));
+        let no_server = Servers {
+            helpers: true,
+            ..Servers::default()
+        };
+        assert!(!offered_by(&no_server));
+        assert!(!offered_by(&Servers::default()));
+    }
+
+    #[test]
+    fn the_tool_and_what_is_told_of_it_stay_short() {
+        assert!(INSTRUCTIONS.len() <= 260, "{}", INSTRUCTIONS.len());
+        for told in ["local_ask", "long log", "diff", "which of many files", "Check"] {
+            assert!(INSTRUCTIONS.contains(told), "{told}");
+        }
+        let listed = tools();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["name"], NAME);
         assert_eq!(listed[0]["inputSchema"]["required"], json!(["question"]));

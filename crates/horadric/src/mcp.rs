@@ -165,6 +165,7 @@ pub fn run() -> Result<(), String> {
         listed,
         settle: Duration::from_millis(400),
         lore: crate::lore::tool,
+        local_ask: local_ask_offered,
         #[cfg(windows)]
         takeover: Takeover::default(),
     };
@@ -333,6 +334,8 @@ struct Server<A> {
     settle: Duration,
     /// Answers a lore tool, None for any other.
     lore: fn(&str, &Value) -> Option<Result<String, String>>,
+    /// Whether the session is offered `local_ask`, listed and told of.
+    local_ask: fn() -> bool,
     /// Whether the human has takeover on, asked of the app when the tools
     /// are listed and the windows asked for. None when the app does not
     /// answer in time.
@@ -365,7 +368,7 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
                 "instructions": if self.browser && local::serves() {
                     local::INSTRUCTIONS.to_string()
                 } else {
-                    served_instructions(self.browser, serves_hireling())
+                    served_instructions(self.browser, serves_hireling(), (self.local_ask)())
                 },
             })),
             "ping" => Ok(json!({})),
@@ -381,9 +384,12 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
                 let mode = (self.mode)();
                 self.listed.store(mode_byte(mode), Ordering::Release);
                 let takeover = cfg!(windows) && mode.unwrap_or(Mode::Ask) == Mode::Ask;
-                Ok(json!({ "tools": with_local_ask(tool_list(takeover)) }))
+                Ok(json!({ "tools": with_local_ask(tool_list(takeover), (self.local_ask)()) }))
             }
-            "tools/list" => Ok(json!({ "tools": with_local_ask(json!(lore_tools())) })),
+            "tools/list" => {
+                let list = with_local_ask(json!(lore_tools()), (self.local_ask)());
+                Ok(json!({ "tools": list }))
+            }
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -1088,16 +1094,26 @@ pub(crate) fn tool_list(takeover: bool) -> Value {
         .collect::<Vec<_>>())
 }
 
-/// `list` with `local_ask` after it, where a model server is saved. Not
-/// in [`tool_list`], which stays the same on every PC: this reads a file.
-/// Not for the Hireling, which runs in no project whose files it would
-/// name.
-fn with_local_ask(mut list: Value) -> Value {
+/// `list` with `local_ask` after it, where it is `offered`. Not in
+/// [`tool_list`], which stays the same on every PC.
+fn with_local_ask(mut list: Value, offered: bool) -> Value {
     #[cfg(windows)]
-    if let (false, Some(all)) = (serves_hireling(), list.as_array_mut()) {
+    if let (true, Some(all)) = (offered, list.as_array_mut()) {
         all.extend(ask::tools());
     }
+    #[cfg(not(windows))]
+    let _ = (&mut list, offered);
     list
+}
+
+/// Whether this server's session is offered `local_ask`: see
+/// [`ask::offered`]. Never the Hireling, which runs in no project whose
+/// files it would name.
+fn local_ask_offered() -> bool {
+    #[cfg(windows)]
+    return !serves_hireling() && ask::offered();
+    #[cfg(not(windows))]
+    false
 }
 
 /// `tool` marked, for the Hireling, to be in front of the model from the
@@ -1817,12 +1833,22 @@ pub(crate) const LORE: &str = "Horadric keeps notes shared by every session of t
 /// the trail: the story of the browser, the desk and the lore is written
 /// for a session in a project, cost every one of its turns and misled it.
 /// Those tools and its memory are told of in its system prompt.
-fn served_instructions(browser: bool, hireling: bool) -> String {
-    match (browser, hireling) {
-        (_, true) if cfg!(windows) => format!("{HIRELING_TAKEOVER} {TRAIL}"),
+///
+/// `local_ask`, where it is offered, comes first: Claude Code cuts a
+/// server's instructions at 4096 characters, and the whole is longer.
+fn served_instructions(browser: bool, hireling: bool, local_ask: bool) -> String {
+    let told = match (browser, hireling) {
+        (_, true) if cfg!(windows) => return format!("{HIRELING_TAKEOVER} {TRAIL}"),
         (true, _) => format!("{}\n\n{LORE}", instructions()),
         (false, _) => LORE.to_string(),
+    };
+    #[cfg(windows)]
+    if local_ask {
+        return format!("{}\n\n{told}", ask::INSTRUCTIONS);
     }
+    #[cfg(not(windows))]
+    let _ = local_ask;
+    told
 }
 
 /// Whether this server serves one of the Hireling's sessions, by the mark
@@ -1855,10 +1881,7 @@ const TRAIL: &str = "The companion follows what the user does in other programs 
 /// or would break without it.
 const DESK: &str = "For a desktop app, the mouse or the keyboard outside a web page there are two families of tools, never mixed: a point read off one family's screenshot is no coordinate for the other. The desk_ tools are the default: they drive the agent's desk, a Windows desktop of the user's own account that the user watches in a window while they keep working in their own session. A closed desk opens itself at the first desk_ call, which may then take up to a minute or more. The desk has the user's files and logins, so stop and ask before a step that costs money, deletes something or cannot be undone.";
 
-const INSTRUCTIONS: &str = "Horadric gives this session a browser, and it is the one to use: a pane on the Horadric stage beside the user's terminals, one per project with tabs, shared by the project's sessions. You work in a tab of your own: the first page you open becomes yours (the tab shown when it is blank, else a new one), and your calls stay in it whichever tab the user shows. A page the user is on is theirs: you can read it and act on it while it is shown, but opening a page never takes it. A popup your click opens becomes yours until it closes. The user sees the page you drive. Whenever a task needs the web (trying a page you built, testing a local server, reading docs, a login, a screenshot of a page), use these tools rather than Playwright, Puppeteer, the Chrome DevTools MCP, Claude in Chrome, or starting Chrome, Edge or a headless browser yourself, unless the user asks for one of those. When a task means changing a setting in a web service's dashboard (sign-in methods in Clerk, an environment variable in Vercel, a DNS record, an OAuth app), do it yourself in this browser rather than writing the user a list of steps: they are usually logged in already. Stop and ask only when a login needs their password or a code, or before a step that costs money, deletes something or cannot be undone. Open it with browser_open or browser_navigate, read it with browser_snapshot, act with browser_click, browser_type, browser_select (for a dropdown) and browser_press, and look \
-with browser_screenshot. Refs from browser_snapshot are surer than guessed selectors. Close your tab with \
-browser_close when you are done, unless the user is using it. It keeps one login profile with \
-the user's own use of it, so take care on sites where they are logged in.";
+const INSTRUCTIONS: &str = "Horadric gives this session a browser, and it is the one to use: a pane on the Horadric stage beside the user's terminals, one per project with tabs, shared by the project's sessions. You work in a tab of your own: the first page you open becomes yours (the tab shown when it is blank, else a new one), and your calls stay in it whichever tab the user shows. A page the user is on is theirs: you can read it and act on it while it is shown, but opening a page never takes it. A popup your click opens becomes yours until it closes. Whenever a task needs the web (testing a page or a local server, reading docs, a login, a screenshot), use these tools rather than Playwright, Puppeteer, the Chrome DevTools MCP, Claude in Chrome, or starting Chrome, Edge or a headless browser, unless the user asks for one of those. When a task means changing a setting in a web service's dashboard (an environment variable in Vercel, a DNS record), do it yourself in this browser rather than writing the user a list of steps: they are usually logged in already. Stop and ask only when a login needs their password or a code, or before a step that costs money, deletes something or cannot be undone. Open a page with browser_open and read it with browser_snapshot, whose refs are surer than guessed selectors. Close your tab with browser_close when you are done, unless the user is using it. It keeps one login profile with the user's own use of it, so take care on sites where they are logged in.";
 
 /// What the Hireling is told of takeover in place of [`TAKEOVER`]: the
 /// human's command is the approval (decided 2026-12-15), so nothing waits
@@ -2049,17 +2072,17 @@ mod tests {
 
     #[test]
     fn the_hireling_is_told_only_of_takeover_and_the_trail() {
-        let ordinary = served_instructions(true, false);
+        let ordinary = served_instructions(true, false, false);
         assert!(ordinary.contains("browser_open") && ordinary.contains("lore_recall"));
-        assert_eq!(served_instructions(false, false), LORE);
+        assert_eq!(served_instructions(false, false, false), LORE);
         if cfg!(windows) {
-            let hireling = served_instructions(true, true);
+            let hireling = served_instructions(true, true, true);
             assert!(hireling.contains("takeover_snapshot") && hireling.contains("trail_recall"));
             for gone in ["browser_", "desk_", "lore_"] {
                 assert!(!hireling.contains(gone), "{gone}");
             }
             // The same bytes at every start, for the prompt cache.
-            assert_eq!(hireling, served_instructions(false, true));
+            assert_eq!(hireling, served_instructions(false, true, false));
             // Its command is the approval: no per program question, no reason.
             assert!(hireling.contains("The user's command is the approval"));
             assert!(hireling.contains("When one way does not work, try another"));
@@ -2087,6 +2110,7 @@ mod tests {
             app,
             settle: Duration::ZERO,
             lore: |name, _| (name == "lore_recall").then(|| Ok("#1 a note".into())),
+            local_ask: || false,
             mode: Box::new(|| Some(Mode::Ask)),
             listed: Arc::new(AtomicU8::new(0)),
             #[cfg(windows)]
@@ -2273,6 +2297,25 @@ B.";
         let a = s.handle(&call("takeover_windows", json!({}))).unwrap();
         assert_eq!(a["result"]["isError"], true);
         assert_eq!(a["result"]["content"][0]["text"], NOT_STARTED);
+    }
+
+    #[test]
+    fn local_ask_is_listed_and_told_of_only_where_it_is_offered() {
+        let (mut s, _) = server(|_| Ok(json!({})));
+        let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" });
+        for browser in [true, false] {
+            s.browser = browser;
+            for on in [true, false] {
+                s.local_ask = if on { || true } else { || false };
+                let expected = on && cfg!(windows);
+                let listed = s.handle(&list).unwrap()["result"]["tools"].to_string();
+                assert_eq!(listed.contains("\"local_ask\""), expected);
+                let told = s.handle(&init).unwrap()["result"]["instructions"].to_string();
+                assert_eq!(told.contains("local_ask"), expected);
+                assert_eq!(told.contains("local model"), expected);
+            }
+        }
     }
 
     #[test]

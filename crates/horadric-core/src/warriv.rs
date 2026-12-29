@@ -42,25 +42,37 @@ pub fn is_warriv(id: &str) -> bool {
 /// brief read as leave to build) were Haiku's.
 pub const MODEL: &str = "sonnet";
 
-/// What Warriv is told of the local rung, under its system prompt: only
-/// while the human lets automation pick a local model (`automation`) and
-/// a model server answers (`server_up`). Told nothing, Warriv does not
-/// know the rung and so never assigns it. Warriv itself and its reviewers
-/// stay on Claude either way: judging work is not what a small model is
-/// trusted with.
-pub fn local_rung(automation: bool, server_up: bool) -> Option<&'static str> {
-    (automation && server_up).then_some(LOCAL_RUNG)
+/// What Warriv is told of the local rung, under its system prompt. `open` is
+/// the local model the rung runs on now, as an `Outcome:` line names it,
+/// and None while the rung is closed: the human left local models off, no
+/// server with a fitting model answers, or its record is bad. Told
+/// nothing, Warriv does not know the rung and so never assigns it.
+/// `quests` is the project's past, for the runs that went wrong there.
+/// Warriv itself and its reviewers stay on Claude either way: judging
+/// work is not what a small model is trusted with.
+pub fn local_rung(open: Option<&str>, quests: &[Task]) -> Option<String> {
+    let troubles = crate::escalate::local_troubles(quests, open?);
+    Some(match troubles {
+        Some(t) => format!("{LOCAL_RUNG} {t}"),
+        None => LOCAL_RUNG.to_string(),
+    })
 }
 
+/// A quest Warriv adds carries the mark in its line, since `quest add`
+/// writes notes as given: without it the line reads as the human's, which
+/// no bad record closes the rung for.
 const LOCAL_RUNG: &str = "A rung below haiku is open now: `Model: local` runs a quest on a \
-     model served on this machine, which costs no Claude tokens. Give it only mechanical, \
-     well specified, low risk work with a clear check: a rename, a doc update, test \
-     scaffolding, a small contained fix. Never anything subtle, anything that cuts across \
-     the code, or anything touching Win32. One local quest runs at a time, in a worktree \
-     of its own, so where the project's mode does not land quests by itself its work \
-     waits on its branch for the human's merge and a quest `After:` it starts without it. \
-     One that blocks, is sent back or finds no server is escalated to haiku by \
-     itself, so for work of that kind try local first.";
+     model served on this machine, which costs no Claude tokens, and the human leaves it to \
+     you when to use it. Choose it when all of this holds: the work is mechanical, the notes \
+     say exactly what to do, it stays in a few files, and a cheap check shows whether it is \
+     right: a rename, a doc update, test scaffolding, a small contained fix. Keep on Claude \
+     what needs judgement or wide reading, anything touching Win32, the UI or security, and a \
+     quest others wait for. In doubt, Claude. On a quest you add, write it as \
+     `--notes \"Warriv: Model: local\"`. While you are awake, also give each open quest that \
+     has no `Model:` line one by these rules. One local quest runs at a time, in a worktree \
+     of its own, so where the project's mode does not land quests by itself its work waits on \
+     its branch for the human's merge. One that blocks, is sent back or finds no server is \
+     escalated to haiku by itself.";
 
 /// The flags that choose session `id`'s model when it is a wake. A
 /// reviewer keeps the human's default, since it reads a whole diff once.
@@ -2288,21 +2300,32 @@ not green."
 
     #[test]
     fn warriv_hears_of_the_local_rung_only_when_it_may_use_it() {
-        let told = local_rung(true, true).unwrap();
+        let told = local_rung(Some("local:m"), &[]).unwrap();
         for part in [
             "`Model: local`",
             "no Claude tokens",
             "a rename",
-            "Never anything subtle",
-            "Win32",
+            "a cheap check",
+            "needs judgement or wide reading",
+            "Win32, the UI or security",
+            "a quest others wait for",
+            "In doubt, Claude",
+            "`--notes \"Warriv: Model: local\"`",
+            "each open quest that has no `Model:` line",
             "escalated to haiku by itself",
             "waits on its branch for the human's merge",
         ] {
             assert!(told.contains(part), "{part}");
         }
-        assert_eq!(local_rung(false, true), None);
-        assert_eq!(local_rung(true, false), None);
-        assert_eq!(local_rung(false, false), None);
+        assert!(!told.contains("went wrong"));
+        // The line it is told to write is its own, not the human's.
+        let mine = crate::tasks::parse("- [ ] Q\n  Warriv: Model: local\n").remove(0);
+        assert_eq!(mine.model(), Some(crate::tasks::LOCAL));
+        assert!(!crate::escalate::asked_local(&mine.notes));
+        let past = crate::tasks::parse("- [x] Sort the imports\n  Outcome: local:m, 9m, red\n");
+        let told = local_rung(Some("local:m"), &past).unwrap();
+        assert!(told.contains("\"Sort the imports\" (red)"), "{told}");
+        assert_eq!(local_rung(None, &past), None);
         // Not told, it knows only Claude's three.
         assert!(!system_prompt("hx", ".horadric/quests.md").contains("Model: local"));
     }

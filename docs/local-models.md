@@ -163,20 +163,25 @@ billion parameters, unless the human named it.
 
 The switch does not govern what must stay local: the title and the
 overlap check of a session on a local model are asked of a local model
-whatever it says (`local_llm::ask_private`). Nor does it govern
-`local_ask`, which picks its own model.
+whatever it says (`local_llm::ask_private`). `local_ask` follows the
+switch, and picks its own model.
 
 ## `Model: local` quests
 
 `local` is the lowest rung of the quest model ladder: `local`, `haiku`,
 `sonnet`, `opus`. A quest gets it by a notes line `Model: local`, from
-the human or from Warriv. Writing the line is the choice, so it needs no
-other switch.
+the human or from Warriv. A plain line is the human's choice, so it needs
+no other switch. One marked `Warriv: Model: local` was chosen by
+automation, and runs locally only while the rung is open to that, see
+"Who decides under Auto". Otherwise the quest is lifted to `haiku` as it
+is taken. A session's `quest add` writes a plain line, so it counts as
+the human's.
 
 How such a quest runs:
 
-1. As the quest is taken, the runner asks `local_llm::best_choice()` for
-   the server and model, and whether the server answers. Its look every
+1. As the quest is taken, the runner asks `local_choice` (a plain line)
+   or `local_rung` (Warriv's) for the server and model, and whether the
+   server answers. Its look every
    second reads only what the watcher last found (`runner::local_server`)
    and never the network: it runs on the UI thread.
 2. The session starts on that backend with no Claude `--model`. It
@@ -227,21 +232,58 @@ usage limit holds the other quests. One whose server went away in that
 time stays open and local: lifted, it would start on Claude inside the
 limit.
 
-Warriv is told of the rung only while the human has allowed automation
-to pick local models (`automation` in `local-llm.json`) and a server
-answers, and so is an ordinary session, whose quest log prompt names the
-line under the same rule. Then Warriv may give `Model: local` to mechanical, well specified,
-low risk work: renames, doc updates, test scaffolding, small contained
-fixes with a clear check. Never to anything subtle, cross cutting or
-touching Win32. Otherwise its prompt says nothing of the rung.
+### Who decides under Auto
+
+`automation` in `local-llm.json` is the human leaving the choice to
+Horadric. With it on, one rule (`runner::local_rung`) says whether the
+rung is open to automatic choice. It is closed when:
+
+- no model server answers;
+- no model on it both calls tools and fits the graphics card
+  (`runner::auto_choice`). The human's default is taken when it will do,
+  else the largest that does. A default too large for the card is still
+  what the human's own sessions run on;
+- its record in this project is bad (`escalate::doing_badly`): among the
+  project's newest 20 runs on any model, at least 5 ran on this local
+  model and under half of them went well. A conflict is not counted. Runs
+  on Claude push the bad ones out of those 20, so the rung opens again by
+  itself, and one more bad run may close it again. Picking another local
+  model opens it at once. The reason is in the app's log and in the
+  `Escalated:` line of a quest it lifted.
+
+While the rung is open, **Warriv** decides quest by quest, for quests it
+adds, meets in an event, or finds open with no `Model:` line while it is
+awake. Its rule (`warriv::local_rung`): local for mechanical, fully
+specified work in a few files with a cheap check; Claude for judgement,
+wide reading, Win32, UI, security, or a quest others wait for; in doubt,
+Claude. It is given the count of runs per rung and the titles of the
+local runs that went wrong, to stop sending that kind of work there.
+
+An ordinary session's quest log prompt names the `Model: local` line under
+the same rule, so it may file such a quest.
+
+Where Warriv neither drives nor orchestrates, nobody picks: a quest with
+no `Model:` line runs on the human's default for Claude. Nothing wakes
+Warriv for such a quest either, so one that starts before it is next
+awake runs on that default too.
+
+With the rung closed, no prompt mentions it, and the summary of past runs
+leaves the local ones out.
 
 The pure rules are in `horadric_core::escalate` (`local_start`,
-`uses_server`, `lift_local`) and `horadric_core::tasks` (`model_of`,
+`uses_server`, `lift_local`, `doing_badly`) and `horadric_core::tasks` (`model_of`,
 `claude_model`). The runner's side is `take_task`, `local_turns`,
 `lift_waiting` and `local_failed` in
 `crates/horadric-ui/src/quests/runner.rs`.
 
 ## The `local_ask` tool
+
+A Claude session has it while `helpers` is on and a server is saved
+(`ask::offered`, which reads the file and never the network). Then the
+MCP server's instructions open with two sentences on when it pays, which
+subagents get too. They come first because Claude Code cuts a server's
+instructions at 4096 characters. Off, the tool is not listed, nothing
+mentions it, and a session that still has it is refused.
 
 A Claude session's MCP server answers one call at a time, so `local_ask`
 never holds it long (`crates/horadric/src/mcp_ask.rs`):

@@ -438,15 +438,52 @@ pub(crate) fn write_run(dir: &Path, title: &str, run: Option<&escalate::Run>) {
     }
 }
 
-/// What a quest on the local rung runs on, and whether its server
-/// answers. Whoever wrote `Model: local` chose it for that quest, so this
-/// does not ask whether automation may pick local models by itself. It
-/// may look at the network for about a second, so it is for the moment a
+/// What a quest whose own line asks for the local rung runs on, or why it
+/// can not. Whoever wrote `Model: local` chose it for that quest, so this
+/// does not ask whether automation may pick local models by itself. The
+/// line names no model, so under automation, where a session may have
+/// written it, one that fits goes before a default that does not. It may
+/// look at the network for about a second, so it is for the moment a
 /// quest is taken and never for the look made every second.
-fn local_choice() -> (Option<Choice>, bool) {
-    let choice = crate::local_llm::best_choice();
-    let up = (choice.as_ref()).is_some_and(|c| crate::local_llm::up(&c.server));
-    (choice, up)
+fn local_choice() -> Result<Choice, escalate::Struggle> {
+    let fits = || {
+        let saved = crate::local_llm::servers().unwrap_or_default();
+        auto_choice(&saved, &crate::local_llm::found())
+    };
+    let choice = (crate::local_llm::automation().then(fits).flatten())
+        .or_else(crate::local_llm::best_choice);
+    choice
+        .filter(|c| crate::local_llm::up(&c.server))
+        .ok_or(escalate::Struggle::NoServer)
+}
+
+/// The model automatic work may run on, on the server [`local_server_of`]
+/// names: the human's default there, unless it cannot call tools or is
+/// too large for the graphics card, else the largest that can and is not.
+/// None when no model there will do. The default is chosen for sessions
+/// the human sits at, who may wait on a slow one; a quest would hold the
+/// server for hours.
+fn auto_choice(saved: &backend::Servers, found: &[backend::Found]) -> Option<Choice> {
+    let server = local_server_of(saved, found)?;
+    let on = found.iter().find(|f| f.server.url == server)?;
+    let mut models = on.chat_models();
+    models.retain(|m| crate::local_llm::calls_tools(m) && !crate::local_llm::too_large(m));
+    let chosen = |name: &str| saved.default.as_ref().is_some_and(|c| c.model == name);
+    let size = |name: &str, detail: &str| match chosen(name) {
+        true => f64::INFINITY,
+        false => escalate::billions(detail).unwrap_or(0.0),
+    };
+    // The first listed wins among equals.
+    let best = models.into_iter().reduce(|best, m| {
+        match size(&m.name, &m.detail) > size(&best.name, &best.detail) {
+            true => m,
+            false => best,
+        }
+    })?;
+    Some(Choice {
+        server,
+        model: best.name,
+    })
 }
 
 /// The server [`local_choice`] would pick, and whether it answered the
@@ -474,13 +511,45 @@ fn local_server_of(saved: &backend::Servers, found: &[backend::Found]) -> Option
         .map(|f| f.server.url.clone())
 }
 
-/// Whether a session may be told of the local rung: the human lets
-/// automation pick a local model, and a server answers. Warriv and the
-/// ordinary sessions are told by the one rule, or a session would file
-/// `Model: local` quests the human never opened the rung for.
-pub(crate) fn local_rung_open() -> (bool, bool) {
-    let automation = crate::local_llm::automation();
-    (automation, automation && local_server().1)
+/// What the local rung runs on when a quest is put there by automation,
+/// or why the rung is closed to it: the human has not left local models to
+/// automation, no server answers, no model there will do, or the runs in
+/// `quests`, the project's done ones and then its log's, went badly.
+/// Warriv and the ordinary sessions are told of the rung by this one rule.
+/// Reads only what is kept in memory, never the network.
+pub(crate) fn local_rung(quests: &[Task]) -> Result<Choice, escalate::Struggle> {
+    use escalate::Struggle::{Closed, NoServer};
+    if !crate::local_llm::automation() {
+        return Err(Closed("local models are off for automatic work".into()));
+    }
+    if !local_server().1 {
+        return Err(NoServer);
+    }
+    let saved = crate::local_llm::servers().unwrap_or_default();
+    let rung = auto_choice(&saved, &crate::local_llm::found())
+        .ok_or_else(|| "no local model calls tools and fits the graphics card".to_string())
+        .and_then(|c| match escalate::doing_badly(quests, &ran_as(&c)) {
+            Some(why) => Err(why),
+            None => Ok(c),
+        });
+    rung.map_err(|why| {
+        eprintln!("horadric: the local rung is closed to automatic choice: {why}");
+        Closed(why)
+    })
+}
+
+/// What a quest's `Outcome:` line calls a run on `choice`.
+pub(crate) fn ran_as(choice: &Choice) -> String {
+    let model = horadric_core::local_llm::shown_name(&choice.model);
+    backend::label(&choice.backend(), Some(&model))
+}
+
+/// The project's quests with their runs, oldest first: the done file's,
+/// then the log's.
+fn past_quests(main: &Path) -> Vec<Task> {
+    let mut quests = file::read_done(main);
+    quests.extend(tasks::parse(&file::read(main)));
+    quests
 }
 
 /// Lifts the local quest `title` on `line` in `dir` to haiku for `why`,
@@ -1204,11 +1273,10 @@ pub(crate) trait Runner: Host {
             }
         } else if !special && !local {
             let main = folder_key(&cwd.to_string_lossy());
-            system.push(tasks::log_prompt(
-                &horadric_command(),
-                file::rel(Path::new(&main)),
-                local_rung_open().1,
-            ));
+            let main = Path::new(&main);
+            // The past is read only where there is a rung to judge by it.
+            let rung = crate::local_llm::automation() && local_rung(&past_quests(main)).is_ok();
+            system.push(tasks::log_prompt(&horadric_command(), file::rel(main), rung));
         }
         match &own_tree {
             Some(w) => system.push(worktree::system_prompt(w)),
@@ -1285,9 +1353,24 @@ pub(crate) trait Runner: Host {
         // the same, by the session's own flag.
         let mut unwritten = false;
         if task.model() == Some(tasks::LOCAL) {
-            let (choice, up) = local_choice();
+            let rung = match escalate::asked_local(&task.notes) {
+                true => local_choice(),
+                false => local_rung(&past_quests(&dir)),
+            };
             let repository = crate::worktree::main_tree(&dir).is_some();
-            match escalate::local_start(up, repository, 0) {
+            let start = match &rung {
+                Ok(_) => escalate::local_start(true, repository, 0),
+                Err(why) => escalate::LocalStart::Lift(why.clone()),
+            };
+            match start {
+                // Lifted in the log alone: it is a quest of Claude's from
+                // the next look on, which the limit then holds.
+                escalate::LocalStart::Lift(why @ escalate::Struggle::Closed(_)) if only_local => {
+                    lift_local(&dir, line, title, &why);
+                    return Err("the local rung is closed to it, and a usage limit holds the \
+                                quests on Claude"
+                        .into());
+                }
                 // The server answered when the runner looked and went
                 // away since. The quest stays open and local.
                 escalate::LocalStart::Lift(_) if only_local => {
@@ -1298,7 +1381,7 @@ pub(crate) trait Runner: Host {
                 escalate::LocalStart::Lift(why) => {
                     unwritten = !lift_local(&dir, line, title, &why);
                 }
-                _ => local = choice,
+                _ => local = rung.ok(),
             }
         } else if only_local {
             return Err("it is no local quest, and a usage limit holds the quests on Claude".into());
@@ -3559,6 +3642,57 @@ mod tests {
             ..backend::Servers::default()
         };
         assert_eq!(local_server_of(&chosen, &up).as_deref(), Some("http://c:8080"));
+    }
+
+    #[test]
+    fn automatic_work_gets_a_model_that_fits_and_calls_tools_or_none() {
+        use horadric_core::local_llm::{Model, TOO_LARGE};
+        const ON: &str = "http://a:11434";
+        let slow = format!("31.3B, {TOO_LARGE}");
+        let up = |models: &[(&str, &str)]| {
+            [backend::Found {
+                server: backend::Server {
+                    url: ON.into(),
+                    kind: backend::Kind::guess(ON),
+                    added_by_hand: false,
+                },
+                models: (models.iter())
+                    .map(|(name, detail)| Model {
+                        name: name.to_string(),
+                        detail: detail.to_string(),
+                        embedding: false,
+                    })
+                    .collect(),
+                contexts: Vec::new(),
+                answered_at: 1,
+            }]
+        };
+        let default = |model: &str| backend::Servers {
+            default: Some(Choice {
+                server: ON.into(),
+                model: model.into(),
+            }),
+            ..backend::Servers::default()
+        };
+        let picks = |saved: &backend::Servers, models: &[(&str, &str)]| {
+            auto_choice(saved, &up(models)).map(|c| c.model)
+        };
+        let all = [
+            ("small", "1.7B"),
+            ("mid", "8.0B"),
+            ("plain", "9.0B, no tools"),
+            ("big", slow.as_str()),
+        ];
+        let none = backend::Servers::default();
+        assert_eq!(picks(&none, &all).as_deref(), Some("mid"));
+        // The human's default where it will do, else not.
+        assert_eq!(picks(&default("small"), &all).as_deref(), Some("small"));
+        assert_eq!(picks(&default("big"), &all).as_deref(), Some("mid"));
+        assert_eq!(picks(&default("plain"), &all).as_deref(), Some("mid"));
+        assert_eq!(picks(&default("big"), &all[2..]), None);
+        assert_eq!(picks(&none, &all[2..]), None);
+        // The default's server is off.
+        assert_eq!(auto_choice(&default("mid"), &[]), None);
     }
 
     #[test]

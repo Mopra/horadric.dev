@@ -131,6 +131,9 @@ pub enum Struggle {
     /// A local quest never ran: its turn on the model server did not
     /// come in [`LOCAL_WAIT`] seconds.
     Waited,
+    /// A quest put on the local rung by Warriv never ran there: the rung
+    /// is closed to automatic choice, for this.
+    Closed(String),
 }
 
 impl Struggle {
@@ -148,6 +151,7 @@ impl Struggle {
                 "waited {} minutes for its turn on the model server",
                 LOCAL_WAIT / 60
             ),
+            Struggle::Closed(why) => tasks::one_line(why),
         }
     }
 }
@@ -209,6 +213,84 @@ pub fn local_start(server_up: bool, repository: bool, running: usize) -> LocalSt
     } else {
         LocalStart::Run
     }
+}
+
+/// Whether the quest's local rung was written as a plain `Model: local`
+/// line, the human's way, and not chosen by Warriv. Such a quest runs
+/// locally whatever the record says and whether or not local models are
+/// left to automation.
+pub fn asked_local(notes: &[String]) -> bool {
+    notes.iter().find_map(|n| tasks::model_line(n)) == Some(tasks::LOCAL)
+}
+
+/// How many of the project's newest runs, on any model, the local ones
+/// are judged among. The window moves with the runs on Claude too, so bad
+/// local runs fall out of it and a closed rung opens again by itself.
+pub const JUDGED_AMONG: usize = 20;
+
+/// The fewest local runs worth judging a model by.
+pub const JUDGED_LEAST: usize = 5;
+
+/// The titles of the runs that went wrong Warriv is told of, at most.
+const TROUBLES_TOLD: usize = 5;
+
+/// The recent runs on `ran`, a local model as [`crate::backend::label`]
+/// writes it, each with its quest's title. Another model's runs say
+/// nothing of this one, so picking another starts a clean record. A
+/// conflict is left out: it is the log's timing and not the model's work.
+fn recent_local<'a>(quests: &'a [Task], ran: &str) -> Vec<(&'a str, Run)> {
+    let runs: Vec<(&str, Run)> = quests
+        .iter()
+        .flat_map(|t| t.notes.iter().filter_map(|n| Some((t.title.as_str(), Run::read(n)?))))
+        .filter(|(_, r)| counted(rung(&r.model)))
+        .collect();
+    let from = runs.len().saturating_sub(JUDGED_AMONG);
+    runs.into_iter()
+        .skip(from)
+        .filter(|(_, r)| r.model.eq_ignore_ascii_case(ran) && r.ending != Ending::Conflict)
+        .collect()
+}
+
+/// Why the local rung is closed to automatic choice: of at least
+/// [`JUDGED_LEAST`] recent runs on `ran`, under half did what they were
+/// for. None while it stays open. `quests` as [`summary`] takes them.
+pub fn doing_badly(quests: &[Task], ran: &str) -> Option<String> {
+    let runs = recent_local(quests, ran);
+    let good = runs.iter().filter(|(_, r)| r.ending.good()).count();
+    (runs.len() >= JUDGED_LEAST && good * 2 < runs.len())
+        .then(|| format!("only {good} of the last {} runs on {ran} went well", runs.len()))
+}
+
+/// What Warriv is told of the recent runs on `ran` that went wrong, by
+/// title, so it sees which kind of work keeps failing there. The counts
+/// are [`summary`]'s to tell.
+pub fn local_troubles(quests: &[Task], ran: &str) -> Option<String> {
+    let bad: Vec<String> = recent_local(quests, ran)
+        .iter()
+        .rev()
+        .filter(|(_, r)| !r.ending.good())
+        .take(TROUBLES_TOLD)
+        .map(|(title, r)| format!("\"{}\" ({})", tasks::one_line(title), r.ending.word()))
+        .collect();
+    (!bad.is_empty()).then(|| {
+        format!(
+            "Its runs that went wrong lately: {}. Keep work of those kinds on Claude.",
+            bad.join(", ")
+        )
+    })
+}
+
+/// A model's size in billions of parameters, from a detail such as
+/// "9.7B, no tools". None where the server does not say.
+pub fn billions(detail: &str) -> Option<f64> {
+    let size = detail.split(',').next()?.trim();
+    let scale = match size.chars().last()?.to_ascii_uppercase() {
+        'B' => 1.0,
+        'M' => 0.001,
+        _ => return None,
+    };
+    let number = size[..size.len() - 1].trim().parse::<f64>().ok()?;
+    Some(number * scale)
 }
 
 /// The line that moves `task` from `from` one tier up after `why`: None
@@ -490,12 +572,14 @@ pub fn changes(old: &[Task], new: &[Task], lands: bool) -> Vec<(String, Change)>
 /// What Warriv is told of how quests went lately, by the model they ran
 /// on: how many runs, how many did what they were for, the median time
 /// and tokens. `quests` oldest first, the done file's then the log's.
-/// None before any run was written.
-pub fn summary(quests: &[Task]) -> Option<String> {
+/// None before any run was written. The local runs are told of only where
+/// `local` says the rung is open: a row for it reads as a rung to pick.
+pub fn summary(quests: &[Task], local: bool) -> Option<String> {
     let runs: Vec<Run> = quests
         .iter()
         .flat_map(|t| t.notes.iter().filter_map(|n| Run::read(n)))
         .filter(|r| counted(rung(&r.model)))
+        .filter(|r| local || rung(&r.model) != tasks::LOCAL)
         .collect();
     let runs = &runs[runs.len().saturating_sub(RECENT)..];
     if runs.is_empty() {
@@ -906,7 +990,7 @@ mod tests {
 
     #[test]
     fn the_summary_counts_the_recent_runs_by_model() {
-        assert_eq!(summary(&parse("- [x] Q\n  Model: haiku\n")), None);
+        assert_eq!(summary(&parse("- [x] Q\n  Model: haiku\n"), true), None);
         let log = parse(
             "- [x] A\n  Outcome: haiku, 10m, blocked, 1.0M tokens\n  \
              Outcome: sonnet escalated, 30m, green, 3.0M tokens\n\
@@ -914,7 +998,7 @@ mod tests {
              - [x] C\n  Outcome: opus, 40m, red\n  Outcome: default, done\n",
         );
         assert_eq!(
-            summary(&log).unwrap(),
+            summary(&log, true).unwrap(),
             "How the last 5 quest runs went, by the model they ran on (good: landed green, \
              or approved where nothing lands):\n\
              - haiku: 2 runs, 50% good, median 6m, median 500k tokens\n\
@@ -931,10 +1015,10 @@ mod tests {
             "- [x] A\n  Outcome: other, 40m, green\n  Outcome: codex, 12m, blocked\n  \
              Outcome: localai-7b, 3m, green\n",
         );
-        assert_eq!(summary(&log), None);
+        assert_eq!(summary(&log, true), None);
         let log = parse("- [x] A\n  Outcome: other, 40m, green\n  Outcome: haiku, 5m, green\n");
         assert_eq!(
-            summary(&log).unwrap(),
+            summary(&log, true).unwrap(),
             "How the last 1 quest runs went, by the model they ran on (good: landed green, \
              or approved where nothing lands):\n\
              - haiku: 1 runs, 100% good, median 5m\n"
@@ -951,7 +1035,7 @@ mod tests {
              Outcome: haiku, 5m, green\n  Outcome: claude-opus-5-5, 60m, red\n",
         );
         assert_eq!(
-            summary(&log).unwrap(),
+            summary(&log, true).unwrap(),
             "How the last 7 quest runs went, by the model they ran on (good: landed green, \
              or approved where nothing lands):\n\
              - local: 3 runs, 66% good, median 12m\n\
@@ -962,6 +1046,87 @@ mod tests {
         );
         // A model that only starts with the word is its own.
         assert_eq!(rung("localai-7b"), "localai-7b");
+    }
+
+    #[test]
+    fn a_closed_rung_leaves_no_trace_of_local_runs_in_the_summary() {
+        let log = parse("- [x] A\n  Outcome: local:m, 9m, green\n  Outcome: haiku, 5m, green\n");
+        assert!(summary(&log, true).unwrap().contains("- local: 1 runs"));
+        let closed = summary(&log, false).unwrap();
+        assert!(!closed.contains("local"), "{closed}");
+        assert!(closed.contains("last 1 quest runs"), "{closed}");
+        assert_eq!(summary(&parse("- [x] A\n  Outcome: local:m, green\n"), false), None);
+    }
+
+    /// A log with one quest a run, each ending on `model` as said.
+    fn ran(runs: &[(&str, &str)]) -> String {
+        (runs.iter().enumerate())
+            .map(|(i, (model, end))| format!("- [x] Q{i}\n  Outcome: {model}, {end}\n"))
+            .collect()
+    }
+
+    #[test]
+    fn five_recent_local_runs_with_under_half_good_close_the_rung() {
+        let m = "local:gemma4:8b";
+        let judged = |runs: &[(&str, &str)]| doing_badly(&parse(&ran(runs)), m);
+        let (good, bad) = ((m, "green"), (m, "blocked"));
+        assert_eq!(judged(&[bad; 4]), None);
+        assert_eq!(
+            judged(&[good, good, bad, bad, bad]).as_deref(),
+            Some("only 2 of the last 5 runs on local:gemma4:8b went well")
+        );
+        assert_eq!(judged(&[good, good, good, bad, bad, bad]), None);
+        // A conflict says nothing of the model.
+        assert_eq!(judged(&[bad, bad, bad, bad, (m, "conflict")]), None);
+        // Neither do Claude's runs, nor another local model's.
+        assert_eq!(judged(&[("haiku", "blocked"); 6]), None);
+        assert_eq!(judged(&[("local:other", "blocked"); 6]), None);
+    }
+
+    #[test]
+    fn a_closed_rung_opens_again_as_other_runs_push_the_bad_ones_out() {
+        let m = "local:gemma4:8b";
+        let mut runs = vec![(m, "blocked"); 5];
+        runs.extend(vec![("sonnet", "green"); JUDGED_AMONG - 5]);
+        assert!(doing_badly(&parse(&ran(&runs)), m).is_some());
+        runs.push(("sonnet", "green"));
+        assert_eq!(doing_badly(&parse(&ran(&runs)), m), None);
+    }
+
+    #[test]
+    fn warriv_is_told_which_local_runs_went_wrong_the_newest_first() {
+        let m = "local:gemma4:8b";
+        let log = parse(&ran(&[(m, "blocked"), (m, "green"), ("haiku", "red"), (m, "red")]));
+        assert_eq!(
+            local_troubles(&log, m).as_deref(),
+            Some(
+                "Its runs that went wrong lately: \"Q3\" (red), \"Q0\" (blocked). Keep work \
+                 of those kinds on Claude."
+            )
+        );
+        assert_eq!(local_troubles(&parse(&ran(&[(m, "green")])), m), None);
+        let many = local_troubles(&parse(&ran(&[(m, "red"); 9])), m).unwrap();
+        assert_eq!(many.matches("(red)").count(), TROUBLES_TOLD);
+    }
+
+    #[test]
+    fn a_plain_local_line_is_the_humans_and_warrivs_is_not() {
+        assert!(asked_local(&notes("Model: local")));
+        assert!(asked_local(&notes("Warriv: Model: haiku\nModel: Local")));
+        assert!(!asked_local(&notes("Warriv: Model: local")));
+        assert!(!asked_local(&notes("Model: haiku\nWarriv: Model: local")));
+        // The lift says why the rung was closed.
+        let why = Struggle::Closed("only 1 of the last 5 runs on local:m went well".into());
+        let lifted = lift_local("- [ ] Q\n  Warriv: Model: local\n", 0, "Q", &why).unwrap();
+        assert!(lifted.contains("Escalated: haiku, from local: only 1 of the last 5 runs"));
+    }
+
+    #[test]
+    fn a_models_size_is_read_from_its_detail() {
+        assert_eq!(billions("9.7B, no tools"), Some(9.7));
+        assert_eq!(billions("500M"), Some(0.5));
+        assert_eq!(billions("vision"), None);
+        assert_eq!(billions(""), None);
     }
 
     #[test]
@@ -979,7 +1144,7 @@ mod tests {
         for _ in 0..RECENT {
             text.push_str("- [x] New\n  Outcome: haiku, green\n");
         }
-        let s = summary(&parse(&text)).unwrap();
+        let s = summary(&parse(&text), true).unwrap();
         assert!(s.contains(&format!("- haiku: {RECENT} runs, 100% good")));
         assert!(!s.contains("opus"));
     }

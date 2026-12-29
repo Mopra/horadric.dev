@@ -766,16 +766,18 @@ pub(crate) trait Warriv: Host {
             .unwrap_or_else(|| PathBuf::from(&key));
         let mut quests = file::read_done(&main);
         quests.extend(tasks::parse(&file::read(&main)));
-        if let Some(runs) = escalate::summary(&quests) {
+        // Asked at every start, so Warriv stops assigning the rung the
+        // wake after the human closes it, the server goes away or its
+        // runs go badly.
+        let open = super::runner::local_rung(&quests).ok();
+        let open = open.map(|c| super::runner::ran_as(&c));
+        if let Some(runs) = escalate::summary(&quests, open.is_some()) {
             prompt.push_str("\n\n");
             prompt.push_str(&runs);
         }
-        // Asked at every start, so Warriv stops assigning the rung the
-        // wake after the human closes it or the server goes away.
-        let (automation, up) = super::runner::local_rung_open();
-        if let Some(rung) = warriv::local_rung(automation, up) {
+        if let Some(rung) = warriv::local_rung(open.as_deref(), &quests) {
             prompt.push_str("\n\n");
-            prompt.push_str(rung);
+            prompt.push_str(&rung);
         }
         prompt.push_str("\n\n");
         prompt.push_str(&memory_prompt(cwd));
