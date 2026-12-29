@@ -173,6 +173,46 @@ pub fn moved_line(to: &Backend, label: &str) -> String {
     }
 }
 
+/// Why opening something from a History menu may send a conversation
+/// held on a model server to Anthropic, which the human is asked about
+/// first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Leaves {
+    /// Which conversations were held on a model server cannot be read,
+    /// with why, so this one may have been.
+    Unknown(String),
+    /// Claude Code's own list of the folder's conversations, some held
+    /// on a model server, opens on Claude.
+    Picker,
+}
+
+impl Leaves {
+    /// The question: its title, its text, and the button that goes on.
+    pub fn words(&self) -> (&'static str, String, &'static str) {
+        match self {
+            Leaves::Unknown(why) => (
+                "Resume this conversation on Claude?",
+                format!(
+                    "Horadric cannot tell whether this conversation was held on a local model: \
+                     {why}. If it was, nothing of it has left your network so far. Resuming it \
+                     on Claude sends all of it to Anthropic: every message, and every file and \
+                     command output in it."
+                ),
+                "Resume on Claude",
+            ),
+            Leaves::Picker => (
+                "Open the list on Claude?",
+                "This folder has conversations that were held on a local model, and nothing of \
+                 them has left your network. Claude Code's own list shows them too, and one \
+                 opened from it runs on Claude, which sends all of it to Anthropic. To carry \
+                 one on where it was held, pick it in the History menu."
+                    .to_string(),
+                "Open the list",
+            ),
+        }
+    }
+}
+
 /// The mark that says a model server answers, beside a model's name.
 pub const LOCAL_MARK: &str = "local";
 
@@ -189,6 +229,16 @@ pub fn shown(backend: &Backend, model: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_history_pick_that_may_leave_says_where_it_goes() {
+        let (title, text, go) = Leaves::Unknown("the list is cut short".into()).words();
+        assert!(title.contains("Claude") && go.contains("Claude"));
+        assert!(text.contains("the list is cut short") && text.contains("Anthropic"));
+        let (_, text, go) = Leaves::Picker.words();
+        assert!(text.contains("Anthropic") && text.contains("History"));
+        assert_eq!(go, "Open the list");
+    }
     use crate::backend::Server;
     use crate::local_llm::Model;
 

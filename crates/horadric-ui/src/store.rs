@@ -152,61 +152,198 @@ pub fn write_session_settings(
     Some(path)
 }
 
+/// A conversation held on a model server.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Talk {
+    pub conversation: String,
+    pub backend: Backend,
+    /// The model it ran on last, as the human picked it. None where it
+    /// was never told, and then the server's default stands in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// What the file held before a conversation's model was kept with it.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum KeptTalk {
+    Now(Talk),
+    Before((String, Backend)),
+}
+
+/// What a past conversation was held on, as far as [`Talks`] can tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Held {
+    /// Not listed, so one of Claude's.
+    Claude,
+    Local {
+        backend: Backend,
+        model: Option<String>,
+    },
+    /// The list did not read, with why. The conversation may have been
+    /// kept off Anthropic on purpose, so nobody takes it for Claude's
+    /// without asking the human.
+    Unknown(String),
+}
+
 /// The conversations held on a model server, each with its backend,
 /// oldest first. Kept beside the state because a conversation outlives
 /// its tile: History reopens one long after the session that held it was
 /// closed, and it must come back on the server it was held on.
-pub type Talks = Vec<(String, horadric_core::backend::Backend)>;
+///
+/// None is ever dropped for age: one that fell off the list would come
+/// back on Claude without a word, and an entry is a line of text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Talks {
+    list: Vec<Talk>,
+    /// Why the file did not read, while it does not. What is noted
+    /// meanwhile is held here and written once the file reads again.
+    unread: Option<String>,
+}
 
-/// How many conversations [`Talks`] keeps before the oldest go.
-const TALKS_KEPT: usize = 2000;
+impl Talks {
+    /// What a file holds. A file that is there and does not parse is an
+    /// error, never an empty list.
+    pub fn parse(body: &[u8]) -> Result<Vec<Talk>, String> {
+        let kept: Vec<KeptTalk> = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        Ok(kept
+            .into_iter()
+            .map(|k| match k {
+                KeptTalk::Now(t) => t,
+                KeptTalk::Before((conversation, backend)) => Talk {
+                    conversation,
+                    backend,
+                    model: None,
+                },
+            })
+            .collect())
+    }
+
+    /// A list whose file did not read, for `why`.
+    pub fn unread(why: String) -> Talks {
+        Talks {
+            list: Vec::new(),
+            unread: Some(why),
+        }
+    }
+
+    /// Notes that `conversation` is held on `backend`, on `model` where
+    /// that is known. True when the list changed. One of Claude's is
+    /// never listed, since that is what a conversation not listed is.
+    pub fn note(&mut self, conversation: &str, backend: &Backend, model: Option<&str>) -> bool {
+        if backend.is_claude() {
+            return false;
+        }
+        let known = self.list.iter().find(|t| t.conversation == conversation);
+        // A start that names no model says nothing against the one kept.
+        let model = model
+            .map(str::to_string)
+            .or_else(|| known.filter(|t| t.backend == *backend)?.model.clone());
+        if known.is_some_and(|t| t.backend == *backend && t.model == model) {
+            return false;
+        }
+        self.list.retain(|t| t.conversation != conversation);
+        self.list.push(Talk {
+            conversation: conversation.to_string(),
+            backend: backend.clone(),
+            model,
+        });
+        true
+    }
+
+    /// Takes `conversation` off the list, as when it moved to Claude.
+    /// True when it was on it.
+    pub fn forget(&mut self, conversation: &str) -> bool {
+        let before = self.list.len();
+        self.list.retain(|t| t.conversation != conversation);
+        self.list.len() != before
+    }
+
+    /// What `conversation` was held on.
+    pub fn held(&self, conversation: &str) -> Held {
+        let listed = self.list.iter().find(|t| t.conversation == conversation);
+        match (listed, &self.unread) {
+            (Some(t), _) => Held::Local {
+                backend: t.backend.clone(),
+                model: t.model.clone(),
+            },
+            (None, Some(why)) => Held::Unknown(why.clone()),
+            (None, None) => Held::Claude,
+        }
+    }
+
+    /// Whether any of `conversations` was held on a model server, or may
+    /// have been for all the list can tell.
+    pub fn any_local<'a>(&self, conversations: impl IntoIterator<Item = &'a str>) -> bool {
+        self.unread.is_some()
+            || (conversations.into_iter()).any(|c| self.list.iter().any(|t| t.conversation == c))
+    }
+
+    /// The list once its file reads again as `disk`: what the file
+    /// holds, with what was noted meanwhile on top.
+    fn mended(&self, disk: Vec<Talk>) -> Talks {
+        let mut whole = Talks {
+            list: disk,
+            unread: None,
+        };
+        for t in &self.list {
+            whole.note(&t.conversation, &t.backend, t.model.as_deref());
+        }
+        whole
+    }
+}
+
+use horadric_core::backend::Backend;
 
 const TALKS_FILE: &str = "local-conversations.json";
 
-/// A query: the conversations kept, none when the file is not there.
-pub fn local_talks() -> Talks {
-    dir()
-        .and_then(|d| fs::read(d.join(TALKS_FILE)).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+/// What the file holds, none when it is not there, or why it is not read.
+fn read_talks(dir: &Path) -> Result<Vec<Talk>, String> {
+    match fs::read(dir.join(TALKS_FILE)) {
+        Ok(body) => Talks::parse(&body).map_err(|e| format!("{TALKS_FILE} does not read: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{TALKS_FILE} cannot be read: {e}")),
+    }
 }
 
-/// A command: writes the conversations kept.
-pub fn save_local_talks(talks: &Talks) {
+/// A query: the conversations kept, none when the file is not there. A
+/// file that is there and does not read gives a list that says so.
+pub fn local_talks() -> Talks {
+    let Some(dir) = dir() else {
+        return Talks::default();
+    };
+    match read_talks(&dir) {
+        Ok(list) => Talks { list, unread: None },
+        Err(why) => {
+            eprintln!("horadric: which conversations are local is not known: {why}");
+            Talks::unread(why)
+        }
+    }
+}
+
+/// A command: writes the conversations kept, through a file beside and a
+/// rename, so a crash mid write leaves the list as it was. A file that
+/// did not read is never written over: it is read again first, and left
+/// alone while it still does not read.
+pub fn save_local_talks(talks: &mut Talks) {
     let Some(dir) = dir() else {
         return;
     };
-    let body = serde_json::to_vec(talks).unwrap_or_default();
-    if let Err(e) = fs::write(dir.join(TALKS_FILE), body) {
+    if talks.unread.is_some() {
+        match read_talks(&dir) {
+            Ok(disk) => *talks = talks.mended(disk),
+            Err(_) => return,
+        }
+    }
+    let tmp = dir.join(format!("{TALKS_FILE}.{}.tmp", std::process::id()));
+    let written = serde_json::to_vec(&talks.list)
+        .map_err(std::io::Error::other)
+        .and_then(|body| fs::write(&tmp, body))
+        .and_then(|()| fs::rename(&tmp, dir.join(TALKS_FILE)));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
         eprintln!("horadric: cannot keep which conversations are local: {e}");
     }
-}
-
-/// Notes that `conversation` is held on `backend`. True when the list
-/// changed. One of Claude's is never listed, since that is what an
-/// unknown conversation is taken for anyway.
-pub fn note_talk(
-    talks: &mut Talks,
-    conversation: &str,
-    backend: &horadric_core::backend::Backend,
-) -> bool {
-    if backend.is_claude() || talks.iter().any(|(c, b)| c == conversation && b == backend) {
-        return false;
-    }
-    talks.retain(|(c, _)| c != conversation);
-    talks.push((conversation.to_string(), backend.clone()));
-    let over = talks.len().saturating_sub(TALKS_KEPT);
-    talks.drain(..over);
-    true
-}
-
-/// What `conversation` was held on, Claude when it is not listed.
-pub fn talk_backend(talks: &Talks, conversation: &str) -> horadric_core::backend::Backend {
-    talks
-        .iter()
-        .find(|(c, _)| c == conversation)
-        .map(|(_, b)| b.clone())
-        .unwrap_or_default()
 }
 
 /// Writes the MCP config Horadric hands each `claude` it starts with
@@ -377,30 +514,91 @@ pub fn trim_journal(now: u64) {
 mod tests {
     use super::*;
 
+    fn on(server: &str) -> Backend {
+        Backend::Local {
+            server: server.into(),
+        }
+    }
+
     #[test]
     fn a_local_conversation_is_remembered_with_its_server() {
-        use horadric_core::backend::Backend;
-        let on = |server: &str| Backend::Local {
-            server: server.into(),
+        let mut talks = Talks::default();
+        assert!(!talks.note("a", &Backend::Claude, None));
+        assert!(talks.note("a", &on("http://localhost:11434"), None));
+        assert!(!talks.note("a", &on("http://localhost:11434"), None));
+        assert!(talks.note("b", &on("http://gpu-box:8000"), None));
+        let held = |t: &Talks, c: &str| match t.held(c) {
+            Held::Local { backend, .. } => backend,
+            Held::Claude => Backend::Claude,
+            Held::Unknown(why) => panic!("{why}"),
         };
-        let mut talks = Talks::new();
-        assert!(!note_talk(&mut talks, "a", &Backend::Claude));
-        assert!(note_talk(&mut talks, "a", &on("http://localhost:11434")));
-        assert!(!note_talk(&mut talks, "a", &on("http://localhost:11434")));
-        assert!(note_talk(&mut talks, "b", &on("http://gpu-box:8000")));
-        assert_eq!(talk_backend(&talks, "a"), on("http://localhost:11434"));
-        assert_eq!(talk_backend(&talks, "never seen"), Backend::Claude);
+        assert_eq!(held(&talks, "a"), on("http://localhost:11434"));
+        assert_eq!(talks.held("never seen"), Held::Claude);
         // Moved to another server, it is listed once, as the newest.
-        assert!(note_talk(&mut talks, "a", &on("http://gpu-box:8000")));
-        assert_eq!(talks.len(), 2);
-        assert_eq!(talks[1].0, "a");
-        for i in 0..TALKS_KEPT {
-            note_talk(&mut talks, &format!("c{i}"), &on("http://gpu-box:8000"));
+        assert!(talks.note("a", &on("http://gpu-box:8000"), None));
+        assert_eq!(talks.list.len(), 2);
+        assert_eq!(talks.list[1].conversation, "a");
+        // None goes for age: it would come back on Claude.
+        for i in 0..3000 {
+            talks.note(&format!("c{i}"), &on("http://gpu-box:8000"), None);
         }
-        assert_eq!(talks.len(), TALKS_KEPT);
-        assert_eq!(talk_backend(&talks, "b"), Backend::Claude);
-        let read: Talks = serde_json::from_slice(&serde_json::to_vec(&talks).unwrap()).unwrap();
-        assert_eq!(read, talks);
+        assert_eq!(held(&talks, "b"), on("http://gpu-box:8000"));
+        assert!(talks.forget("b"));
+        assert!(!talks.forget("b"));
+        assert_eq!(talks.held("b"), Held::Claude);
+    }
+
+    #[test]
+    fn a_local_conversation_keeps_its_model() {
+        let server = on("http://localhost:11434");
+        let mut talks = Talks::default();
+        assert!(talks.note("a", &server, Some("qwen3-coder:30b")));
+        // A start that names none says nothing against the one kept.
+        assert!(!talks.note("a", &server, None));
+        assert!(!talks.note("a", &server, Some("qwen3-coder:30b")));
+        assert!(talks.note("a", &server, Some("gemma3:27b")));
+        assert_eq!(
+            talks.held("a"),
+            Held::Local {
+                backend: server.clone(),
+                model: Some("gemma3:27b".into()),
+            }
+        );
+        // On another server the old model's name means nothing.
+        assert!(talks.note("a", &on("http://gpu-box:8000"), None));
+        assert!(matches!(talks.held("a"), Held::Local { model: None, .. }));
+        // It reads back as written, and so does a file from before the
+        // model was kept.
+        let body = serde_json::to_vec(&talks.list).unwrap();
+        assert_eq!(Talks::parse(&body).unwrap(), talks.list);
+        let before = br#"[["x",{"local":{"server":"http://localhost:11434"}}]]"#;
+        let read = Talks::parse(before).unwrap();
+        assert_eq!(read[0].conversation, "x");
+        assert_eq!(read[0].backend, server);
+        assert_eq!(read[0].model, None);
+    }
+
+    #[test]
+    fn a_list_that_does_not_read_is_unknown_and_never_empty() {
+        assert!(Talks::parse(b"[[\"x\"").is_err());
+        assert!(Talks::parse(b"").is_err());
+        assert_eq!(Talks::parse(b"[]").unwrap(), Vec::new());
+        let server = on("http://localhost:11434");
+        let mut talks = Talks::unread("it is cut short".into());
+        assert_eq!(talks.held("a"), Held::Unknown("it is cut short".into()));
+        assert!(talks.any_local(std::iter::empty()));
+        // What is noted meanwhile is known, and joins the file's own
+        // once that reads again.
+        assert!(talks.note("new", &server, Some("m")));
+        assert!(matches!(talks.held("new"), Held::Local { .. }));
+        let disk = Talks::parse(br#"[["old",{"local":{"server":"http://localhost:11434"}}]]"#);
+        let whole = talks.mended(disk.unwrap());
+        assert_eq!(whole.unread, None);
+        assert!(matches!(whole.held("old"), Held::Local { .. }));
+        assert!(matches!(whole.held("new"), Held::Local { .. }));
+        assert_eq!(whole.held("a"), Held::Claude);
+        assert!(whole.any_local(["zz", "old"]));
+        assert!(!whole.any_local(["zz"]));
     }
 
     #[test]

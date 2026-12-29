@@ -3432,6 +3432,11 @@ fn project_menu(key: &str) {
         )));
     }
     let picked = menu::popup(&items);
+    if let (Some(pick), Some(dir)) = (picked.and_then(|i| history::pick(i, PAST)), &dir) {
+        if !confirm_reopen(dir, &past, pick) {
+            return;
+        }
+    }
     match (picked, &dir) {
         (Some(SSH_FIND), Some(_)) => return ssh_to(key, &hosts, &devices),
         (Some(QUESTS), _) => return push(Input::QuestLog(questlog::Ask::Open(key.into()))),
@@ -3533,6 +3538,34 @@ fn project_menu(key: &str) {
         }
         _ => {}
     });
+}
+
+/// Asks, where a History pick may send a conversation held on a model
+/// server to Anthropic, whether it may. True where there is nothing to
+/// ask or the human said yes. Outside the app's borrow, as every dialog.
+fn confirm_reopen(dir: &Path, past: &[Past], pick: history::Pick) -> bool {
+    // The menu's own list leaves out what tiles hold and stops at its
+    // length. The picker does neither.
+    let folder: Vec<String> = match pick {
+        history::Pick::All => transcript::history(&dir.to_string_lossy(), &[], usize::MAX)
+            .into_iter()
+            .map(|p| p.id)
+            .collect(),
+        history::Pick::Past(_) => Vec::new(),
+    };
+    let asked = with_app(|app| app.reopen_question(past, &folder, pick)).flatten();
+    let Some(leaves) = asked else {
+        return true;
+    };
+    let (title, text, go) = leaves.words();
+    ask(&Dialog {
+        tone: Tone::Warning,
+        title,
+        text: &text,
+        buttons: &["Cancel", go],
+        default: 0,
+        check: None,
+    }) == Some(1)
 }
 
 /// Asks which of the project's hosts and devices to open a terminal on,
@@ -4259,7 +4292,7 @@ fn recent_menu(dir: PathBuf) {
             &dir.to_string_lossy(),
         )))),
         Some(i) => {
-            if let Some(pick) = history::pick(i, PAST) {
+            if let Some(pick) = history::pick(i, PAST).filter(|p| confirm_reopen(&dir, &past, *p)) {
                 with_app(|app| app.reopen(&dir, &past, pick));
             }
         }
@@ -5982,11 +6015,13 @@ impl App {
             return;
         }
         let args = Agent::Claude.resume_args(past.map(|p| p.id.as_str()));
-        // Back on what it was held on. Claude Code's own picker lists the
-        // folder's conversations whatever they ran on, so that is Claude.
-        let backend = past
-            .map(|p| store::talk_backend(&self.local_talks, &p.id))
-            .unwrap_or_default();
+        // Back on what it was held on, and on its own model there. Claude
+        // Code's own picker lists the folder's conversations whatever they
+        // ran on, so that is Claude.
+        let (backend, args) = match past {
+            Some(p) => self.held_on(&p.id, &args),
+            None => (Backend::Claude, args),
+        };
         let started = self.start_on(
             None,
             dir.to_path_buf(),
@@ -9847,19 +9882,60 @@ impl App {
         args: &[String],
         show: bool,
     ) -> Result<String, String> {
-        // A tile carried on keeps its own backend. A conversation in a new
-        // tile, from History, comes back on what it was held on.
-        let backend = (resume.as_deref())
-            .map(|c| store::talk_backend(&self.local_talks, c))
-            .unwrap_or_default();
+        // A tile carried on keeps its own backend and model. A
+        // conversation in a new tile, from History, comes back on what it
+        // was held on.
+        let (backend, args) = match (&id, resume.as_deref()) {
+            (None, Some(c)) => self.held_on(c, args),
+            _ => (Backend::Claude, args.to_vec()),
+        };
         self.start_session(SessionSpec {
             id,
             resume,
-            args: args.to_vec(),
+            args,
             show,
             backend,
             ..SessionSpec::new(dir, true)
         })
+    }
+
+    /// What a new tile for the past `conversation` runs on, with `args`
+    /// naming the model it had there. Claude for one not listed, and for
+    /// one the list cannot tell of: [`confirm_reopen`] asked before that.
+    fn held_on(&self, conversation: &str, args: &[String]) -> (Backend, Vec<String>) {
+        match self.local_talks.held(conversation) {
+            store::Held::Local { backend, model } => {
+                let args = match model {
+                    Some(m) => horadric_core::usage::with_pick(args, &m),
+                    None => args.to_vec(),
+                };
+                (backend, args)
+            }
+            store::Held::Claude | store::Held::Unknown(_) => (Backend::Claude, args.to_vec()),
+        }
+    }
+
+    /// What to ask before `pick` of a History menu is opened: whether a
+    /// conversation that may have been held on a model server goes to
+    /// Anthropic. None where nothing leaves that was not there already.
+    /// `folder` is every conversation of the folder, which Claude Code's
+    /// own picker lists.
+    fn reopen_question(
+        &self,
+        past: &[Past],
+        folder: &[String],
+        pick: history::Pick,
+    ) -> Option<horadric_core::folio::models::Leaves> {
+        use horadric_core::folio::models::Leaves;
+        match pick {
+            history::Pick::Past(i) => match self.local_talks.held(&past.get(i)?.id) {
+                store::Held::Unknown(why) => Some(Leaves::Unknown(why)),
+                _ => None,
+            },
+            history::Pick::All => (self.local_talks)
+                .any_local(folder.iter().map(String::as_str))
+                .then_some(Leaves::Picker),
+        }
     }
 
     /// Starts a Claude session as `spec` says, a Folio or a terminal, with
@@ -10384,10 +10460,8 @@ impl App {
         // History reopens a conversation where it was last held, and one
         // not listed is taken for Claude's.
         if let (true, Some(c)) = (m.to.is_claude(), conversation) {
-            let before = self.local_talks.len();
-            self.local_talks.retain(|(held, _)| *held != c);
-            if self.local_talks.len() != before {
-                store::save_local_talks(&self.local_talks);
+            if self.local_talks.forget(&c) {
+                store::save_local_talks(&mut self.local_talks);
             }
         }
         self.reconcile(true);
@@ -11013,11 +11087,13 @@ impl App {
             let mut noted = false;
             for s in now.sessions.iter().filter(|s| s.prompted) {
                 if let Some(c) = &s.claude_session_id {
-                    noted |= store::note_talk(&mut self.local_talks, c, &s.backend);
+                    let model = horadric_core::usage::model_of(&s.args)
+                        .map(horadric_core::local_llm::shown_name);
+                    noted |= self.local_talks.note(c, &s.backend, model.as_deref());
                 }
             }
             if noted {
-                store::save_local_talks(&self.local_talks);
+                store::save_local_talks(&mut self.local_talks);
             }
             store::save(&now);
             self.last_saved = Some(now);

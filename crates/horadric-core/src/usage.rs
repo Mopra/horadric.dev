@@ -834,6 +834,21 @@ impl Defaults {
     }
 }
 
+/// The model `args` name, the last where there are several, as the CLI
+/// reads them.
+pub fn model_of(args: &[String]) -> Option<&str> {
+    let mut named = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--model" {
+            named = it.next().map(String::as_str).or(named);
+        } else if let Some(m) = a.strip_prefix("--model=") {
+            named = Some(m);
+        }
+    }
+    named.map(str::trim).filter(|m| !m.is_empty())
+}
+
 /// `args` without a `--model`.
 pub fn without_model(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
@@ -928,6 +943,19 @@ mod tests {
         assert_eq!(s.limits.spend, None);
         let names: Vec<&str> = s.limits.named().iter().map(|(n, _)| *n).collect();
         assert_eq!(names, ["Session", "Week"]);
+    }
+
+    #[test]
+    fn the_model_arguments_name_is_the_last() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(model_of(&args(&["--verbose"])), None);
+        assert_eq!(model_of(&args(&["--model=opus"])), Some("opus"));
+        assert_eq!(
+            model_of(&args(&["--model", "opus", "--model=qwen3-coder:30b"])),
+            Some("qwen3-coder:30b")
+        );
+        assert_eq!(model_of(&args(&["--model=a", "--model"])), Some("a"));
+        assert_eq!(model_of(&args(&["--model= "])), None);
     }
 
     #[test]
