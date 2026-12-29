@@ -1894,4 +1894,397 @@ mod tests {
         println!("{answer:?} in {:?}", started.elapsed());
         assert!(answer.unwrap().is_ok());
     }
+
+    // Whole sessions: the `claude` on the path, started with what
+    // `launch_for` gives, against this PC's Ollama. The project they run
+    // in is named in `HORADRIC_E2E_PROJECT`, a throwaway repository whose
+    // `src/config.py` says `RETRY_LIMIT = 7`.
+
+    /// The longest one run may take, a cold load of the model included.
+    const LONGEST: Duration = Duration::from_secs(240);
+
+    /// Without the human's own hooks, plugins and MCP servers: their
+    /// hooks would report these runs to the installed app as sessions.
+    const ALONE: [&str; 3] = ["--setting-sources", "project,local", "--strict-mcp-config"];
+
+    const READ_TASK: &str = "Read the file src/config.py and tell me the value of RETRY_LIMIT. \
+        Answer with the number only.";
+    const RECALL: &str = "Which file did I ask you to read, and which value did you report? \
+        Answer in one line.";
+
+    /// What one `claude -p` run printed.
+    struct Turn {
+        events: Vec<Value>,
+        took: Duration,
+        errors: String,
+    }
+
+    impl Turn {
+        /// The last result: a run with a background agent prints two.
+        fn result(&self) -> Option<&Value> {
+            self.events.iter().rev().find(|e| e["type"] == "result")
+        }
+
+        /// A call that failed still says `subtype: success`, so the error
+        /// mark is what counts.
+        fn ok(&self) -> bool {
+            self.result()
+                .is_some_and(|r| r["subtype"] == "success" && r["is_error"] == false)
+        }
+
+        fn text(&self) -> String {
+            let said = self.result().and_then(|r| r["result"].as_str());
+            said.unwrap_or("").to_string()
+        }
+
+        fn session(&self) -> String {
+            let id = self.result().and_then(|r| r["session_id"].as_str());
+            id.unwrap_or("").to_string()
+        }
+
+        fn replies(&self) -> impl Iterator<Item = &Value> {
+            let said = self.events.iter().filter(|e| e["type"] == "assistant");
+            said.map(|e| &e["message"])
+        }
+
+        fn models(&self) -> Vec<String> {
+            let mut all: Vec<String> = Vec::new();
+            for name in self.replies().filter_map(|m| m["model"].as_str()) {
+                if !all.iter().any(|known| known == name) {
+                    all.push(name.to_string());
+                }
+            }
+            all
+        }
+
+        fn tools(&self) -> Vec<String> {
+            self.replies()
+                .filter_map(|m| m["content"].as_array())
+                .flatten()
+                .filter(|b| b["type"] == "tool_use")
+                .filter_map(|b| b["name"].as_str().map(str::to_string))
+                .collect()
+        }
+
+        /// What a usage block says was read, fresh and from the cache.
+        fn read_in(usage: &Value) -> u64 {
+            ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                .iter()
+                .filter_map(|k| usage[k].as_u64())
+                .sum()
+        }
+
+        /// The prompt of the first request, as the server counted it.
+        fn first_input(&self) -> u64 {
+            self.replies()
+                .map(|m| Self::read_in(&m["usage"]))
+                .find(|n| *n > 0)
+                .unwrap_or(0)
+        }
+
+        fn all_input(&self) -> u64 {
+            self.result().map_or(0, |r| Self::read_in(&r["usage"]))
+        }
+
+        fn written(&self) -> u64 {
+            let n = self.result().and_then(|r| r["usage"]["output_tokens"].as_u64());
+            n.unwrap_or(0)
+        }
+
+        fn say(&self, what: &str) {
+            let r = self.result().cloned().unwrap_or_default();
+            println!(
+                "{what}: ok {} in {:?}, api {} ms, turns {}, models {:?}, tools {:?}, \
+                 first input {}, all input {}, output {}, session {}\n  answer: {:?}",
+                self.ok(),
+                self.took,
+                r["duration_api_ms"],
+                r["num_turns"],
+                self.models(),
+                self.tools(),
+                self.first_input(),
+                self.all_input(),
+                self.written(),
+                self.session(),
+                self.text(),
+            );
+            if !self.ok() {
+                println!("  result: {r}\n  stderr: {}", self.errors.trim());
+            }
+        }
+    }
+
+    fn project() -> PathBuf {
+        PathBuf::from(std::env::var("HORADRIC_E2E_PROJECT").expect("HORADRIC_E2E_PROJECT"))
+    }
+
+    fn test_model() -> String {
+        std::env::var("HORADRIC_TEST_MODEL").unwrap_or_else(|_| "gemma4:latest".into())
+    }
+
+    /// Variables to try on the local side, as `A=1;B=2` in
+    /// `HORADRIC_E2E_ENV`.
+    fn tried_env() -> Vec<(String, String)> {
+        let said = std::env::var("HORADRIC_E2E_ENV").unwrap_or_default();
+        let pairs = said.split(';').filter_map(|p| p.split_once('='));
+        pairs.map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// One prompt to `claude -p` in `project`, started as the app starts a
+    /// session: the launch's arguments, its settings in a file, what it
+    /// sets set and what it removes removed.
+    fn turn(launch: &Launch, project: &std::path::Path, prompt: &str, more: &[&str]) -> Turn {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        static FILES: AtomicU64 = AtomicU64::new(0);
+        let mut cmd = Command::new("claude");
+        cmd.current_dir(project)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .args(&launch.args)
+            .args(["-p", prompt, "--output-format", "stream-json", "--verbose"])
+            .args(ALONE)
+            .args(more);
+        let settings = (!launch.settings.is_empty()).then(|| {
+            let n = FILES.fetch_add(1, Ordering::SeqCst);
+            let name = format!("horadric-e2e-{}-{n}.json", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, Value::Object(launch.settings.clone()).to_string()).unwrap();
+            path
+        });
+        if let Some(path) = &settings {
+            cmd.arg("--settings").arg(path);
+        }
+        // The test may itself run under a session of Claude Code inside
+        // Horadric, and a nested `claude` must be nobody's child.
+        for (name, _) in std::env::vars_os() {
+            let n = name.to_string_lossy();
+            let parents = n.starts_with("CLAUDE") && n != "CLAUDE_CONFIG_DIR";
+            if parents || n.starts_with("HORADRIC_") || n == "AI_AGENT" {
+                cmd.env_remove(&name);
+            }
+        }
+        for name in &launch.env_remove {
+            cmd.env_remove(name);
+        }
+        cmd.envs(launch.env_set.iter().map(|(k, v)| (k, v)));
+        if !launch.env_set.is_empty() {
+            cmd.envs(tried_env());
+        }
+        let started = Instant::now();
+        let mut child = cmd.spawn().expect("claude is on the path");
+        let read = |mut pipe: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut all = String::new();
+                let _ = pipe.read_to_string(&mut all);
+                all
+            })
+        };
+        let out = read(Box::new(child.stdout.take().unwrap()));
+        let err = read(Box::new(child.stderr.take().unwrap()));
+        while child.try_wait().ok().flatten().is_none() {
+            if started.elapsed() > LONGEST {
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.wait();
+        let took = started.elapsed();
+        if let Some(path) = &settings {
+            let _ = std::fs::remove_file(path);
+        }
+        let printed = out.join().unwrap_or_default();
+        Turn {
+            events: printed
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect(),
+            took,
+            errors: err.join().unwrap_or_default(),
+        }
+    }
+
+    fn on_ollama() -> Backend {
+        Backend::Local {
+            server: OLLAMA.into(),
+        }
+    }
+
+    /// The launch of a session on `model`, after what the app does before
+    /// one starts: a look, and the copies made.
+    fn local_launch(model: &str) -> Launch {
+        assert!(!seen().is_empty(), "no model server is up on this PC");
+        assert_eq!(ready(OLLAMA, model), Ok(Some(rules::DERIVED_CONTEXT)));
+        launch_for(&on_ollama(), &args(&["--model", model]))
+    }
+
+    /// `model`'s copy in Ollama's `/api/ps`, when it is loaded.
+    fn loaded_copy(model: &str) -> Option<Value> {
+        let ps: Value = serde_json::from_slice(&fetch(OLLAMA, "/api/ps", None, PROBE_MS)?).ok()?;
+        let run = run_name(Kind::Ollama, model);
+        let all = ps["models"].as_array()?;
+        all.iter().find(|m| m["name"] == run.as_str()).cloned()
+    }
+
+    /// How fast the loaded copy writes, in tokens a second by Ollama's
+    /// own count, asked in the context it is loaded with so nothing is
+    /// loaded again.
+    fn pace(model: &str) -> Option<f64> {
+        let run = run_name(Kind::Ollama, model);
+        let body = chat_body(
+            &run,
+            "",
+            "Explain in about 150 words what a conveyor belt is.",
+            300,
+            Some(rules::DERIVED_CONTEXT),
+        );
+        let (_, reply) = send("POST", OLLAMA, "/api/chat", None, Some(&body), 120_000).ok()?;
+        let v: Value = serde_json::from_slice(&reply).ok()?;
+        let (count, nanos) = (v["eval_count"].as_f64()?, v["eval_duration"].as_f64()?);
+        Some(count / (nanos / 1e9))
+    }
+
+    /// Whether an answer holds this number as a number of its own: "5.71"
+    /// does not say 5.
+    fn says(text: &str, number: f64) -> bool {
+        text.split(|c: char| !c.is_ascii_digit() && c != '.')
+            .filter_map(|word| word.trim_matches('.').parse::<f64>().ok())
+            .any(|n| n == number)
+    }
+
+    /// A session reads a file with a tool on the copy with the large
+    /// context, all of it on the graphics card, and its second turn
+    /// remembers the first.
+    #[test]
+    #[ignore = "runs claude against this PC's Ollama, and loads a model"]
+    fn a_session_on_this_pcs_ollama_reads_a_file_and_goes_on() {
+        let (project, model) = (project(), test_model());
+        let run = run_name(Kind::Ollama, &model);
+        let launch = local_launch(&model);
+        println!("launch args {:?}", launch.args);
+        println!("launch removes {:?}", launch.env_remove);
+        for (k, v) in &launch.env_set {
+            println!("  {k}={v}");
+        }
+        println!("settings {}", Value::Object(launch.settings.clone()));
+        println!(
+            "with no model asked for: {:?}",
+            launch_for(&on_ollama(), &[]).args
+        );
+
+        let first = turn(&launch, &project, READ_TASK, &[]);
+        first.say("first turn");
+        assert!(first.ok());
+        assert_eq!(first.models(), [run.clone()]);
+        assert!(first.tools().iter().any(|t| t == "Read"), "no file was read");
+        assert!(first.text().contains('7'), "{}", first.text());
+        let copy = loaded_copy(&model).expect("the copy is loaded");
+        println!("loaded: {copy}");
+        assert_eq!(copy["context_length"], json!(rules::DERIVED_CONTEXT));
+        assert_eq!(copy["size"], copy["size_vram"], "not all on the graphics card");
+        // Ollama cuts a prompt longer than the context without a word,
+        // and a cut prompt is counted as a few thousand tokens.
+        assert!(first.first_input().max(first.all_input()) > 10_000);
+
+        let second = turn(&launch, &project, RECALL, &["--resume", &first.session()]);
+        second.say("second turn");
+        assert!(second.ok());
+        assert_eq!(second.models(), [run]);
+        assert!(second.text().contains("config.py"), "{}", second.text());
+        assert!(second.first_input().max(second.all_input()) > first.first_input());
+    }
+
+    /// A conversation started on a local model goes on at Claude, and one
+    /// started at Claude goes on locally. Two small calls to Claude, so
+    /// only with `HORADRIC_E2E_CLAUDE` set.
+    #[test]
+    #[ignore = "runs claude against this PC's Ollama and against Claude itself"]
+    fn a_conversation_moves_between_claude_and_this_pcs_ollama() {
+        std::env::var("HORADRIC_E2E_CLAUDE").expect("HORADRIC_E2E_CLAUDE, since this spends");
+        let (project, model) = (project(), test_model());
+        let local = local_launch(&model);
+        let claude = launch_for(&Backend::Claude, &args(&["--model", "haiku"]));
+        assert!(claude.env_set.is_empty() && claude.settings.is_empty());
+
+        let here = turn(&local, &project, READ_TASK, &[]);
+        here.say("local, first turn");
+        let there = turn(&claude, &project, RECALL, &["--resume", &here.session()]);
+        there.say("the same on Claude");
+        let to_claude = here.ok() && there.ok() && there.text().contains("config.py");
+
+        let there = turn(&claude, &project, READ_TASK, &[]);
+        there.say("Claude, first turn");
+        let here = turn(&local, &project, RECALL, &["--resume", &there.session()]);
+        here.say("the same on local");
+        let to_local = there.ok() && here.ok() && here.text().contains("config.py");
+
+        println!("local to Claude: {to_claude}, Claude to local: {to_local}");
+        assert!(to_claude && to_local);
+    }
+
+    /// A title from the helper, cold and then warm, and what an unwatched
+    /// job would run on.
+    #[test]
+    #[ignore = "talks to the model servers on this PC, and loads a small model"]
+    fn the_helper_writes_a_title_on_this_pc() {
+        let about = "I have been chasing a flaky login test in our CI for two days. It passes \
+            on my machine every time, but on the build agents it fails about one run in five, \
+            always with a timeout while waiting for the session cookie. I suspect the fake \
+            clock, since the failures started when we moved the token refresh to a timer.";
+        println!(
+            "helper: {:?}",
+            helper_choice(&servers().unwrap_or_default(), &seen())
+        );
+        let mut last = None;
+        for round in ["first", "again"] {
+            let started = Instant::now();
+            last = ask("You write short titles.", about, Duration::from_secs(20));
+            println!("{round}: {last:?} in {:?}", started.elapsed());
+        }
+        println!("best choice: {:?}", best_choice());
+        assert!(last.is_some());
+    }
+
+    /// Which of the models named in `HORADRIC_TEST_MODELS` (commas
+    /// between) do the file task, three tries each, and how fast.
+    #[test]
+    #[ignore = "runs claude against this PC's Ollama, and loads every model named"]
+    fn the_models_here_are_tried_on_a_tool_task() {
+        let project = project();
+        let named = std::env::var("HORADRIC_TEST_MODELS")
+            .unwrap_or_else(|_| "gemma4:latest,qwen3.5:4b,gemma4:e2b".into());
+        // The second takes two files and a division: 2100 / 420.
+        let tasks = [
+            (READ_TASK, 7.0),
+            (
+                "How many seconds does a parcel 2100 mm long take to pass the scanner? Read \
+                 the code under src to find out. End with the number.",
+                5.0,
+            ),
+        ];
+        let mut lines = Vec::new();
+        for model in named.split(',').map(str::trim) {
+            let launch = local_launch(model);
+            for (i, (task, answer)) in tasks.iter().enumerate() {
+                let mut passed = 0;
+                let mut took = Vec::new();
+                for round in 0..3 {
+                    let t = turn(&launch, &project, task, &[]);
+                    t.say(&format!("{model}, task {i}, try {round}"));
+                    let read = t.tools().iter().any(|tool| tool == "Read");
+                    passed += u32::from(t.ok() && read && says(&t.text(), *answer));
+                    took.push(t.took.as_secs_f32());
+                }
+                lines.push(format!("{model} task {i}: {passed} of 3, seconds {took:?}"));
+            }
+            let fits = loaded_copy(model).map(|c| c["size"] == c["size_vram"]);
+            lines.push(format!(
+                "{model}: {:.0} tokens a second, all on the card: {fits:?}",
+                pace(model).unwrap_or(0.0)
+            ));
+        }
+        println!("{}", lines.join("\n"));
+    }
 }
