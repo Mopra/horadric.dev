@@ -63,6 +63,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use horadric_core::backend::Backend;
 use horadric_core::folio::compaction::{Act, Moment, Watch};
 use horadric_core::folio::{Block, Folio, Notice};
 use horadric_pty::headless::Options;
@@ -109,6 +110,8 @@ struct Chat {
     /// The project's key, whose colour its runes take.
     key: String,
     dir: PathBuf,
+    /// What answers it, as its tag says.
+    backend: Backend,
     folio: Folio,
     /// None when it did not start, or once it was let go.
     hosted: Option<Hosted>,
@@ -193,11 +196,14 @@ struct Chat {
 }
 
 impl Chat {
-    fn new(key: &str, dir: &Path) -> Chat {
+    fn new(tag: &Tag, dir: &Path) -> Chat {
+        let mut folio = Folio::new();
+        folio.local = tag.backend.is_local();
         Chat {
-            key: key.to_string(),
+            key: tag.key.clone(),
             dir: dir.to_path_buf(),
-            folio: Folio::new(),
+            backend: tag.backend.clone(),
+            folio,
             hosted: None,
             inbox: Arc::default(),
             posted: Arc::default(),
@@ -441,7 +447,7 @@ pub fn open_with(
     if CHATS.with(|c| c.borrow().contains_key(id)) {
         return Ok(());
     }
-    let mut chat = Chat::new(&tag.key, dir);
+    let mut chat = Chat::new(&tag, dir);
     chat.rewound = tag.at.clone();
     chat.first = first;
     if let Some(conversation) = tag.resume.clone() {
@@ -591,7 +597,7 @@ impl Attaching {
         let hosted = crate::console::joined(thread)?;
         let info = hosted.info().clone();
         let tag: Tag = serde_json::from_str(&info.tag).unwrap_or_default();
-        let mut chat = Chat::new(&tag.key, &info.cwd);
+        let mut chat = Chat::new(&tag, &info.cwd);
         chat.inbox = inbox;
         chat.posted = posted;
         chat.rewound = tag.at.clone();
@@ -803,6 +809,18 @@ fn restart(id: &str, said: &str, show: bool) {
     if now {
         app::push(Input::FolioRestart(id.to_string(), show));
     }
+}
+
+/// Ends session `id`'s claude.exe so the app starts it again on another
+/// backend, on the same conversation, saying `said` first once it is up.
+/// False when it cannot be let go now: a turn runs, an ask waits, or its
+/// history is still being read.
+pub fn move_over(id: &str, said: &str) -> bool {
+    if !with(id, |c| c.between_turns() && !c.ended && c.pending.is_none()).unwrap_or(false) {
+        return false;
+    }
+    restart(id, said, true);
+    with(id, |c| c.restarting).unwrap_or(false)
 }
 
 /// Lets go of every Folio, as the app reloads or quits keeping its
@@ -1109,6 +1127,7 @@ fn drain() {
                     continue;
                 };
                 chat.folio = history;
+                chat.folio.local = chat.backend.is_local();
                 // A compaction in the history counts: once per quest.
                 if (chat.folio.blocks.iter())
                     .any(|b| matches!(b, Block::Notice(Notice::Compacted { .. })))

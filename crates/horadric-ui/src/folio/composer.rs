@@ -47,6 +47,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::GetParent;
 use windows_numerics::Vector2;
 
+use horadric_core::backend::Backend;
+use horadric_core::folio::models::{self, Move};
+use horadric_core::usage::Setting;
+
 use super::controls;
 use super::editor::{Editor, History};
 use super::picker::{self, Conversation, Held, Item, Menu, MenuKind};
@@ -636,6 +640,19 @@ pub(super) fn prompt(chat: &mut Chat, text: &str, from: From) -> bool {
     }
     match typed(text) {
         Typed::Model(model) => {
+            // A name of another backend's is a move there, as picking its
+            // row is. Only the human's: Horadric's own switches are for
+            // the backend the session is on.
+            let rows = match from {
+                From::Human => model_rows(chat),
+                From::Horadric => Vec::new(),
+            };
+            if let Some((to, row)) =
+                models::named(&rows, model).and_then(|r| Some((r.over.clone()?, r.clone())))
+            {
+                move_to(chat, to, &row.value, &row.label);
+                return true;
+            }
             let line = match from {
                 From::Human => chat.folio.pick_model(model),
                 From::Horadric => chat.folio.set_model(model),
@@ -1284,12 +1301,15 @@ fn pick(chat: &mut Chat, how: How) -> bool {
             }
         }
         MenuKind::Mode => set_mode(chat, &item.value),
-        MenuKind::Model => {
-            let line = chat.folio.pick_model(&item.value);
-            if write(chat, &line) {
-                chat.input.model = Some(item.value);
+        MenuKind::Model => match item.over {
+            Some(to) => move_to(chat, to, &item.value, &item.label),
+            None => {
+                let line = chat.folio.pick_model(&item.value);
+                if write(chat, &line) {
+                    chat.input.model = Some(item.value);
+                }
             }
-        }
+        },
         MenuKind::Effort => set_effort(chat, &item.value),
         MenuKind::Tasks => show_task(chat, &item.value),
         MenuKind::Choice => super::slash::act(chat, &item.value),
@@ -1515,20 +1535,16 @@ fn picker_items(chat: &Chat, kind: MenuKind) -> Vec<Item> {
                 .collect()
         }
         MenuKind::Model => {
-            let picked = chat.input.model.clone();
-            let id = chat.folio.model.clone();
-            chat.folio
-                .info
-                .models
-                .iter()
-                .map(|m| Item {
-                    label: m.display_name.clone(),
-                    detail: m.description.clone(),
-                    value: m.value.clone(),
-                    current: match &picked {
-                        Some(p) => *p == m.value,
-                        None => id.as_deref() == Some(m.resolved.as_str()) && m.value != "default",
-                    },
+            let mut divide = true;
+            model_rows(chat)
+                .into_iter()
+                .map(|r| Item {
+                    divided: r.over.is_some() && std::mem::take(&mut divide),
+                    label: r.label,
+                    detail: r.detail,
+                    value: r.value,
+                    current: r.current,
+                    over: r.over,
                     ..Default::default()
                 })
                 .collect()
@@ -1555,6 +1571,59 @@ fn picker_items(chat: &Chat, kind: MenuKind) -> Vec<Item> {
                 .collect()
         }
     }
+}
+
+/// The models the session can run on: its own backend's as `initialize`
+/// listed them, then every other backend's.
+fn model_rows(chat: &Chat) -> Vec<models::Row> {
+    let mut rows = models::own_rows(
+        &chat.backend,
+        &chat.folio.info.models,
+        chat.input.model.as_deref(),
+        chat.folio.model.as_deref(),
+    );
+    // A hireling's transcript and a session not yet up have none to move.
+    if chat.watch.is_none() && chat.input.key.is_some() {
+        let claude: Vec<(String, String)> = (Setting::Model.choices().iter())
+            .map(|(id, name)| (id.to_string(), name.to_string()))
+            .collect();
+        rows.extend(models::other_rows(
+            &chat.backend,
+            &crate::local_llm::found(),
+            &claude,
+        ));
+    }
+    rows
+}
+
+/// A model on another backend was picked: the conversation moves there
+/// when it fits, between turns only, since the backend is in the
+/// environment claude.exe started with and it has to start again. Moving
+/// to Anthropic is the app's to ask about first.
+fn move_to(chat: &mut Chat, to: Backend, model: &str, label: &str) {
+    let Some(id) = chat.input.key.clone() else {
+        return;
+    };
+    if !chat.between_turns() || chat.ended || chat.pending.is_some() {
+        notice(
+            chat,
+            "A chat moves to another server's model between turns. Pick it again once this one is over.",
+        );
+        return;
+    }
+    let used = chat.folio.context.as_ref().map(|c| c.used);
+    let how = models::plan(&chat.backend, &to, model, used, &crate::local_llm::found());
+    if how == Move::CompactFirst {
+        notice(chat, &models::compact_first_line(label));
+        return;
+    }
+    crate::app::push(crate::app::Input::FolioMove(crate::app::FolioMove {
+        id,
+        to,
+        model: model.to_string(),
+        label: label.to_string(),
+        ask: how == Move::Ask,
+    }));
 }
 
 /// A key that makes a character, from the pane.
@@ -2621,6 +2690,10 @@ impl View {
         for (row, (i, item)) in menu.shown().enumerate() {
             let y = r.y + 4.0 + row as f32 * MENU_ROW;
             let line = Rect::new(r.x + 4.0, y, w - 8.0, MENU_ROW);
+            if item.divided && row > 0 {
+                let rule = Rect::new(line.x + 8.0, y - 0.5, line.w - 16.0, 1.0);
+                gfx.fill_round(&rule, 0.0, pal.fg.with_alpha(0.16));
+            }
             if i == menu.selected {
                 gfx.fill_round(&line, 8.0, pal.accent.with_alpha(0.2));
             }

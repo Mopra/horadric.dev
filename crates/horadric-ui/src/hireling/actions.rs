@@ -1653,7 +1653,8 @@ fn reach(input: &Input) -> Reach {
         Input::CloseWatch(_) => Reach::Act(Deed::CloseWatch),
         Input::CloseFolio(_) => Reach::Menu(Group::Session),
         Input::Limits(_) | Input::FolioState(..) => Reach::Internal,
-        Input::FolioAll(..) => Reach::Act(Deed::ChatCommand),
+        // `/model` with a name of another backend's.
+        Input::FolioAll(..) | Input::FolioMove(..) => Reach::Act(Deed::ChatCommand),
         Input::FolioToTerminal(_) => Reach::Menu(Group::Session),
         Input::FolioHandedOver(_) => Reach::Internal,
         Input::FolioFork { .. } => Reach::Act(Deed::Rewind),

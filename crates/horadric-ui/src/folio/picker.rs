@@ -162,7 +162,7 @@ pub fn history_items(all: &[Conversation], typed: &str) -> Vec<Item> {
                 value: c.id.clone(),
                 // Dimmed: picking it opens nothing new.
                 terminal: c.held != Held::No,
-                current: false,
+                ..Default::default()
             }
         })
         .collect()
@@ -192,6 +192,10 @@ pub struct Item {
     pub terminal: bool,
     /// The one in use now, for the pickers.
     pub current: bool,
+    /// A model on another backend: picking it moves the session there.
+    pub over: Option<horadric_core::backend::Backend>,
+    /// The first of another group, with a line above it.
+    pub divided: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -342,7 +346,7 @@ pub fn slash_items(info: &SessionInfo, typed: &str) -> Vec<Item> {
             hint: c.argument_hint,
             value: c.name.clone(),
             label: format!("/{}", c.name),
-            current: false,
+            ..Default::default()
         })
         .collect();
     for a in &info.agents {

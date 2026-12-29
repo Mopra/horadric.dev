@@ -35,7 +35,11 @@ pub(super) struct Watch {
 /// Shows the transcript at `path` as the read only Folio `id`, in the
 /// colour of project `key`, replacing what `id` showed before.
 pub fn watch(id: &str, key: &str, dir: &Path, path: &Path, title: &str) {
-    let mut chat = Chat::new(key, dir);
+    let tag = super::Tag {
+        key: key.to_string(),
+        ..Default::default()
+    };
+    let mut chat = Chat::new(&tag, dir);
     chat.live = true;
     chat.watch = Some(Watch {
         path: path.to_path_buf(),

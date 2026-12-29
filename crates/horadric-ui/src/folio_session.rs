@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use horadric_core::backend::Backend;
 use horadric_core::folio::backlog::{self, Kept};
 use horadric_core::folio::Folio;
 use horadric_core::usage::Status;
@@ -33,6 +34,10 @@ pub struct Tag {
     /// rewound it there: what comes after in the file was undone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
+    /// What answers it. In the tag, so a chat found again after a reload
+    /// reads its backlog knowing a model server's lists are not Claude's.
+    #[serde(default, skip_serializing_if = "Backend::is_claude")]
+    pub backend: Backend,
 }
 
 /// What the app hears of a Folio, for its tile's phase.
@@ -204,7 +209,12 @@ pub fn read_backlog(
             // An undo's point holds until the conversation goes on past it.
             let at = tag.at.as_deref().filter(|_| len <= tag.history);
             match Folio::from_transcript_and_backlog(&read(&path, len), at, lines) {
-                Some(f) => return f,
+                // A backlog that lost its start lost its `initialize` too,
+                // so nothing was learnt from it before this is set.
+                Some(mut f) => {
+                    f.local = tag.backend.is_local();
+                    return f;
+                }
                 None => {
                     eprintln!("horadric: a Folio's backlog does not line up with its transcript")
                 }
@@ -215,6 +225,7 @@ pub fn read_backlog(
         Some((path, _)) => Folio::from_transcript_at(&read(&path, tag.history), tag.at.as_deref()),
         None => Folio::new(),
     };
+    folio.local = tag.backend.is_local();
     folio.feed_kept(lines);
     if folio.session_id.is_none() {
         folio.session_id = conversation;
@@ -406,10 +417,21 @@ mod tests {
             resume: Some("abc".into()),
             history: 42,
             at: None,
+            backend: Backend::Claude,
         };
         let json = serde_json::to_string(&tag).unwrap();
+        assert!(!json.contains("backend"));
         assert_eq!(serde_json::from_str::<Tag>(&json).unwrap(), tag);
         let bare: Tag = serde_json::from_str(r#"{"key":"k","name":"n"}"#).unwrap();
         assert_eq!((bare.resume, bare.history), (None, 0));
+        assert_eq!(bare.backend, Backend::Claude);
+        let local = Tag {
+            backend: Backend::Local {
+                server: "http://localhost:11434".into(),
+            },
+            ..tag
+        };
+        let json = serde_json::to_string(&local).unwrap();
+        assert_eq!(serde_json::from_str::<Tag>(&json).unwrap(), local);
     }
 }

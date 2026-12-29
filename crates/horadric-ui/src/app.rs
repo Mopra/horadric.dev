@@ -283,6 +283,9 @@ const WM_HORADRIC_START_FAILED: u32 = WM_APP + 28;
 /// A model server has a session's model loaded, or gave up on it: the
 /// sessions in the app's `warmed` start.
 const WM_HORADRIC_WARMED: u32 = WM_APP + 63;
+/// Ask whether the conversation in the app's `move_asked` may go to
+/// Anthropic, outside the app's borrow, and move it on a yes.
+const WM_HORADRIC_MOVE: u32 = WM_APP + 64;
 /// Cast the stone the app's `stone_for` names, or offer to stop it,
 /// outside the app's borrow since it may ask which session.
 const WM_HORADRIC_STONE: u32 = WM_APP + 29;
@@ -557,6 +560,8 @@ pub(crate) enum Input {
     /// A Folio's claude.exe ended to read a new login: it starts again on
     /// its conversation, shown on the stage when true.
     FolioRestart(String, bool),
+    /// A model on another backend was picked in a Folio's model picker.
+    FolioMove(FolioMove),
     /// Settings' Restart them for the project with this key.
     RestartLeftBehind(String),
     /// The project with this key was given another identity: its browser
@@ -1295,6 +1300,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             warm_ok: HashSet::new(),
             warmed: Arc::default(),
             local_talks: store::local_talks(),
+            move_asked: None,
             carry_first: None,
             placed: (saved.folds.iter().map(|c| c.key.clone()))
                 .chain(saved.columns.iter().flatten().cloned())
@@ -1643,6 +1649,14 @@ unsafe extern "system" fn app_proc(
         }
         WM_HORADRIC_WARMED => {
             with_app(|app| app.warm_step());
+            return LRESULT(0);
+        }
+        WM_HORADRIC_MOVE => {
+            if let Some(m) = with_app(|app| app.move_asked.take()).flatten() {
+                if confirm_leaves(&m) {
+                    with_app(|app| app.folio_move_now(m));
+                }
+            }
             return LRESULT(0);
         }
         WM_HORADRIC_START_FAILED => {
@@ -4125,6 +4139,44 @@ fn account_menu() {
     });
 }
 
+/// A chat's pick of a model on another backend, see [`App::folio_move`].
+#[derive(Debug, Clone)]
+pub(crate) struct FolioMove {
+    pub id: String,
+    pub to: Backend,
+    /// What `--model` takes there, `default` for Claude's own choice.
+    pub model: String,
+    /// What the picker called it.
+    pub label: String,
+    /// The conversation was held on this network and would be sent to
+    /// Anthropic: the human is asked first.
+    pub ask: bool,
+}
+
+/// Asks whether a conversation held on a model server may be sent to
+/// Anthropic, which a move to one of Claude's models does with all of it.
+fn confirm_leaves(m: &FolioMove) -> bool {
+    let from = with_app(|app| app.backend_of(&m.id)).unwrap_or_default();
+    let held = match from.server() {
+        Some(server) => horadric_core::local_llm::host_of(server).to_string(),
+        None => return true,
+    };
+    let text = format!(
+        "This conversation was held on {held} and nothing of it left your network. Moving it \
+         to {} sends all of it to Anthropic: every message, and every file and command output \
+         in it.",
+        m.label
+    );
+    ask(&Dialog {
+        tone: Tone::Warning,
+        title: "Send this conversation to Anthropic?",
+        text: &text,
+        buttons: &["Cancel", "Send it and move"],
+        default: 0,
+        check: None,
+    }) == Some(1)
+}
+
 /// Every model a session can run on, of every server that answered, in
 /// the order the Account menu lists them.
 fn model_choices(found: &[horadric_core::backend::Found]) -> Vec<horadric_core::backend::Choice> {
@@ -4624,6 +4676,8 @@ struct App {
     warmed: Arc<Mutex<Vec<String>>>,
     /// Which conversations were held on a model server, for History.
     local_talks: store::Talks,
+    /// A chat's move to Anthropic that waits for the human's yes.
+    move_asked: Option<FolioMove>,
     /// The sessions to carry on after the start and the one that was on
     /// stage, until the message loop runs: starting them can take long,
     /// and the windows must answer whatever becomes of it.
@@ -9975,6 +10029,7 @@ impl App {
             resume,
             history: 0,
             at: rewound.and_then(|(r, _)| r.keep),
+            backend: self.backend_of(id),
         };
         if let Err(e) = crate::folio::open_with(id, &dir, tag, &options, start.prompt) {
             // A tile that was there before, a terminal going on as a chat or
@@ -10211,6 +10266,55 @@ impl App {
         }
     }
 
+    /// A model on another backend was picked in a chat: its conversation
+    /// moves there. One held on a model server goes to Anthropic only on
+    /// the human's yes, asked outside this borrow.
+    fn folio_move(&mut self, m: FolioMove) {
+        if m.ask {
+            self.move_asked = Some(m);
+            post(self.notify.0 as isize, WM_HORADRIC_MOVE, 0);
+            return;
+        }
+        self.folio_move_now(m);
+    }
+
+    /// Moves the chat to its new backend: the backend is in the
+    /// environment claude.exe was started with, so the chat ends between
+    /// turns and [`App::folio_restart`] starts it again on the same
+    /// conversation, with what the new backend's launch gives.
+    fn folio_move_now(&mut self, m: FolioMove) {
+        let from = self.backend_of(&m.id);
+        if from == m.to || !self.folios.contains_key(&m.id) {
+            return;
+        }
+        let said = horadric_core::folio::models::moved_line(&m.to, &m.label);
+        // False when a turn began meanwhile: nothing is changed then.
+        if !crate::folio::move_over(&m.id, &said) {
+            return;
+        }
+        let conversation = crate::folio::conversation(&m.id);
+        if let Ok(mut r) = self.shared.registry.lock() {
+            if let Some(s) = r.get_mut(&m.id) {
+                s.backend = m.to.clone();
+                // The old model's name and window say nothing of the new.
+                s.status = None;
+            }
+        }
+        if let Some(own) = self.folio_args.get_mut(&m.id) {
+            *own = horadric_core::usage::with_pick(own, &m.model);
+        }
+        // History reopens a conversation where it was last held, and one
+        // not listed is taken for Claude's.
+        if let (true, Some(c)) = (m.to.is_claude(), conversation) {
+            let before = self.local_talks.len();
+            self.local_talks.retain(|(held, _)| *held != c);
+            if self.local_talks.len() != before {
+                store::save_local_talks(&self.local_talks);
+            }
+        }
+        self.reconcile(true);
+    }
+
     /// A Folio whose claude.exe ended for a new login starts again in the
     /// same tile, on the same conversation, with the same flags.
     fn folio_restart(&mut self, id: &str, show: bool) {
@@ -10224,6 +10328,20 @@ impl App {
         crate::folio::close(id);
         self.folios.remove(id);
         let own = self.folio_args.remove(id).unwrap_or_default();
+        // One on a model server waits, paused, for its model to be loaded
+        // with a context a session can work in, as a new one does, and
+        // starts from `resume` then.
+        let backend = self.backend_of(id);
+        if let Some((server, model)) = self.cold(&backend, &own) {
+            self.keep_paused(id, own);
+            if let (Some(c), Some(kept)) = (&conversation, self.paused.get_mut(id)) {
+                kept.claude_session_id = Some(c.clone());
+                kept.prompted = true;
+            }
+            self.warm(id, show, server, model);
+            self.reconcile(true);
+            return;
+        }
         if let Err(e) = self.start_folio(Some(id.to_string()), dir, conversation, &own, show) {
             eprintln!("horadric: cannot start {id} again: {e}");
             self.keep_paused(id, own);
@@ -11563,6 +11681,7 @@ impl App {
                 } => self.folio_fork(&id, back, &text, resend),
                 Input::FolioFilesRewound(id, how) => self.folio_files_rewound(&id, how),
                 Input::FolioRestart(id, show) => self.folio_restart(&id, show),
+                Input::FolioMove(m) => self.folio_move(m),
                 Input::RestartLeftBehind(key) => self.restart_left_behind(&key),
                 Input::IdentityChanged(key) => {
                     web::reprofile(&key);

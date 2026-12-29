@@ -25,6 +25,7 @@ mod edits;
 mod launch;
 pub mod look;
 mod map;
+pub mod models;
 mod mcp;
 mod results;
 mod send;
@@ -236,6 +237,33 @@ pub enum Notice {
         /// What the CLI said of it.
         text: String,
     },
+}
+
+/// What a session on a model server says when the server would not take
+/// its token, where one of Claude's is offered a login.
+pub const LOCAL_REFUSED: &str =
+    "The local server refused the token. Add the server again in the Account menu with the right one.";
+
+/// What a [`Notice::ApiError`] of `kind` is called on a session a model
+/// server answers. None of Claude's limits or services are in it.
+pub fn local_error_title(kind: &str) -> &'static str {
+    match kind {
+        "rate_limit" | "overloaded" => "Local server busy",
+        "authentication_failed" => "The local server refused the token",
+        "invalid_request" => "The local server refused the request",
+        "max_output_tokens" => "Reply cut short",
+        _ => "Local server is not answering",
+    }
+}
+
+/// What a retry is called on a session a model server answers, from the
+/// status and error an `api_retry` carries.
+pub fn local_retry_why(status: Option<u64>, error: &str) -> &'static str {
+    match (status, error) {
+        (Some(401 | 403), _) | (_, "authentication_failed") => "the local server refused the token",
+        (Some(429 | 503 | 529), _) | (_, "rate_limit" | "overloaded") => "the local server is busy",
+        _ => "the local server is not answering",
+    }
 }
 
 /// What a [`Notice::ApiError`] of `kind` is called.
@@ -534,6 +562,10 @@ pub struct Folio {
     /// subagent, for the runner to read and a later appeal to draft.
     /// Cleared when the next prompt goes. See [`Folio::safeguard_refusal`].
     safeguard: Option<crate::session::SafeguardRefusal>,
+    /// A model server answers it, not Anthropic, as whoever made the
+    /// Folio said: its models are not Claude's to learn, and a refused
+    /// token is not a login to offer.
+    pub local: bool,
 }
 
 /// How many lines a stream may start with that the Folio cannot read
@@ -1570,6 +1602,17 @@ impl Folio {
     /// The turn failed for want of a login: a card offers one. A turn says
     /// so twice (the refused call, then its error), so it shows once.
     fn need_sign_in(&mut self, why: &str) -> bool {
+        // A model server has no login of Claude's to offer a card for.
+        if self.local {
+            // A turn says so twice, and each retry again.
+            let said = (self.blocks.iter().rev())
+                .take_while(|b| !matches!(b, Block::Prompt(_)))
+                .any(|b| matches!(b, Block::Notice(Notice::Info(t)) if t == LOCAL_REFUSED));
+            if said {
+                return false;
+            }
+            return self.notice(Notice::Info(LOCAL_REFUSED.to_string()));
+        }
         if let Some(card) = self.sign_in_card() {
             if card.state != SignInState::Needed || why.trim().is_empty() || card.why == why.trim()
             {
@@ -1862,7 +1905,11 @@ impl Folio {
             Sent::Context => self.context = Some(ContextUsage::from_response(body)),
             Sent::Initialize => {
                 self.info.read_initialize(body);
-                crate::usage::learn_models(&crate::usage::offered_models(&self.info.models));
+                // A model server lists its own models, which Settings, the
+                // Hireling and cloud quests must never be offered as Claude's.
+                if !self.local {
+                    crate::usage::learn_models(&crate::usage::offered_models(&self.info.models));
+                }
             }
             // The task's end comes as its own notification.
             Sent::StopTask => return false,
@@ -4750,6 +4797,40 @@ mod tests {
         // A request made after the replay does not reuse an id.
         let next = request_id(&r.set_model("opus"));
         assert!(sent.iter().all(|l| request_id(l) != next));
+    }
+
+    #[test]
+    fn a_model_servers_list_is_not_learnt_as_claudes() {
+        let mut f = Folio::new();
+        f.local = true;
+        let id = request_id(&f.initialize());
+        let answer = serde_json::json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": id, "response": {"models": [
+                {"value": "default", "resolvedModel": "learn-guard-7b", "displayName": "Default"},
+                {"value": "learn-guard-7b", "resolvedModel": "learn-guard-7b",
+                 "displayName": "learn-guard-7b", "description": "7B"},
+            ]}},
+        });
+        f.feed(&answer.to_string());
+        // Its own picker still lists them.
+        assert_eq!(f.info.models.len(), 2);
+        assert!(!(crate::usage::known_models().iter()).any(|(id, _)| id == "learn-guard-7b"));
+    }
+
+    #[test]
+    fn a_model_server_that_refuses_the_token_gets_words_and_no_login_card() {
+        let mut f = Folio::new();
+        f.local = true;
+        f.push_prompt("hi");
+        let refused = r#"{"type":"system","subtype":"api_error","level":"error","error":{"status":401,"message":"401 unauthorized"},"retryAttempt":0,"maxRetries":10}"#;
+        assert!(f.feed(refused));
+        assert!(!f.feed(refused));
+        assert!(!f.blocks.iter().any(|b| matches!(b, Block::SignIn(_))));
+        let said: Vec<_> = (notices(&f).into_iter())
+            .filter(|n| matches!(n, Notice::Info(t) if t == LOCAL_REFUSED))
+            .collect();
+        assert_eq!(said.len(), 1);
     }
 
     #[test]
