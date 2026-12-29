@@ -1414,7 +1414,6 @@ pub(crate) trait Runner: Host {
     /// `id` holds no quest on the local rung: a session the human put on
     /// a local model never moves to Claude by itself.
     // The app calls it where a model's warm up or a resume fails.
-    #[allow(dead_code)]
     fn local_failed(&mut self, id: &str, reason: &str) -> bool {
         let Some((key, task)) = self.quest_held_by(id) else {
             return false;

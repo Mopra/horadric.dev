@@ -1300,6 +1300,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             warm_ok: HashSet::new(),
             warmed: Arc::default(),
             warm_turn: 0,
+            cold_specs: HashMap::new(),
             local_talks: store::local_talks(),
             move_asked: None,
             carry_first: None,
@@ -4743,6 +4744,10 @@ struct App {
     warmed: Arc<Mutex<Vec<Warmed>>>,
     /// Numbers the waits, see [`Warming::turn`].
     warm_turn: u64,
+    /// How a new session that waits for its model was asked to start,
+    /// kept until it really does: the wait is over long after the call
+    /// that started it returned.
+    cold_specs: HashMap<String, ColdSpec>,
     /// Which conversations were held on a model server, for History.
     local_talks: store::Talks,
     /// A chat's move to Anthropic that waits for the human's yes.
@@ -6647,19 +6652,37 @@ impl App {
         self.reconcile(true);
     }
 
-    /// The wait of session `id` for its model is over, or given up:
-    /// starts it, however the wait went. `failed` is why the model is not
-    /// ready, which is then for the CLI to say in the session's own pane.
+    /// The wait of session `id` for its model is over, or given up.
+    /// `failed` is why the model is not ready.
+    ///
+    /// A human's session starts however the wait went, and the CLI says
+    /// what is wrong in the session's own pane: never a start on Claude
+    /// in its place. A local quest's session that cannot start is the
+    /// runner's to end, which lifts the quest to haiku so the queue moves.
     fn warm_over(&mut self, id: &str, failed: Option<String>) -> Result<(), String> {
         let Some(waited) = self.warming.remove(id) else {
             return Ok(());
         };
-        if let Some(why) = &failed {
+        if let Some(why) = failed {
+            if self.local_failed(id, &why) {
+                self.cold_specs.remove(id);
+                self.tasks.prompts.remove(id);
+                return Err(why);
+            }
             eprintln!("horadric: {id} starts anyway: {why}");
         }
         self.warm_ok.insert(id.to_string());
         let started = self.resume(id, waited.show);
         self.warm_ok.remove(id);
+        // One held up by a quest log not read yet carries on by itself.
+        if !self.carry_later.contains(id) {
+            self.cold_specs.remove(id);
+            if let Err(e) = &started {
+                if self.local_failed(id, e) {
+                    self.tasks.prompts.remove(id);
+                }
+            }
+        }
         started
     }
 
@@ -10042,6 +10065,12 @@ impl App {
         let known =
             (self.shared.registry.lock().ok()).and_then(|r| r.get(&id).map(|s| s.name.clone()));
         let existed = known.is_some();
+        // One that waited for its model starts as it was first asked to:
+        // unwatched work stays quiet, and traced work stays traced.
+        let (quiet, trace) = match self.cold_specs.remove(&id).filter(|_| existed) {
+            Some(first) => (quiet || first.quiet, trace.or(first.trace)),
+            None => (quiet, trace),
+        };
         // A tile's own conversation is its to go on with.
         if let (Some(conversation), false) = (&resume, existed) {
             self.held_by_silent(std::slice::from_ref(conversation), &dir)?;
@@ -10087,6 +10116,7 @@ impl App {
                 self.new_backends.insert(id.clone(), backend);
             }
             if let Some(cold) = cold {
+                self.cold_specs.insert(id.clone(), ColdSpec { quiet, trace });
                 self.start_cold(&id, &name, &dir, own, resume, chat, show, cold);
                 return Ok(id);
             }
@@ -12878,6 +12908,12 @@ fn local_mode(mode: &str) -> &str {
         AUTO_MODE => "acceptEdits",
         other => other,
     }
+}
+
+/// What [`SessionSpec`] said of a session that then waited for its model.
+struct ColdSpec {
+    quiet: bool,
+    trace: Option<String>,
 }
 
 /// A paused session that waits for its model.
