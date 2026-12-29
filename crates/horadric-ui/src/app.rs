@@ -5329,8 +5329,16 @@ impl App {
             }
         }
         let back = |id: &&str| self.consoles.contains_key(*id) || self.folios.contains_key(*id);
-        if let Some(id) = on_stage.filter(back) {
-            self.reveal(id, false);
+        match on_stage {
+            Some(id) if back(&id) => self.reveal(id, false),
+            // One that waits for its model has no pane yet. It comes
+            // back to the stage as it starts.
+            Some(id) => {
+                if let Some(w) = self.warming.get_mut(id) {
+                    w.show = true;
+                }
+            }
+            None => {}
         }
     }
 
