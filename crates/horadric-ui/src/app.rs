@@ -10267,7 +10267,16 @@ impl App {
         if let Some(saved) = self.paused.remove(&id) {
             self.folio_args.insert(id.clone(), saved.args);
         }
+        let known = (self.shared.registry.lock().ok()).is_some_and(|r| r.get(&id).is_some());
         self.register_folio(&id, &dir, &tag.name, tag.resume.as_deref());
+        // One the saved state does not hold has only its host's word for
+        // what answers it. Without it a chat on a model server would get
+        // Claude's tile, and start again on Anthropic.
+        if let (false, Ok(mut r)) = (known, self.shared.registry.lock()) {
+            if let Some(s) = r.get_mut(&id) {
+                s.backend = tag.backend.clone();
+            }
+        }
         self.resync.insert(id.clone());
         let serial = self.next_serial;
         self.next_serial += 1;
