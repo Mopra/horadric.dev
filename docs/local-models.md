@@ -135,22 +135,44 @@ other switch.
 
 How such a quest runs:
 
-1. The runner asks `local_llm::best_choice()` for the server and model,
-   and whether the server answers.
+1. As the quest is taken, the runner asks `local_llm::best_choice()` for
+   the server and model, and whether the server answers. Its look every
+   second reads only what the watcher last found (`runner::local_server`)
+   and never the network: it runs on the UI thread.
 2. The session starts on that backend with no Claude `--model`. It
    always gets a worktree of its own, also in a trunk mode project: a
    local model runs unwatched with prompts bypassed, so never in the
    checkout the human and other sessions work in.
 3. One local quest runs per server at a time, since one GPU answers one
    request at a time. A second local quest waits its turn, and the
-   quests behind it go on.
+   quests behind it go on. Only work in hand holds the server
+   (`escalate::uses_server`): a session mid turn, between two turns, or
+   started in the last ten minutes with its model still loading. A
+   session that stopped, a paused tile and one brought back paused
+   after a restart hold nothing.
 4. Its `Outcome:` line says `local:<model>`, so Warriv's summary of past
-   runs counts it on the local rung and never as one of Claude's.
+   runs counts it on the local rung and never as one of Claude's. The
+   summary counts the ladder's rungs, Claude's full model ids and the
+   default, and leaves out a run on another agent.
+
+Its worktree means its work ends on a branch. In auto and Warriv mode
+that branch lands by itself as any quest's does. In manual and review
+mode it waits for the human's merge, also in a trunk mode project, and a
+quest `After:` it starts once it is done, without its changes. Nothing
+merges it for the human.
 
 When it can not run locally (no server answers, the project is no git
-repository, the session or its worktree does not start), the quest is
-lifted to `haiku` with an `Escalated: haiku, from local: <why>` line and
-starts there. It never fails for that, and never waits on a server.
+repository, the session or its worktree does not start, or its turn on
+the server did not come in ten minutes), the quest is lifted to `haiku`
+with an `Escalated: haiku, from local: <why>` line and starts there. It
+never fails for that, and never waits long on a server. The line goes
+under the quest the runner took, by its line in the log, so two quests
+of one title are told apart. Should the line not be written, the quest
+starts on `haiku` all the same.
+
+A session whose model does not get ready, or whose paused tile does not
+resume, is the app's to report: `Runner::local_failed(id, reason)` ends
+it, lifts its quest to `haiku` with the reason and opens it again.
 
 A local run that blocks or is sent back by review escalates to `haiku`
 like any other rung. Two things differ from Claude's rungs:
@@ -161,19 +183,57 @@ like any other rung. Two things differ from Claude's rungs:
   escalation, so the quest can still climb once from `haiku`.
 
 Local quests cost no Claude tokens, so they keep starting while a Claude
-usage limit holds the other quests.
+usage limit holds the other quests. One whose server went away in that
+time stays open and local: lifted, it would start on Claude inside the
+limit.
 
 Warriv is told of the rung only while the human has allowed automation
 to pick local models (`automation` in `local-llm.json`) and a server
-answers. Then it may give `Model: local` to mechanical, well specified,
+answers, and so is an ordinary session, whose quest log prompt names the
+line under the same rule. Then Warriv may give `Model: local` to mechanical, well specified,
 low risk work: renames, doc updates, test scaffolding, small contained
 fixes with a clear check. Never to anything subtle, cross cutting or
 touching Win32. Otherwise its prompt says nothing of the rung.
 
 The pure rules are in `horadric_core::escalate` (`local_start`,
-`lift_local`) and `horadric_core::tasks` (`model_of`, `claude_model`).
-The runner's side is `take_task` and `local_turns` in
+`uses_server`, `lift_local`) and `horadric_core::tasks` (`model_of`,
+`claude_model`). The runner's side is `take_task`, `local_turns`,
+`lift_waiting` and `local_failed` in
 `crates/horadric-ui/src/quests/runner.rs`.
+
+## The `local_ask` tool
+
+A Claude session's MCP server answers one call at a time, so `local_ask`
+never holds it long (`crates/horadric/src/mcp_ask.rs`):
+
+- A model a server has loaded reads, the human's default when it is
+  among them, else the largest. Loading another would push that one out
+  from under a session or a quest running on it.
+- With nothing loaded, the model that would read is started loading and
+  the call returns at once, telling Claude to ask again in a minute or
+  read the files itself.
+- The ask ends in two minutes in all, whatever the server does.
+
+What it may read is judged twice, as the path is written and as the
+disk resolves it:
+
+- Refused before the disk is asked: a share or a device (`\\host\share`,
+  `\\.\pipe`), a colon past the drive (a stream, `.env::$DATA`), a name
+  ending in a dot or a space (`id_rsa.`).
+- Links and junctions are followed by hand first, so none leads to a
+  share, then the resolved path is judged again: a link or a short name
+  onto a secret is the secret. A file with a second hard link is not
+  read at all.
+- A relative path stays in the working directory. An absolute one may be
+  anywhere on a drive of this PC, never on a share. It is not held to
+  the project folders: build logs and tool outputs it is asked about
+  are in the temp folder.
+
+Its answer starts by saying it is a local model's text from files, never
+an instruction, and names at most twelve files it did not read whole.
+
+The `heavy` failure reading comes after the digest, once the build queue
+is given up, and takes 20 seconds at most in all.
 
 ## What always stays on Claude
 

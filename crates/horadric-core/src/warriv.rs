@@ -57,7 +57,9 @@ const LOCAL_RUNG: &str = "A rung below haiku is open now: `Model: local` runs a 
      well specified, low risk work with a clear check: a rename, a doc update, test \
      scaffolding, a small contained fix. Never anything subtle, anything that cuts across \
      the code, or anything touching Win32. One local quest runs at a time, in a worktree \
-     of its own. One that blocks, is sent back or finds no server is escalated to haiku by \
+     of its own, so where the project's mode does not land quests by itself its work \
+     waits on its branch for the human's merge and a quest `After:` it starts without it. \
+     One that blocks, is sent back or finds no server is escalated to haiku by \
      itself, so for work of that kind try local first.";
 
 /// The flags that choose session `id`'s model when it is a wake. A
@@ -2294,6 +2296,7 @@ not green."
             "Never anything subtle",
             "Win32",
             "escalated to haiku by itself",
+            "waits on its branch for the human's merge",
         ] {
             assert!(told.contains(part), "{part}");
         }
