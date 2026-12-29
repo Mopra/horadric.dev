@@ -963,8 +963,8 @@ pub fn clock(ms: u64, offset: i64) -> String {
 }
 
 /// A notice as its one quiet line. On a session a model server answers
-/// (`local`) a failed call is the server's, never one of Claude's limits
-/// or services.
+/// (`local`) a retry says what the server did, where one of Claude's
+/// quotes the API.
 pub fn notice(n: &Notice, local: bool) -> String {
     match n {
         Notice::Retrying {
@@ -978,9 +978,6 @@ pub fn notice(n: &Notice, local: bool) -> String {
             horadric_core::folio::local_retry_why(*status, error),
             (*delay_ms as f64 / 1000.0).ceil()
         ),
-        Notice::ApiError { kind, .. } if local => {
-            horadric_core::folio::local_error_title(kind).to_string()
-        }
         Notice::Compacted {
             trigger,
             pre_tokens,
@@ -1778,12 +1775,11 @@ mod tests {
             error: "authentication_failed".into(),
         };
         assert!(notice(&refused, true).starts_with("The local server refused the token."));
-        let limit = Notice::ApiError {
-            kind: "rate_limit".into(),
+        let busy = Notice::ApiError {
+            kind: horadric_core::session::LOCAL_BUSY.into(),
             text: String::new(),
         };
-        assert_eq!(notice(&limit, false), "Usage limit reached");
-        assert_eq!(notice(&limit, true), "Local server busy");
+        assert_eq!(notice(&busy, true), "Local server busy");
     }
 
     #[test]

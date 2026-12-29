@@ -244,14 +244,13 @@ pub enum Notice {
 pub const LOCAL_REFUSED: &str =
     "The local server refused the token. Add the server again in the Account menu with the right one.";
 
-/// What a [`Notice::ApiError`] of `kind` is called on a session a model
-/// server answers. None of Claude's limits or services are in it.
+/// What a failure of a model server's is called, by the kinds
+/// [`crate::session::local_failure`] gives. None of Claude's limits,
+/// logins or services are in it.
 pub fn local_error_title(kind: &str) -> &'static str {
     match kind {
-        "rate_limit" | "overloaded" => "Local server busy",
-        "authentication_failed" => "The local server refused the token",
-        "invalid_request" => "The local server refused the request",
-        "max_output_tokens" => "Reply cut short",
+        crate::session::LOCAL_BUSY => "Local server busy",
+        crate::session::LOCAL_REFUSED => "The local server refused the token",
         _ => "Local server is not answering",
     }
 }
@@ -260,20 +259,31 @@ pub fn local_error_title(kind: &str) -> &'static str {
 /// from the status and error an `api_retry` carries. With no status
 /// nothing answered at all.
 pub fn local_retry_why(status: Option<u64>, error: &str) -> &'static str {
-    match (status, error) {
-        (Some(401 | 403), _) | (_, "authentication_failed") => {
-            local_error_title("authentication_failed")
-        }
-        (Some(429 | 503 | 529), _) | (_, "rate_limit" | "overloaded") => {
-            local_error_title("rate_limit")
-        }
-        _ => local_error_title("server_error"),
+    use crate::session::{LOCAL_BUSY, LOCAL_DOWN, LOCAL_REFUSED};
+    local_error_title(match (status, error) {
+        (Some(401 | 403), _) | (_, "authentication_failed") => LOCAL_REFUSED,
+        (Some(429 | 503 | 529), _) | (_, "rate_limit" | "overloaded") => LOCAL_BUSY,
+        _ => LOCAL_DOWN,
+    })
+}
+
+/// The kind a failed call is on a session a model server answers. The
+/// CLI names a server it could not reach no more closely than `unknown`,
+/// so there its own words tell.
+fn local_api_kind<'a>(kind: &'a str, text: &str) -> &'a str {
+    let text = text.to_ascii_lowercase();
+    let unreached = ["connection error", "econnrefused", "fetch failed", "timed out"];
+    match kind {
+        "unknown" if unreached.iter().any(|w| text.contains(w)) => crate::session::LOCAL_DOWN,
+        kind => crate::session::local_failure(kind),
     }
 }
 
 /// What a [`Notice::ApiError`] of `kind` is called.
 pub fn api_error_title(kind: &str) -> &'static str {
+    use crate::session::{LOCAL_BUSY, LOCAL_DOWN, LOCAL_REFUSED};
     match kind {
+        LOCAL_BUSY | LOCAL_REFUSED | LOCAL_DOWN => local_error_title(kind),
         "rate_limit" => "Usage limit reached",
         "billing_error" => "Billing problem",
         "safeguard" => "Refused by the cyber safeguard",
@@ -1568,7 +1578,10 @@ impl Folio {
         // Keep the whole message: it carries the `[cyber]` marker and any
         // `req_` / `msg_` ids an appeal later reads back off the notice.
         let text = text_in(&v["message"]).trim().to_string();
-        let kind = if crate::session::is_safeguard(kind, &text) {
+        let kind = if self.local {
+            // Named here, so every view of the notice says it alike.
+            local_api_kind(kind, &text)
+        } else if crate::session::is_safeguard(kind, &text) {
             self.safeguard = Some(crate::session::SafeguardRefusal::from_text(&text));
             crate::session::SAFEGUARD
         } else {
@@ -4836,6 +4849,41 @@ mod tests {
             .filter(|n| matches!(n, Notice::Info(t) if t == LOCAL_REFUSED))
             .collect();
         assert_eq!(said.len(), 1);
+    }
+
+    #[test]
+    fn a_model_servers_failed_call_is_never_claudes_limit() {
+        let said = |local: bool, kind: &str, text: &str| {
+            let mut f = Folio::new();
+            f.local = local;
+            f.push_prompt("hi");
+            let error = serde_json::json!({
+                "type": "assistant",
+                "error": kind,
+                "message": {"id": "m1", "model": "<synthetic>", "role": "assistant",
+                    "content": [{"type": "text", "text": text}]},
+            });
+            f.feed(&error.to_string());
+            let title = notices(&f).iter().find_map(|n| match n {
+                Notice::ApiError { kind, .. } => Some(api_error_title(kind)),
+                _ => None,
+            });
+            title.unwrap_or_default()
+        };
+        assert_eq!(said(false, "rate_limit", "You've hit your limit"), "Usage limit reached");
+        assert_eq!(said(true, "rate_limit", "429 busy"), "Local server busy");
+        assert_eq!(said(true, "server_error", "500"), "Local server is not answering");
+        assert_eq!(
+            said(true, "unknown", "API Error: Connection error."),
+            "Local server is not answering"
+        );
+        assert_eq!(said(true, "unknown", "Prompt is too long"), "API error");
+        assert_eq!(said(false, "unknown", "API Error: Connection error."), "API error");
+        assert_eq!(
+            local_retry_why(Some(401), "authentication_failed"),
+            "The local server refused the token"
+        );
+        assert_eq!(local_retry_why(None, "unknown"), "Local server is not answering");
     }
 
     #[test]
