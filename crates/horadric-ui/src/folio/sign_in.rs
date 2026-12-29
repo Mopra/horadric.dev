@@ -289,9 +289,9 @@ pub(super) fn tend() {
         })
     });
     let who = who.unwrap_or_else(|| "Logged in to Claude.".to_string());
-    super::restart(&owner, &who, true);
+    super::restart(&owner, Some(&who), true);
     for id in waiting.iter().filter(|w| **w != owner) {
-        super::restart(id, &who, false);
+        super::restart(id, Some(&who), false);
     }
 }
 

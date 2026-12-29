@@ -793,8 +793,9 @@ pub fn refusal(id: &str) -> Option<horadric_core::session::SafeguardRefusal> {
 /// Starts session `id`'s claude.exe again on its conversation, so it
 /// reads a new login, saying `said` first. One that ended starts at once,
 /// one at rest once it has ended; one at work or asking is left alone.
-/// `show` brings it to the stage.
-fn restart(id: &str, said: &str, show: bool) {
+/// `show` brings it to the stage. True when it starts again, now or once
+/// it has ended, and false when nothing was done.
+fn restart(id: &str, said: Option<&str>, show: bool) -> bool {
     // Some(true) starts it now, Some(false) once claude.exe has ended.
     let how = with(id, |c| {
         if c.to_terminal || c.restarting || c.pending.is_some() || c.loading.is_some() {
@@ -814,24 +815,30 @@ fn restart(id: &str, said: &str, show: bool) {
     })
     .flatten();
     let Some(now) = how else {
-        return;
+        return false;
     };
-    sign_in::greet(id, said);
+    if let Some(said) = said {
+        sign_in::greet(id, said);
+    }
     if now {
         app::push(Input::FolioRestart(id.to_string(), show));
     }
+    true
 }
 
 /// Ends session `id`'s claude.exe so the app starts it again on another
-/// backend, on the same conversation, saying `said` first once it is up.
-/// False when it cannot be let go now: a turn runs, an ask waits, or its
-/// history is still being read.
-pub fn move_over(id: &str, said: &str) -> bool {
+/// backend, on the same conversation. False when it cannot be let go
+/// now: a turn runs, an ask waits, or its history is still being read.
+/// True means it does start again, also for one with no host, which
+/// starts at once: the caller changes the backend on that word, so it
+/// must never be false for a chat that restarts. What the chat says of
+/// the move is the app's to give with [`greet`] as it comes back, when
+/// it knows what it came back on.
+pub fn move_over(id: &str) -> bool {
     if !with(id, |c| c.between_turns() && !c.ended && c.pending.is_none()).unwrap_or(false) {
         return false;
     }
-    restart(id, said, true);
-    with(id, |c| c.restarting).unwrap_or(false)
+    restart(id, None, true)
 }
 
 /// Lets go of every Folio, as the app reloads or quits keeping its
@@ -1293,7 +1300,7 @@ fn drain() {
         }
     }
     for id in rehook {
-        restart(&id, "Each Edit and Write now waits for you.", false);
+        restart(&id, Some("Each Edit and Write now waits for you."), false);
     }
     // Before the repaint, which draws over the page that burns.
     for id in banished {

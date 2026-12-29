@@ -1301,6 +1301,7 @@ fn run_app(port: u16, reload: bool) -> windows::core::Result<()> {
             warmed: Arc::default(),
             warm_turn: 0,
             cold_specs: HashMap::new(),
+            moved: HashMap::new(),
             local_talks: store::local_talks(),
             move_asked: None,
             carry_first: None,
@@ -4744,6 +4745,10 @@ struct App {
     warmed: Arc<Mutex<Vec<Warmed>>>,
     /// Numbers the waits, see [`Warming::turn`].
     warm_turn: u64,
+    /// What a chat moved to another backend says once it is back, with
+    /// the backend it was moved to. Kept until it really starts there:
+    /// a move to a model server waits for the model first.
+    moved: HashMap<String, (Backend, String)>,
     /// How a new session that waits for its model was asked to start,
     /// kept until it really does: the wait is over long after the call
     /// that started it returned.
@@ -10289,6 +10294,11 @@ impl App {
             at: rewound.and_then(|(r, _)| r.keep),
             backend: self.backend_of(id),
         };
+        if let Some((to, said)) = self.moved.remove(id) {
+            if to == tag.backend {
+                crate::folio::greet(id, &said);
+            }
+        }
         if let Err(e) = crate::folio::open_with(id, &dir, tag, &options, start.prompt) {
             // A tile that was there before, a terminal going on as a chat or
             // a paused one resuming, stays, paused, for a click to try again.
@@ -10554,11 +10564,13 @@ impl App {
         if from == m.to || !self.folios.contains_key(&m.id) {
             return;
         }
-        let said = horadric_core::folio::models::moved_line(&m.to, &m.label);
         // False when a turn began meanwhile: nothing is changed then.
-        if !crate::folio::move_over(&m.id, &said) {
+        if !crate::folio::move_over(&m.id) {
             return;
         }
+        // Said once the chat is back, and only if it is back on this.
+        let said = horadric_core::folio::models::moved_line(&m.to, &m.label);
+        self.moved.insert(m.id.clone(), (m.to.clone(), said));
         let conversation = crate::folio::conversation(&m.id);
         if let Ok(mut r) = self.shared.registry.lock() {
             if let Some(s) = r.get_mut(&m.id) {
