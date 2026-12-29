@@ -319,6 +319,16 @@ struct StreamState {
     headed: bool,
 }
 
+/// Ends the body when the last clone goes, whoever else holds the socket.
+/// The watch's copy of it is one a program the app starts inherits, so
+/// closing our handles alone left the CLI waiting for as long as that
+/// program ran, and reset when it exited.
+impl Drop for StreamState {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Write);
+    }
+}
+
 /// One line of the [`SecretStream`] wire, as the CLI reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
@@ -455,9 +465,7 @@ impl SecretStream {
 
     fn close(self) {
         if let Ok(mut guard) = self.inner.lock() {
-            if let Some(state) = guard.take() {
-                let _ = state.stream.shutdown(std::net::Shutdown::Write);
-            }
+            *guard = None;
         }
     }
 }
@@ -2339,6 +2347,44 @@ mod tests {
         let lines = secret_run_lines(port, rx, true);
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines.iter().all(|l| !l.starts_with("x ")));
+    }
+
+    /// The program a run starts inherits the watch's copy of the connection.
+    /// A run the app then drops must still end for the CLI at once, not
+    /// when that program exits.
+    #[cfg(windows)]
+    #[test]
+    fn a_dropped_secret_run_ends_though_a_child_holds_the_connection() {
+        let (port, rx) = start_with_new();
+        let app = thread::spawn(move || match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Command::SecretRun(call)) => {
+                let mut out = call.out;
+                out.watch_gone(Arc::new(AtomicBool::new(false)));
+                let child = std::process::Command::new("ping")
+                    .args(["-n", "6", "127.0.0.1"])
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                out.out(b"[A]\n").unwrap();
+                drop(out);
+                (child, std::time::Instant::now())
+            }
+            other => panic!("{other:?}"),
+        });
+        let body =
+            json!({ "key": "k", "names": ["A"], "program": "gh", "args": [], "cwd": "C:/x" });
+        let headers = [(COMMAND_HEADER, "secret-run"), (SESSION_HEADER, "tile-s")];
+        let (status, reader) =
+            client::open(port, SECRET_RUN_PATH, &headers, &body.to_string()).unwrap();
+        // Stops at the first error: a reset is given again on every read.
+        let lines: io::Result<Vec<String>> = reader.lines().collect();
+        let finished = std::time::Instant::now();
+        let (mut child, dropped) = app.join().unwrap();
+        let _ = child.kill();
+        assert_eq!(status, 200);
+        assert_eq!(lines.unwrap().len(), 1);
+        let waited = finished.saturating_duration_since(dropped);
+        assert!(waited < Duration::from_secs(2), "waited {waited:?}");
     }
 
     #[test]
