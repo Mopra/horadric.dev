@@ -44,13 +44,29 @@ pub fn launch_name(model: &str) -> String {
     format!("local:{}", model.replace([' ', ','], "_"))
 }
 
+/// Every variable through which Claude Code picks a model: the session's
+/// own, each alias, and the one subagents run on. A local launch points
+/// all of them at its one model, since any left alone names a model of
+/// Claude's the server does not have.
+pub const MODEL_ENV: [&str; 6] = [
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+];
+
 /// What a Claude Code session starts with to use `model` on the server at
 /// `url`. Every model alias points at the one model, so background work
 /// (titles, summaries, subagents on Haiku) stays on the server instead of
 /// reaching for Anthropic. The experimental betas are off because a server
 /// that does not know a beta field answers 400, and the nonessential
 /// traffic is off because it goes to Anthropic. An empty API key
-/// hides one from the user's own environment, which would win.
+/// hides one from the user's own environment, which would win. The
+/// attribution header is off because it changes from turn to turn at the
+/// head of the prompt, and a local server would lose its prompt cache to
+/// it and read the whole conversation again every turn.
 ///
 /// A known context sets the window Claude Code assumes for the model,
 /// which it compacts at, whatever its size. The auto-compact window is
@@ -68,13 +84,11 @@ pub fn env(
         pair("ANTHROPIC_BASE_URL", url),
         pair("ANTHROPIC_AUTH_TOKEN", token.unwrap_or(NO_TOKEN)),
         pair("ANTHROPIC_API_KEY", ""),
-        pair("ANTHROPIC_MODEL", model),
     ];
-    for alias in ["OPUS", "SONNET", "HAIKU"] {
-        env.push(pair(&format!("ANTHROPIC_DEFAULT_{alias}_MODEL"), model));
-    }
+    env.extend(MODEL_ENV.iter().map(|name| pair(name, model)));
     env.push(pair("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1"));
     env.push(pair("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"));
+    env.push(pair("CLAUDE_CODE_ATTRIBUTION_HEADER", "0"));
     if let Some(n) = context {
         env.push(pair("CLAUDE_CODE_MAX_CONTEXT_TOKENS", &n.to_string()));
         if n >= AUTO_COMPACT_MIN {
@@ -520,17 +534,13 @@ mod tests {
         assert_eq!(get("ANTHROPIC_BASE_URL"), Some(URL));
         assert_eq!(get("ANTHROPIC_AUTH_TOKEN"), Some("secret"));
         assert_eq!(get("ANTHROPIC_API_KEY"), Some(""));
-        for k in [
-            "ANTHROPIC_MODEL",
-            "ANTHROPIC_DEFAULT_OPUS_MODEL",
-            "ANTHROPIC_DEFAULT_SONNET_MODEL",
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-        ] {
+        for k in MODEL_ENV {
             assert_eq!(get(k), Some(MODEL), "{k}");
         }
         assert_eq!(get("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"), Some("1"));
         assert_eq!(get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"), Some("1"));
-        assert_eq!(env.len(), 9);
+        assert_eq!(get("CLAUDE_CODE_ATTRIBUTION_HEADER"), Some("0"));
+        assert_eq!(env.len(), 12);
     }
 
     #[test]
