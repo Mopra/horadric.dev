@@ -41,11 +41,16 @@ pub fn model_or(saved: Option<&str>, default: &str) -> String {
 }
 
 /// Whether `m` can stand as a model's name: letters, digits and the few
-/// marks model names use, so a setting never smuggles in a flag.
+/// marks model names use, so a setting never smuggles in a flag. The
+/// colon, slash and at sign are there for local models, which are named
+/// like `qwen3:14b` and `qwen/qwen3-coder-30b`; none of them means
+/// anything to a shell or a flag parser inside a word.
 pub fn is_model_word(m: &str) -> bool {
-    !m.starts_with('-')
-        && m.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '[' | ']'))
+    !m.is_empty()
+        && !m.starts_with('-')
+        && m.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':' | '/' | '@' | '[' | ']')
+        })
 }
 
 /// The models a Settings list offers, by id and label, with `saved` kept
@@ -200,6 +205,46 @@ mod tests {
             DOER_MODEL
         );
         assert_eq!(model_or(Some("opus --x"), DOER_MODEL), DOER_MODEL);
+    }
+
+    #[test]
+    fn a_local_models_name_is_a_model_word() {
+        for name in [
+            "qwen3:14b",
+            "qwen/qwen3-coder-30b",
+            "hf.co/acon96/Home-Llama-3.2-3B:q8_0",
+            "meta/muse-glimmer-1.5@q4_k_m",
+            "opus[1m]",
+        ] {
+            assert!(is_model_word(name), "{name}");
+            assert_eq!(model_or(Some(name), TALKER_MODEL), name);
+        }
+        for bad in [
+            "",
+            "-m",
+            "--model=opus",
+            "two words",
+            "a\tb",
+            "a;b",
+            "a|b",
+            "a&b",
+            "a$b",
+            "a`b",
+            "a\"b",
+            "a'b",
+            "a\\b",
+            "a=b",
+            "a,b",
+            "a>b",
+            "a*b",
+            "a%b",
+            "a(b)",
+            "a\nb",
+            "qwen3:14b ",
+            "mod\u{e8}le",
+        ] {
+            assert!(!is_model_word(bad), "{bad:?}");
+        }
     }
 
     #[test]
