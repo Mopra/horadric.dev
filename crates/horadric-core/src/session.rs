@@ -125,12 +125,32 @@ pub fn safeguard_ids(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// How a turn failed on a session a model server answers. None of
+/// Claude's limits, logins or services are in it, so the kinds are its
+/// own: its tile never says them, and no account is switched for it.
+pub const LOCAL_BUSY: &str = "local_busy";
+pub const LOCAL_REFUSED: &str = "local_refused";
+pub const LOCAL_DOWN: &str = "local_down";
+
+/// The `StopFailure` kind `kind` is on a session a model server answers.
+pub fn local_failure(kind: &str) -> &str {
+    match kind {
+        RATE_LIMIT | "overloaded" => LOCAL_BUSY,
+        "authentication_failed" | "oauth_org_not_allowed" | "account_on_hold" => LOCAL_REFUSED,
+        "server_error" | "billing_error" | "cloud_credential_error" => LOCAL_DOWN,
+        other => other,
+    }
+}
+
 /// A `StopFailure` kind in words a tile can say, where the kind tells the
 /// human what to do or what to wait for. None for a kind that says no
 /// more than "it failed".
 pub fn failure_words(kind: &str) -> Option<&'static str> {
     Some(match kind {
         RATE_LIMIT => "rate limit",
+        LOCAL_BUSY => "local server busy",
+        LOCAL_REFUSED => "local server refused the token",
+        LOCAL_DOWN => "local server is not answering",
         SAFEGUARD => "safeguard refused",
         "authentication_failed" => "sign in again",
         "oauth_org_not_allowed" => "organisation not allowed",
@@ -733,6 +753,8 @@ impl Session {
                 let kind = if is_safeguard(&kind, full.unwrap_or_default()) {
                     self.safeguard = Some(SafeguardRefusal::from_text(full.unwrap_or_default()));
                     SAFEGUARD.to_string()
+                } else if self.backend.is_local() {
+                    local_failure(&kind).to_string()
                 } else {
                     kind
                 };
@@ -1461,6 +1483,24 @@ mod tests {
         s.apply(&hook(r#"{"session_id":"c1","hook_event_name":"StopFailure","error":"invalid_request","last_assistant_message":"API Error: bad\nmore"}"#), now());
         assert_eq!(s.last_line, "API Error: bad");
         assert_eq!(failure_words("unknown"), None);
+        // A model server's failures are never Claude's limit or login.
+        assert_eq!(local_failure("rate_limit"), LOCAL_BUSY);
+        assert_eq!(local_failure("authentication_failed"), LOCAL_REFUSED);
+        assert_eq!(local_failure("server_error"), LOCAL_DOWN);
+        assert_eq!(local_failure("max_output_tokens"), "max_output_tokens");
+        assert_eq!(failure_words(LOCAL_DOWN), Some("local server is not answering"));
+        let mut local = Session::new("l1", "x", "C:/p/x");
+        local.backend = crate::backend::Backend::Local {
+            server: "http://localhost:11434".into(),
+        };
+        let mut failed = HookEvent::synthetic("StopFailure");
+        failed.error_type = Some("rate_limit".into());
+        local.apply(&failed, SystemTime::now());
+        assert!(!local.limited());
+        assert_eq!(
+            local.phase,
+            Phase::Waiting(WaitReason::Error(LOCAL_BUSY.into()))
+        );
     }
 
     #[test]

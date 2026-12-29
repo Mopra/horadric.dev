@@ -256,13 +256,18 @@ pub fn local_error_title(kind: &str) -> &'static str {
     }
 }
 
-/// What a retry is called on a session a model server answers, from the
-/// status and error an `api_retry` carries.
+/// Why the CLI tries a call again on a session a model server answers,
+/// from the status and error an `api_retry` carries. With no status
+/// nothing answered at all.
 pub fn local_retry_why(status: Option<u64>, error: &str) -> &'static str {
     match (status, error) {
-        (Some(401 | 403), _) | (_, "authentication_failed") => "the local server refused the token",
-        (Some(429 | 503 | 529), _) | (_, "rate_limit" | "overloaded") => "the local server is busy",
-        _ => "the local server is not answering",
+        (Some(401 | 403), _) | (_, "authentication_failed") => {
+            local_error_title("authentication_failed")
+        }
+        (Some(429 | 503 | 529), _) | (_, "rate_limit" | "overloaded") => {
+            local_error_title("rate_limit")
+        }
+        _ => local_error_title("server_error"),
     }
 }
 

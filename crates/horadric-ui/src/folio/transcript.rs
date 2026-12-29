@@ -1282,12 +1282,12 @@ impl Ctx<'_> {
         y + 4.0
     }
 
-    unsafe fn notice(&self, n: &horadric_core::folio::Notice, cw: f32) -> Scene {
+    unsafe fn notice(&self, n: &horadric_core::folio::Notice, local: bool, cw: f32) -> Scene {
         if let horadric_core::folio::Notice::ApiError { text, .. } = n {
-            return self.api_error(&flow::notice(n), text, cw);
+            return self.api_error(&flow::notice(n, local), text, cw);
         }
         let mut s = Scene::default();
-        let text = flow::notice(n);
+        let text = flow::notice(n, local);
         let Some(l) = self.one_line(&self.gfx.small, &text) else {
             return s;
         };
@@ -1729,7 +1729,7 @@ impl View {
                 Block::Footer { .. } => ctx.footer(i, b, open, &folio.blocks, st.verbose, lw),
                 Block::Aside { .. } => ctx.aside(b, lw),
                 Block::Shell(r) => ctx.shell(r, lw),
-                Block::Notice(n) => ctx.notice(n, lw),
+                Block::Notice(n) => ctx.notice(n, folio.local, lw),
                 Block::Raw(t) => ctx.raw(i, t, open, lw),
             };
             let live = live_runes(&mut scene);

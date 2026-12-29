@@ -2,7 +2,10 @@
 //! the permission modes in Shift+Tab's order, the model's name, and the
 //! context meter's words.
 
+use horadric_core::backend::Backend;
+use horadric_core::folio::models::LOCAL_MARK;
 use horadric_core::folio::{ContextUsage, ModelInfo};
+use horadric_core::local_llm::shown_name;
 
 /// The permission modes in the order Shift+Tab walks them, with what the
 /// control calls each.
@@ -15,25 +18,25 @@ pub const MODES: &[(&str, &str)] = &[
 ];
 
 const BYPASS: &str = "bypassPermissions";
+/// Auto has a classifier of Anthropic's judge each step, which no model
+/// server runs, though Claude Code lists the mode for its models too.
+const AUTO: &str = "auto";
 
 /// The mode after `now` for Shift+Tab. Bypass is in the round only when
-/// the session was started allowed to bypass.
-pub fn next_mode(now: &str, bypass: bool) -> &'static str {
-    let round: Vec<&'static str> = MODES
-        .iter()
-        .map(|(m, _)| *m)
-        .filter(|m| bypass || *m != BYPASS)
-        .collect();
+/// the session was started allowed to bypass, Auto only when Claude
+/// answers it and not a model server (`local`).
+pub fn next_mode(now: &str, bypass: bool, local: bool) -> &'static str {
+    let round: Vec<&'static str> = modes(bypass, local).map(|(m, _)| m).collect();
     let at = round.iter().position(|m| *m == now);
     round[at.map_or(0, |i| (i + 1) % round.len())]
 }
 
 /// The modes the picker offers.
-pub fn modes(bypass: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+pub fn modes(bypass: bool, local: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
     MODES
         .iter()
         .copied()
-        .filter(move |(m, _)| bypass || *m != BYPASS)
+        .filter(move |(m, _)| (bypass || *m != BYPASS) && !(local && *m == AUTO))
 }
 
 pub fn mode_label(mode: &str) -> &str {
@@ -44,8 +47,22 @@ pub fn mode_label(mode: &str) -> &str {
 }
 
 /// What the model control says: the picked model's short name, else the
-/// id the CLI runs, shortened.
-pub fn model_label(id: Option<&str>, picked: Option<&str>, models: &[ModelInfo]) -> String {
+/// id the CLI runs, shortened. On a model server it is the name the human
+/// picked it by, marked as local.
+pub fn model_label(
+    backend: &Backend,
+    id: Option<&str>,
+    picked: Option<&str>,
+    models: &[ModelInfo],
+) -> String {
+    let name = claude_label(id, picked, models);
+    match backend.is_local() {
+        true => format!("{} \u{b7} {LOCAL_MARK}", shown_name(&name)),
+        false => name,
+    }
+}
+
+fn claude_label(id: Option<&str>, picked: Option<&str>, models: &[ModelInfo]) -> String {
     if let Some(m) = picked.and_then(|p| models.iter().find(|m| m.value == p)) {
         return short_name(&m.display_name);
     }
@@ -177,24 +194,34 @@ mod tests {
 
     #[test]
     fn shift_tab_walks_the_modes_and_wraps() {
-        assert_eq!(next_mode("default", false), "acceptEdits");
-        assert_eq!(next_mode("acceptEdits", false), "plan");
-        assert_eq!(next_mode("plan", false), "auto");
-        assert_eq!(next_mode("auto", false), "default");
-        assert_eq!(next_mode("auto", true), "bypassPermissions");
-        assert_eq!(next_mode("bypassPermissions", true), "default");
+        assert_eq!(next_mode("default", false, false), "acceptEdits");
+        assert_eq!(next_mode("acceptEdits", false, false), "plan");
+        assert_eq!(next_mode("plan", false, false), "auto");
+        assert_eq!(next_mode("auto", false, false), "default");
+        assert_eq!(next_mode("auto", true, false), "bypassPermissions");
+        assert_eq!(next_mode("bypassPermissions", true, false), "default");
+    }
+
+    #[test]
+    fn a_model_server_is_never_offered_auto() {
+        assert_eq!(next_mode("plan", false, true), "default");
+        assert_eq!(next_mode("plan", true, true), "bypassPermissions");
+        // One left in Auto by its start walks out of it.
+        assert_eq!(next_mode("auto", false, true), "default");
+        assert!(modes(true, true).all(|(m, _)| m != "auto"));
+        assert_eq!(modes(false, true).count(), 3);
     }
 
     #[test]
     fn an_unknown_mode_goes_to_the_first() {
-        assert_eq!(next_mode("", false), "default");
-        assert_eq!(next_mode("bypassPermissions", false), "default");
+        assert_eq!(next_mode("", false, false), "default");
+        assert_eq!(next_mode("bypassPermissions", false, false), "default");
     }
 
     #[test]
     fn the_picker_offers_bypass_only_when_allowed() {
-        assert_eq!(modes(false).count(), 4);
-        assert_eq!(modes(true).count(), 5);
+        assert_eq!(modes(false, false).count(), 4);
+        assert_eq!(modes(true, false).count(), 5);
         assert_eq!(mode_label("plan"), "Plan");
         assert_eq!(mode_label("odd"), "odd");
     }
@@ -215,24 +242,51 @@ mod tests {
             model("opus", "claude-opus-5-5", "Opus 5.5"),
             model("haiku", "claude-haiku-4-5", "Haiku 4.5"),
         ];
-        assert_eq!(model_label(Some("x"), Some("default"), &models), "Default");
+        let c = Backend::Claude;
+        assert_eq!(model_label(&c, Some("x"), Some("default"), &models), "Default");
         assert_eq!(
-            model_label(Some("claude-opus-5-5"), None, &models),
+            model_label(&c, Some("claude-opus-5-5"), None, &models),
             "Opus 5.5"
         );
         assert_eq!(
-            model_label(Some("claude-sonnet-4-5-20250929"), None, &models),
+            model_label(&c, Some("claude-sonnet-4-5-20250929"), None, &models),
             "Sonnet 4.5"
         );
-        assert_eq!(model_label(None, None, &[]), "Model");
-        assert_eq!(model_label(None, None, &models), "Default");
+        assert_eq!(model_label(&c, None, None, &[]), "Model");
+        assert_eq!(model_label(&c, None, None, &models), "Default");
+    }
+
+    #[test]
+    fn a_model_servers_model_keeps_its_name_and_is_marked_local() {
+        let local = Backend::Local {
+            server: "http://localhost:11434".into(),
+        };
+        let copy = horadric_core::local_llm::run_name(
+            horadric_core::backend::Kind::Ollama,
+            "qwen3-coder:30b",
+        );
+        let models = vec![
+            model("default", &copy, "Default"),
+            model(&copy, &copy, &copy),
+        ];
+        assert_eq!(
+            model_label(&local, Some(&copy), None, &models),
+            "qwen3-coder:30b \u{b7} local"
+        );
+        assert_eq!(
+            model_label(&local, Some("qwen3-coder-30b"), None, &[]),
+            "qwen3-coder-30b \u{b7} local"
+        );
+        assert_eq!(model_label(&local, None, None, &[]), "Model \u{b7} local");
     }
 
     #[test]
     fn ids_read_as_names() {
         assert_eq!(pretty_id("claude-opus-5-5"), "Opus 5.5");
         assert_eq!(pretty_id("claude-opus-4-6[1m]"), "Opus 4.6");
-        assert_eq!(pretty_id("custom"), "Custom");
+        // Not one of Claude's: left as it is written.
+        assert_eq!(pretty_id("custom"), "custom");
+        assert_eq!(pretty_id("qwen3-coder-30b"), "qwen3-coder-30b");
     }
 
     #[test]

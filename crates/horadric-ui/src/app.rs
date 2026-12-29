@@ -2365,6 +2365,11 @@ fn tile_menu(id: &str) {
         })
         .into_iter()
         .collect();
+    // One on a model server costs nothing Claude Code can reckon, so it
+    // says what answers it where the others say what they cost.
+    if let Some(line) = with_app(|app| app.local_line(id)).flatten() {
+        said.push(Item::Disabled(line));
+    }
     if let Some(line) = with_app(|app| app.last_turn_line(id)).flatten() {
         said.push(Item::Disabled(line));
     }
@@ -8546,7 +8551,36 @@ impl App {
     /// status line. None before it has spent anything.
     fn cost_of(&self, id: &str) -> Option<f64> {
         let r = self.shared.registry.lock().ok()?;
-        r.get(id)?.status.as_ref()?.cost.filter(|&c| c > 0.0)
+        // Claude Code prices a model it does not know as one of Claude's,
+        // so a model server's figure is made up.
+        let s = r.get(id).filter(|s| s.backend.is_claude())?;
+        s.status.as_ref()?.cost.filter(|&c| c > 0.0)
+    }
+
+    /// What answers a session on a model server, for its tile's menu:
+    /// "qwen3:14b \u{b7} local, on localhost:11434".
+    fn local_line(&self, id: &str) -> Option<String> {
+        let (backend, running) = {
+            let r = self.shared.registry.lock().ok()?;
+            let s = r.get(id)?;
+            let running = s.status.as_ref().and_then(|st| st.model.clone());
+            (s.backend.clone(), running)
+        };
+        let host = horadric_core::local_llm::host_of(backend.server()?).to_string();
+        let args = (self.folio_args.get(id))
+            .or_else(|| self.consoles.get(id).map(|c| &c.args))
+            .or_else(|| self.paused.get(id).map(|p| &p.args));
+        let launched = args.and_then(|a| {
+            a.iter()
+                .find_map(|a| a.strip_prefix("--model=").map(str::to_string))
+        });
+        Some(match running.or(launched) {
+            Some(m) => format!(
+                "{}, on {host}",
+                horadric_core::folio::models::shown(&backend, &m)
+            ),
+            None => format!("A local model, on {host}"),
+        })
     }
 
     /// What the last turn spent, as OpenTelemetry told it request by
@@ -8559,6 +8593,16 @@ impl App {
         } else {
             "requests"
         };
+        if r.get(id)?.backend.is_local() {
+            let tokens = horadric_core::hireling::tokens;
+            let read = t.input + t.cache_read + t.cache_creation;
+            return Some(format!(
+                "Last turn {} in, {} out, {} {requests}",
+                tokens(read),
+                tokens(t.output),
+                t.requests
+            ));
+        }
         let cost = horadric_core::usage::format_cost(t.cost);
         Some(format!("Last turn {cost}, {} {requests}", t.requests))
     }
@@ -8568,7 +8612,7 @@ impl App {
         let r = self.shared.registry.lock().ok()?;
         let sum: f64 = r
             .all()
-            .filter(|s| project_key(s) == key)
+            .filter(|s| project_key(s) == key && s.backend.is_claude())
             .filter_map(|s| s.status.as_ref()?.cost)
             .sum();
         (sum > 0.0).then_some(sum)

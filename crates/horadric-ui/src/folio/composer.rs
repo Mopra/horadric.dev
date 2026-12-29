@@ -1403,6 +1403,11 @@ fn set_effort(chat: &mut Chat, level: &str) {
 
 /// The model's effort levels, from what `initialize` listed.
 fn effort_levels(chat: &Chat) -> Vec<String> {
+    // Claude Code lists Claude's levels for a model server's models too,
+    // which take none.
+    if chat.backend.is_local() {
+        return Vec::new();
+    }
     let models = &chat.folio.info.models;
     let current = chat.input.model.as_deref();
     let m = current
@@ -1436,6 +1441,7 @@ fn settings_items(chat: &Chat) -> Vec<Item> {
     let mode = chat.folio.permission_mode();
     let mode = if mode.is_empty() { "default" } else { mode };
     let model = controls::model_label(
+        &chat.backend,
         chat.folio.model.as_deref(),
         chat.input.model.as_deref(),
         &chat.folio.info.models,
@@ -1520,7 +1526,7 @@ fn picker_items(chat: &Chat, kind: MenuKind) -> Vec<Item> {
     match kind {
         MenuKind::Mode => {
             let now = chat.folio.permission_mode().to_string();
-            controls::modes(chat.input.bypass)
+            controls::modes(chat.input.bypass, chat.backend.is_local())
                 .map(|(m, label)| Item {
                     label: label.to_string(),
                     value: m.to_string(),
@@ -1646,7 +1652,8 @@ pub(super) fn on_char(key: &str, c: char, mods: Mods) {
             }
             '\t' if mods.shift => {
                 let now = chat.folio.permission_mode().to_string();
-                let next = controls::next_mode(&now, chat.input.bypass);
+                let next =
+                    controls::next_mode(&now, chat.input.bypass, chat.backend.is_local());
                 set_mode(chat, next);
                 edit = false;
             }

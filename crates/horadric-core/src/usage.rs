@@ -624,9 +624,13 @@ pub fn known_models() -> Vec<(String, String)> {
 }
 
 /// `claude-opus-5-5` is "Opus 5.5", `claude-sonnet-4-5-20250929` is
-/// "Sonnet 4.5".
+/// "Sonnet 4.5". An id that is not one of Claude's is a model server's,
+/// and reads as the human picked it: `qwen3-coder-30b` has no family and
+/// version to take apart.
 pub fn pretty_id(id: &str) -> String {
-    let rest = id.strip_prefix("claude-").unwrap_or(id);
+    let Some(rest) = id.strip_prefix("claude-") else {
+        return crate::local_llm::shown_name(id);
+    };
     let rest = rest.split('[').next().unwrap_or(rest);
     let mut parts = rest.split('-');
     let Some(family) = parts.next() else {

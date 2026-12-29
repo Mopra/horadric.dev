@@ -721,7 +721,11 @@ pub fn session_entry(s: &Session, project: &str, paused: bool) -> Value {
         entry["worktree"] = json!(true);
     }
     if let Some(model) = s.status.as_ref().and_then(Status::model_label) {
-        entry["model"] = json!(model);
+        // A phone is told a model server answers, as the tile is.
+        entry["model"] = match s.backend.is_local() {
+            true => json!(crate::folio::models::shown(&s.backend, &model)),
+            false => json!(model),
+        };
     }
     if !paused && s.phase.asks() {
         let ask = s
@@ -1479,6 +1483,17 @@ mod tests {
             ..Status::default()
         });
         assert_eq!(session_entry(&s, "x", false)["model"], "Opus 5.5 (high)");
+        s.backend = crate::backend::Backend::Local {
+            server: "http://localhost:11434".into(),
+        };
+        s.status = Some(Status {
+            model: Some("qwen3-coder-30b".into()),
+            ..Status::default()
+        });
+        assert_eq!(
+            session_entry(&s, "x", false)["model"],
+            "qwen3-coder-30b \u{b7} local"
+        );
     }
 
     #[test]

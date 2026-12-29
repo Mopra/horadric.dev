@@ -4144,6 +4144,12 @@ impl Painter<'_> {
             }
             _ => age,
         };
+        // A model server answers it: said in words where the age is, the
+        // one place a tile has for a word that is not its own.
+        let age = match s.backend.is_local() {
+            true => format!("{} \u{b7} {age}", horadric_core::folio::models::LOCAL_MARK),
+            false => age,
+        };
         let age_w = self.measure(gpu, &gpu.small, &age).min(top.w * 0.55);
         let name_rect = Rect::new(top.x, top.y, top.w - age_w - 8.0, top.h);
         // Its name says how it ended, in item colours, apart from the lamp.

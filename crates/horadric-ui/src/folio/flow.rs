@@ -962,9 +962,25 @@ pub fn clock(ms: u64, offset: i64) -> String {
     format!("{:02}:{:02}:{:02}", day / 3600, day % 3600 / 60, day % 60)
 }
 
-/// A notice as its one quiet line.
-pub fn notice(n: &Notice) -> String {
+/// A notice as its one quiet line. On a session a model server answers
+/// (`local`) a failed call is the server's, never one of Claude's limits
+/// or services.
+pub fn notice(n: &Notice, local: bool) -> String {
     match n {
+        Notice::Retrying {
+            attempt,
+            max_retries,
+            delay_ms,
+            status,
+            error,
+        } if local => format!(
+            "{}. Retrying, {attempt} of {max_retries}, in {:.0} s",
+            horadric_core::folio::local_retry_why(*status, error),
+            (*delay_ms as f64 / 1000.0).ceil()
+        ),
+        Notice::ApiError { kind, .. } if local => {
+            horadric_core::folio::local_error_title(kind).to_string()
+        }
         Notice::Compacted {
             trigger,
             pre_tokens,
@@ -1730,7 +1746,7 @@ mod tests {
             pre_tokens: 120_000,
             post_tokens: Some(30_000),
         };
-        assert_eq!(notice(&n), "Compacted, 120k to 30k tokens");
+        assert_eq!(notice(&n, false), "Compacted, 120k to 30k tokens");
         let r = Notice::Retrying {
             attempt: 2,
             max_retries: 10,
@@ -1738,7 +1754,36 @@ mod tests {
             status: Some(529),
             error: "overloaded".into(),
         };
-        assert_eq!(notice(&r), "Retrying, 2 of 10, in 2 s: 529 overloaded");
+        assert_eq!(notice(&r, false), "Retrying, 2 of 10, in 2 s: 529 overloaded");
+        assert_eq!(
+            notice(&r, true),
+            "Local server busy. Retrying, 2 of 10, in 2 s"
+        );
+        let dead = Notice::Retrying {
+            attempt: 1,
+            max_retries: 10,
+            delay_ms: 600,
+            status: None,
+            error: "unknown".into(),
+        };
+        assert_eq!(
+            notice(&dead, true),
+            "Local server is not answering. Retrying, 1 of 10, in 1 s"
+        );
+        let refused = Notice::Retrying {
+            attempt: 1,
+            max_retries: 10,
+            delay_ms: 600,
+            status: Some(401),
+            error: "authentication_failed".into(),
+        };
+        assert!(notice(&refused, true).starts_with("The local server refused the token."));
+        let limit = Notice::ApiError {
+            kind: "rate_limit".into(),
+            text: String::new(),
+        };
+        assert_eq!(notice(&limit, false), "Usage limit reached");
+        assert_eq!(notice(&limit, true), "Local server busy");
     }
 
     #[test]

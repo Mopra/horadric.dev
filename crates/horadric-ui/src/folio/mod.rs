@@ -306,7 +306,14 @@ impl Chat {
                     .collect()
             }),
             builds: self.folio.builds_at_work(),
-            failed: (self.folio.failed.clone()).map(|kind| (kind, self.folio.last_reply())),
+            // On a model server by its own kinds, as the tile keeps them.
+            failed: (self.folio.failed.clone()).map(|kind| {
+                let kind = match self.backend.is_local() {
+                    true => horadric_core::session::local_failure(&kind).to_string(),
+                    false => kind,
+                };
+                (kind, self.folio.last_reply())
+            }),
             ask: self.folio.first_ask(),
             model: self.folio.model.clone(),
             picked: self.folio.picked.clone(),
@@ -334,6 +341,10 @@ impl Chat {
             "chat".to_string()
         };
         match &self.folio.model {
+            Some(m) if self.backend.is_local() => {
+                let m = horadric_core::folio::models::shown(&self.backend, m);
+                format!("{state} \u{b7} {m}")
+            }
             Some(m) => format!("{state} \u{b7} {m}"),
             None => state,
         }
@@ -1223,7 +1234,9 @@ fn drain() {
             }
             // A replay's limits are old news, and the bars already had them.
             // A town's own login keeps its limits apart from the machine's.
-            if let Some(limits) = chat.folio.limits.take().filter(|_| chat.live) {
+            // Nor does a model server's work count against Claude's.
+            let counts = chat.live && chat.backend.is_claude();
+            if let Some(limits) = chat.folio.limits.take().filter(|_| counts) {
                 let now = crate::app::unix_now();
                 if !crate::town::hear_limits(&chat.dir.to_string_lossy(), &limits, now) {
                     tell.push(Input::Limits(limits));
