@@ -241,6 +241,11 @@ pub struct Session {
     /// restart goes on with it.
     #[serde(default)]
     pub runeword: Option<Runeword>,
+    /// What answers it, Claude or a model server. Chosen when it starts
+    /// and kept through every save and restart, see
+    /// [`crate::saved::SavedSession::backend`].
+    #[serde(default, skip_serializing_if = "crate::backend::Backend::is_claude")]
+    pub backend: crate::backend::Backend,
     pub phase: Phase,
     /// The turn it finished has not been looked at yet: unidentified, as
     /// Diablo drops an item until you identify it. Set when a turn ends,
@@ -418,6 +423,7 @@ impl Session {
             diff: None,
             loot: Loot::default(),
             runeword: None,
+            backend: Default::default(),
             phase: Phase::Idle,
             unseen: false,
             since: now,

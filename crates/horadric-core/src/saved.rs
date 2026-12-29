@@ -706,18 +706,16 @@ impl SavedSession {
                 .map(|d| d.as_secs()),
             prompts: s.prompts.open(),
             rested: !s.unsure && matches!(s.phase, Phase::Idle | Phase::Done),
-            // A live session does not say its backend. Whoever saves a
-            // local one sets it, with [`SavedSession::on`].
-            backend: Backend::Claude,
+            backend: s.backend.clone(),
         }
     }
 
-    /// The session as a paused tile.
     /// The same session, answered by `backend`.
     pub fn on(self, backend: Backend) -> Self {
         SavedSession { backend, ..self }
     }
 
+    /// The session as a paused tile.
     pub fn to_session(&self, now: SystemTime) -> Session {
         let mut s = Session::new(&self.id, &self.name, &self.cwd);
         s.title = self.title.clone();
@@ -730,6 +728,7 @@ impl SavedSession {
         s.worktree = self.worktree.clone();
         s.loot = self.loot.clone();
         s.runeword = self.runeword.clone();
+        s.backend = self.backend.clone();
         s.phase = Phase::Paused;
         s.since = now;
         s.created = self.created.map_or(now, |secs| {
@@ -1007,6 +1006,11 @@ mod tests {
         let (back, damaged) = SavedState::read(&serde_json::to_vec(&state).unwrap());
         assert!(!damaged);
         assert_eq!(back.sessions[0].backend, local);
+        // And through the tile and back, which every save site goes.
+        let tile = kept.to_session(SystemTime::now());
+        assert_eq!(tile.backend, local);
+        let again = SavedSession::from_session(&tile, kept.args.clone(), true);
+        assert_eq!(again.backend, local);
         // One that does not read is dropped with the session, never
         // turned into Claude's.
         let broken = written.replace(r#"{"local":{"server":"#, r#"{"lokal":{"server":"#);
