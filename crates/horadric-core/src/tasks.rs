@@ -280,9 +280,14 @@ pub fn after_line(note: &str) -> Option<&str> {
     (head.eq_ignore_ascii_case("after:") && !title.is_empty()).then_some(title)
 }
 
-/// The models a quest's `Model:` line may name, as Claude Code's
-/// `--model` takes them, from the cheapest up.
-pub const MODELS: [&str; 3] = ["haiku", "sonnet", "opus"];
+/// The rung below Claude's models: whatever local model the human chose.
+/// It is no name `--model` takes, so a launch reads it as "on the local
+/// backend" and never passes the word on.
+pub const LOCAL: &str = "local";
+
+/// The models a quest's `Model:` line may name, from the cheapest up:
+/// [`LOCAL`], then Claude's as Claude Code's `--model` takes them.
+pub const MODELS: [&str; 4] = [LOCAL, "haiku", "sonnet", "opus"];
 
 /// The model a `Model: <name>` notes line names, read in any case. A name
 /// outside [`MODELS`] is not one, so a typo starts the default model
@@ -2699,8 +2704,10 @@ mod tests {
     }
 
     #[test]
-    fn a_model_line_names_one_of_the_three_models() {
+    fn a_model_line_names_one_of_the_ladders_models() {
         assert_eq!(model_line("Model: haiku"), Some("haiku"));
+        assert_eq!(model_line("Model: Local"), Some(LOCAL));
+        assert_eq!(MODELS, ["local", "haiku", "sonnet", "opus"]);
         assert_eq!(model_line("model:   Opus  "), Some("opus"));
         assert_eq!(model_line("MODEL:sonnet"), Some("sonnet"));
         assert_eq!(model_line("Model: gpt-5"), None);

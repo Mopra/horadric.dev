@@ -219,7 +219,8 @@ impl Ending {
 /// One run of a quest, as its `Outcome:` line says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
-    /// The model its session was launched with: one of [`MODELS`], or
+    /// What its session was launched on: one of [`MODELS`], a full model
+    /// id, `local:<model>` as [`crate::backend::label`] writes it, or
     /// [`DEFAULT`].
     pub model: String,
     /// Whether that model was the one an escalation chose.
@@ -394,11 +395,8 @@ pub fn summary(quests: &[Task]) -> Option<String> {
          or approved where nothing lands):\n",
         runs.len()
     );
-    for model in MODELS.into_iter().chain([DEFAULT]) {
-        let these: Vec<&Run> = runs.iter().filter(|r| r.model == model).collect();
-        if these.is_empty() {
-            continue;
-        }
+    for model in summed(runs) {
+        let these: Vec<&Run> = runs.iter().filter(|r| rung(&r.model) == model).collect();
         let good = these.iter().filter(|r| r.ending.good()).count();
         out.push_str(&format!(
             "- {model}: {} runs, {}% good",
@@ -418,6 +416,34 @@ pub fn summary(quests: &[Task]) -> Option<String> {
         out.push_str(&format!("{escalated} of them ran after an escalation.\n"));
     }
     Some(out)
+}
+
+/// The name a run is counted under: its model's, with every local model
+/// as one, since which of them the server had loaded says little about
+/// how the quest was sized.
+fn rung(model: &str) -> &str {
+    match model.strip_prefix(tasks::LOCAL) {
+        Some(rest) if rest.is_empty() || rest.starts_with(':') => tasks::LOCAL,
+        _ => model,
+    }
+}
+
+/// The names `runs` are counted under: the ladder's from the cheapest up,
+/// then any other in the order first met (a full model id, say), then the
+/// default. A run is never left out for a name not known here.
+fn summed(runs: &[Run]) -> Vec<&str> {
+    let ran = |name: &str| runs.iter().any(|r| rung(&r.model) == name);
+    let mut names: Vec<&str> = MODELS.into_iter().filter(|m| ran(m)).collect();
+    for r in runs {
+        let name = rung(&r.model);
+        if name != DEFAULT && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if ran(DEFAULT) {
+        names.push(DEFAULT);
+    }
+    names
 }
 
 /// The middle value, the lower of the two middles for an even count.
@@ -452,6 +478,8 @@ mod tests {
 
     #[test]
     fn a_model_steps_one_tier_up_and_stops_at_opus() {
+        assert_eq!(up("local"), Some("haiku"));
+        assert_eq!(up("local:qwen3:14b"), None);
         assert_eq!(up("haiku"), Some("sonnet"));
         assert_eq!(up("sonnet"), Some("opus"));
         assert_eq!(up("opus"), None);
@@ -669,6 +697,38 @@ mod tests {
              - opus: 1 runs, 0% good, median 40m\n\
              - default: 1 runs, 100% good\n\
              1 of them ran after an escalation.\n"
+        );
+    }
+
+    #[test]
+    fn the_summary_counts_every_run_whatever_its_model_is_called() {
+        let log = parse(
+            "- [x] A\n  Outcome: claude-opus-5-5, 40m, green\n  \
+             Outcome: local:qwen3:14b, 12m, blocked\n\
+             - [x] B\n  Outcome: local:qwen/qwen3-coder-30b escalated, 20m, green\n  \
+             Outcome: local, 8m, green\n  Outcome: default, done\n  \
+             Outcome: haiku, 5m, green\n  Outcome: claude-opus-5-5, 60m, red\n",
+        );
+        assert_eq!(
+            summary(&log).unwrap(),
+            "How the last 7 quest runs went, by the model they ran on (good: landed green, \
+             or approved where nothing lands):\n\
+             - local: 3 runs, 66% good, median 12m\n\
+             - haiku: 1 runs, 100% good, median 5m\n\
+             - claude-opus-5-5: 2 runs, 50% good, median 40m\n\
+             - default: 1 runs, 100% good\n\
+             1 of them ran after an escalation.\n"
+        );
+        // A model that only starts with the word is its own.
+        assert_eq!(rung("localai-7b"), "localai-7b");
+    }
+
+    #[test]
+    fn a_local_quest_that_struggles_moves_to_haiku() {
+        let q = quest("  Outcome: local:qwen3:14b, 9m, blocked\n");
+        assert_eq!(
+            step(&q, "local", &Struggle::Blocked).as_deref(),
+            Some("Escalated: haiku, from local: blocked")
         );
     }
 
