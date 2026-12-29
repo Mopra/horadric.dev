@@ -10495,9 +10495,14 @@ impl App {
         let backend = self.backend_of(id);
         if let Some((server, model)) = self.cold(&backend, &own) {
             self.keep_paused(id, own);
-            if let (Some(c), Some(kept)) = (&conversation, self.paused.get_mut(id)) {
-                kept.claude_session_id = Some(c.clone());
-                kept.prompted = true;
+            if let Some(kept) = self.paused.get_mut(id) {
+                // It was running and still is to the human: quitting
+                // during the wait must not bring it back paused.
+                kept.running = true;
+                if let Some(c) = &conversation {
+                    kept.claude_session_id = Some(c.clone());
+                    kept.prompted = true;
+                }
             }
             self.warm(id, show, server, model);
             self.reconcile(true);
