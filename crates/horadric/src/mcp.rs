@@ -37,6 +37,11 @@ use horadric_hooks::{
 };
 use serde_json::{json, Value};
 
+// Windows only, as the model servers' HTTP is: a node has no stage to
+// start a Claude session that would ask.
+#[cfg(windows)]
+#[path = "mcp_ask.rs"]
+mod ask;
 #[path = "mcp_forge.rs"]
 mod forge;
 #[path = "mcp_local.rs"]
@@ -376,9 +381,9 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
                 let mode = (self.mode)();
                 self.listed.store(mode_byte(mode), Ordering::Release);
                 let takeover = cfg!(windows) && mode.unwrap_or(Mode::Ask) == Mode::Ask;
-                Ok(json!({ "tools": tool_list(takeover) }))
+                Ok(json!({ "tools": with_local_ask(tool_list(takeover)) }))
             }
-            "tools/list" => Ok(json!({ "tools": lore_tools() })),
+            "tools/list" => Ok(json!({ "tools": with_local_ask(json!(lore_tools())) })),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -415,6 +420,10 @@ impl<A: FnMut(Value) -> Result<Value, String>> Server<A> {
         let args = vouched.as_ref().unwrap_or(args);
         if let Some(answer) = (self.lore)(name, args) {
             return answer.map(|t| vec![text(t)]);
+        }
+        #[cfg(windows)]
+        if let Some(answer) = ask::call(name, args) {
+            return answer;
         }
         if let Some(answer) = forge::call(name, args, &mut self.app) {
             return answer;
@@ -1077,6 +1086,18 @@ pub(crate) fn tool_list(takeover: bool) -> Value {
         .chain(lore_tools())
         .map(|t| always_loaded(t, serves_hireling()))
         .collect::<Vec<_>>())
+}
+
+/// `list` with `local_ask` after it, where a model server is saved. Not
+/// in [`tool_list`], which stays the same on every PC: this reads a file.
+/// Not for the Hireling, which runs in no project whose files it would
+/// name.
+fn with_local_ask(mut list: Value) -> Value {
+    #[cfg(windows)]
+    if let (false, Some(all)) = (serves_hireling(), list.as_array_mut()) {
+        all.extend(ask::tools());
+    }
+    list
 }
 
 /// `tool` marked, for the Hireling, to be in front of the model from the
