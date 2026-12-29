@@ -6140,7 +6140,9 @@ impl App {
         // After the launch is recorded, so a quest's run still counts as
         // one on the default. In front, since the last flags may be a list.
         // Settings the session brought itself may name a model, and a flag
-        // would beat it.
+        // would beat it. It beats a model an organisation manages outside
+        // the settings files too, which `models_for` cannot read, so there
+        // a resume may get another model than a new session would.
         if resumes && !Setting::Model.chosen_by(&own) && !has_flag(args, "--settings") {
             let chosen = self.shared.defaults().model;
             let env = std::env::var("ANTHROPIC_MODEL").ok();

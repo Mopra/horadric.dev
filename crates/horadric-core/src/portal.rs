@@ -835,6 +835,12 @@ pub fn effective_model<'a>(
 /// resumes a conversation on the model it was saved on, and that may be
 /// one the CLI fell back to by itself, which it then never leaves, or a
 /// default the human has changed since.
+///
+/// This is the model a new session would get as far as Horadric can
+/// read it, with one exception: where an organisation manages the model
+/// outside the settings files (an admin console, MDM, a default set to
+/// override its users), a new session gets the organisation's and a
+/// resumed one gets this, since `--model` beats those.
 pub fn resumed_model<'a>(
     chosen: Option<&'a str>,
     env: Option<&'a str>,

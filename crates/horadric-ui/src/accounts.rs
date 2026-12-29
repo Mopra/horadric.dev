@@ -99,6 +99,11 @@ pub fn settings_model() -> Option<String> {
 /// settings files, in the order Claude Code lets them win: an admin's, the
 /// project's local ones, the project's, the user's. The user's are in a
 /// town's own Claude home where it has one.
+///
+/// Not all an organisation can say: settings managed from an admin
+/// console or by MDM, and an organisation's default set to override its
+/// users, are in none of these files. Where one of those names the model,
+/// what is found here is not what a new session gets.
 pub fn models_for(dir: &Path) -> (Option<String>, Option<String>) {
     let user = crate::town::home_for(dir).unwrap_or_else(crate::inventory::claude_dir);
     let files = [
