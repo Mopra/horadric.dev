@@ -4,7 +4,7 @@
 //! `docs/PORTAL.md`.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -858,6 +858,33 @@ pub fn settings_model(settings: &Value) -> Option<&str> {
     settings.get("model").and_then(Value::as_str)
 }
 
+/// The settings files a session in `dir` reads, in the order Claude Code
+/// lets them win: the admin's `managed`, the project's local ones, the
+/// project's, then the user's in `home`, the Claude home it runs with.
+pub fn settings_files(managed: &Path, dir: &Path, home: &Path) -> [PathBuf; 4] {
+    [
+        managed.to_path_buf(),
+        dir.join(".claude").join("settings.local.json"),
+        dir.join(".claude").join("settings.json"),
+        home.join("settings.json"),
+    ]
+}
+
+/// The `ANTHROPIC_MODEL` of the `env` block and the `model` that
+/// `settings` leave a session with, the files as read and in the order
+/// they win. Each is taken from the first file that names it, so the two
+/// may come from different files.
+pub fn settings_models<'a>(
+    settings: impl IntoIterator<Item = &'a Value>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let (mut env, mut model) = (None, None);
+    for s in settings {
+        env = env.or_else(|| s["env"]["ANTHROPIC_MODEL"].as_str());
+        model = model.or_else(|| settings_model(s));
+    }
+    (env, model)
+}
+
 /// The model new sessions start on, for the `sessions` message: the
 /// default picked in Horadric (`value`, null for none), the model that
 /// runs then and what chose it, and the choices a phone may pick from.
@@ -1623,6 +1650,44 @@ mod tests {
         assert_eq!(resumed_model(None, Some("x"), Some("y")), None);
         assert_eq!(resumed_model(None, None, Some("y")), Some("y"));
         assert_eq!(resumed_model(None, None, None), Some("default"));
+    }
+
+    #[test]
+    fn the_first_settings_file_to_name_a_model_wins() {
+        let files = settings_files(
+            Path::new("admin.json"),
+            Path::new("project"),
+            Path::new("town-home"),
+        );
+        let named = |p: &PathBuf| p.to_string_lossy().replace('\\', "/");
+        assert_eq!(
+            files.iter().map(named).collect::<Vec<_>>(),
+            [
+                "admin.json",
+                "project/.claude/settings.local.json",
+                "project/.claude/settings.json",
+                // A town's own Claude home in place of the user's.
+                "town-home/settings.json",
+            ]
+        );
+        let admin = json!({"env": {"ANTHROPIC_MODEL": "admin-env"}});
+        let local = json!({"model": "local", "env": {"OTHER": "x"}});
+        let project = json!({"model": "project", "env": {"ANTHROPIC_MODEL": "project-env"}});
+        let user = json!({"model": "user"});
+        assert_eq!(
+            settings_models([&admin, &local, &project, &user]),
+            (Some("admin-env"), Some("local"))
+        );
+        assert_eq!(
+            settings_models([&project, &user]),
+            (Some("project-env"), Some("project"))
+        );
+        assert_eq!(settings_models([&user]), (None, Some("user")));
+        // A file that was not there or not JSON is simply not in the list,
+        // and a model that is no string names none.
+        let odd = json!({"model": 5, "env": "no block"});
+        assert_eq!(settings_models([&odd, &user]), (None, Some("user")));
+        assert_eq!(settings_models([]), (None, None));
     }
 
     #[test]

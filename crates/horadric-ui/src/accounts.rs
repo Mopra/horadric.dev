@@ -106,20 +106,11 @@ pub fn settings_model() -> Option<String> {
 /// what is found here is not what a new session gets.
 pub fn models_for(dir: &Path) -> (Option<String>, Option<String>) {
     let user = crate::town::home_for(dir).unwrap_or_else(crate::inventory::claude_dir);
-    let files = [
-        PathBuf::from(crate::update::MANAGED_SETTINGS),
-        dir.join(".claude").join("settings.local.json"),
-        dir.join(".claude").join("settings.json"),
-        user.join("settings.json"),
-    ];
-    let (mut env, mut model) = (None, None);
-    for settings in files.iter().filter_map(|p| read_json(p).ok()) {
-        let own = settings["env"]["ANTHROPIC_MODEL"].as_str();
-        env = env.or_else(|| own.map(str::to_string));
-        let own = horadric_core::portal::settings_model(&settings);
-        model = model.or_else(|| own.map(str::to_string));
-    }
-    (env, model)
+    let managed = Path::new(crate::update::MANAGED_SETTINGS);
+    let files = horadric_core::portal::settings_files(managed, dir, &user);
+    let read: Vec<Value> = files.iter().filter_map(|p| read_json(p).ok()).collect();
+    let (env, model) = horadric_core::portal::settings_models(&read);
+    (env.map(str::to_string), model.map(str::to_string))
 }
 
 fn read_json(path: &Path) -> io::Result<Value> {
