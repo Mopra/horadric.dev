@@ -411,7 +411,8 @@ pub enum Block {
 enum Sent {
     Initialize,
     Mode,
-    Model,
+    /// With what the human picked, when it was their pick.
+    Model(Option<String>),
     Context,
     StopTask,
     McpStatus,
@@ -429,6 +430,9 @@ pub struct Folio {
     pub blocks: Vec<Block>,
     pub session_id: Option<String>,
     pub model: Option<String>,
+    /// What the human last picked here, once the CLI took it. The model
+    /// itself does not tell: the CLI moves a session to another on its own.
+    pub picked: Option<String>,
     /// True from a prompt until that turn's `result`.
     pub busy: bool,
     /// What `system/init` and `initialize` said, latest wins.
@@ -887,7 +891,7 @@ impl Folio {
                         Sent::Initialize
                     }
                     "set_permission_mode" => Sent::Mode,
-                    "set_model" => Sent::Model,
+                    "set_model" => Sent::Model(None),
                     "get_context_usage" => Sent::Context,
                     "stop_task" => Sent::StopTask,
                     "rewind_files" => Sent::RewindFiles,
@@ -1253,7 +1257,17 @@ impl Folio {
     /// `set_model`, such as `sonnet`, `opus` or `default`: the line to
     /// write. The answer sets [`Folio::model`] to the model id it became.
     pub fn set_model(&mut self, model: &str) -> String {
-        let id = self.request(Sent::Model);
+        self.ask_model(model, None)
+    }
+
+    /// [`Folio::set_model`] by the human for this session, so the answer
+    /// sets [`Folio::picked`] too.
+    pub fn pick_model(&mut self, model: &str) -> String {
+        self.ask_model(model, Some(model.to_string()))
+    }
+
+    fn ask_model(&mut self, model: &str, picked: Option<String>) -> String {
+        let id = self.request(Sent::Model(picked));
         control_request_line(&id, "set_model", serde_json::json!({"model": model}))
     }
 
@@ -1838,7 +1852,8 @@ impl Folio {
                 };
                 self.info.permission_mode = m.to_string();
             }
-            Sent::Model => {
+            Sent::Model(picked) => {
+                self.picked = picked.or(self.picked.take());
                 let Some(m) = body["model"].as_str() else {
                     return false;
                 };
@@ -3907,6 +3922,26 @@ mod tests {
             .any(|n| matches!(n, Notice::CommandOutput(t) if t.contains("sonnet"))));
         // The responses to requests not ours (c4, c5) show nothing.
         assert!(!notices(&f).iter().any(|n| matches!(n, Notice::Refused(_))));
+    }
+
+    #[test]
+    fn only_a_pick_of_the_humans_that_was_taken_is_kept() {
+        let mut f = Folio::new();
+        let took = |id: Value, model: &str| {
+            serde_json::json!({"type": "control_response", "response": {
+                "subtype": "success", "request_id": id, "response": {"model": model}}})
+            .to_string()
+        };
+        let id = request_id(&f.set_model("opus"));
+        f.feed(&took(id, "claude-opus-5-5"));
+        assert_eq!(f.picked, None);
+        let id = request_id(&f.pick_model("sonnet"));
+        assert_eq!(f.picked, None);
+        f.feed(&took(id, "claude-sonnet-5-5"));
+        assert_eq!(f.picked.as_deref(), Some("sonnet"));
+        let id = request_id(&f.pick_model("nope"));
+        f.feed(&control_error(id.as_str().unwrap(), "Unknown model"));
+        assert_eq!(f.picked.as_deref(), Some("sonnet"));
     }
 
     #[test]

@@ -6069,7 +6069,9 @@ impl App {
             self.record_agent_launch(id, "other");
             return Vec::new();
         }
-        let start = self.claude_start(id, program, args, cwd);
+        let resumes = ["--resume", "-r", "--continue", "-c"];
+        let resumes = resumes.iter().any(|f| has_flag(args, f));
+        let start = self.claude_start(id, program, args, cwd, resumes);
         let mut extra = start.flags;
         if let Some(prompt) = start.prompt {
             // Last, since the prompt is positional. `cmd.exe` ends a
@@ -6089,13 +6091,16 @@ impl App {
     /// status line and a quest's lean connectors in `--settings`, the
     /// tools for the project's browser pane, what [`App::task_args`] tells
     /// it, and the town's projects. The first prompt is taken out of
-    /// `tasks.prompts`, so it is sent once.
+    /// `tasks.prompts`, so it is sent once. One that `resumes` is told its
+    /// model even where a new one would not be, see
+    /// [`horadric_core::portal::resumed_model`].
     fn claude_start(
         &mut self,
         id: &str,
         program: &Path,
         args: &[String],
         cwd: &Path,
+        resumes: bool,
     ) -> ClaudeStart {
         let bypass = self.bypasses_prompts(id);
         // The quest's model counts as the session's own choice, so the
@@ -6132,6 +6137,23 @@ impl App {
             extra.extend(self.task_args(id, program, cwd));
         }
         self.record_launch(id, args, &extra);
+        // After the launch is recorded, so a quest's run still counts as
+        // one on the default. In front, since the last flags may be a list.
+        // Settings the session brought itself may name a model, and a flag
+        // would beat it.
+        if resumes && !Setting::Model.chosen_by(&own) && !has_flag(args, "--settings") {
+            let chosen = self.shared.defaults().model;
+            let env = std::env::var("ANTHROPIC_MODEL").ok();
+            let (settings_env, settings) = crate::accounts::models_for(cwd);
+            let model = horadric_core::portal::resumed_model(
+                chosen.as_deref(),
+                env.as_deref().or(settings_env.as_deref()),
+                settings.as_deref(),
+            );
+            if let Some(m) = model {
+                extra.insert(0, format!("--model={m}"));
+            }
+        }
         ClaudeStart {
             flags: extra,
             prompt: self.tasks.prompts.remove(id),
@@ -9484,7 +9506,7 @@ impl App {
         let key = self.project_of(id).unwrap_or_default();
         let claude = horadric_pty::headless::claude_exe();
         let program = (claude.clone()).unwrap_or_else(|| PathBuf::from("claude.exe"));
-        let start = self.claude_start(id, &program, &own, &dir);
+        let start = self.claude_start(id, &program, &own, &dir, resume.is_some());
         let mut all = start.flags;
         all.extend(own.iter().cloned());
         // Those three are told what to do and with which tools, not to hand
@@ -9714,6 +9736,9 @@ impl App {
             s.card_asks(tool, input, SystemTime::now());
         }
         drop(r);
+        if let (Some(model), Some(own)) = (&state.picked, self.folio_args.get_mut(id)) {
+            *own = horadric_core::usage::with_pick(own, model);
+        }
         if state.gone {
             self.folio_gone(id);
         }

@@ -830,6 +830,23 @@ pub fn effective_model<'a>(
     (None, ModelFrom::Claude)
 }
 
+/// The `--model` a session that chose none itself is resumed with, None
+/// where what it starts with says it already. Without one Claude Code
+/// resumes a conversation on the model it was saved on, and that may be
+/// one the CLI fell back to by itself, which it then never leaves, or a
+/// default the human has changed since.
+pub fn resumed_model<'a>(
+    chosen: Option<&'a str>,
+    env: Option<&'a str>,
+    settings: Option<&'a str>,
+) -> Option<&'a str> {
+    match effective_model(chosen, env, settings) {
+        (_, ModelFrom::Horadric | ModelFrom::Env) => None,
+        (model, ModelFrom::Settings) => model,
+        (_, ModelFrom::Claude) => Some("default"),
+    }
+}
+
 /// The `model` key of Claude Code's `settings.json`, as read.
 pub fn settings_model(settings: &Value) -> Option<&str> {
     settings.get("model").and_then(Value::as_str)
@@ -1590,6 +1607,16 @@ mod tests {
         assert_eq!(entry["name"], "Opus 5.5");
         assert_eq!(entry["from"], "settings");
         assert!(entry["value"].is_null());
+    }
+
+    #[test]
+    fn a_resumed_session_is_told_the_model_a_new_one_would_get() {
+        // Horadric's default is a flag already, and the variable beats
+        // the saved model by itself.
+        assert_eq!(resumed_model(Some("opus"), None, Some("y")), None);
+        assert_eq!(resumed_model(None, Some("x"), Some("y")), None);
+        assert_eq!(resumed_model(None, None, Some("y")), Some("y"));
+        assert_eq!(resumed_model(None, None, None), Some("default"));
     }
 
     #[test]

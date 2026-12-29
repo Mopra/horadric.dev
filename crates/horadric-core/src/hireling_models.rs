@@ -72,18 +72,7 @@ pub fn choices_keeping(
 /// `args` with its `--model` set to `model`, in the `--model=` form, and
 /// any other model flag taken out.
 fn with_model(args: Vec<String>, model: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len() + 1);
-    let mut it = args.into_iter();
-    while let Some(a) = it.next() {
-        if a == "--model" {
-            it.next();
-            continue;
-        }
-        if a.starts_with("--model=") {
-            continue;
-        }
-        out.push(a);
-    }
+    let mut out = crate::usage::without_model(&args);
     out.insert(0, format!("--model={model}"));
     out
 }
