@@ -173,6 +173,65 @@ pub fn moved_line(to: &Backend, label: &str) -> String {
     }
 }
 
+/// Whether `model` names one model, where an alias such as `opus` or
+/// `default` is the CLI's to turn into one. Claude's ids carry their
+/// version, a model server's names are the models themselves.
+pub fn is_resolved(backend: &Backend, model: &str) -> bool {
+    backend.is_local() || bare(model).chars().any(|c| c.is_ascii_digit())
+}
+
+/// A model's id without what says how it is run: the context in
+/// brackets, as in `[1m]`.
+fn bare(model: &str) -> &str {
+    model.split('[').next().unwrap_or(model).trim()
+}
+
+/// Whether two ids on `backend` name the same model. A wider context
+/// is the same model, and so is a dated snapshot of it, since the CLI
+/// names a model with its date in one place and without it in another.
+/// On a model server the copy Horadric made is the model it was made
+/// from.
+pub fn same_model(backend: &Backend, a: &str, b: &str) -> bool {
+    if backend.is_local() {
+        return local_llm::shown_name(bare(a)) == local_llm::shown_name(bare(b));
+    }
+    undated(bare(a)).eq_ignore_ascii_case(undated(bare(b)))
+}
+
+/// `claude-sonnet-4-5-20250929` without its date.
+fn undated(id: &str) -> &str {
+    match id.rsplit_once('-') {
+        Some((rest, date)) if date.len() == 8 && date.chars().all(|c| c.is_ascii_digit()) => rest,
+        _ => id,
+    }
+}
+
+/// What a resumed session says once, when it came back on `now` and
+/// last ran on `before`: None when that is the same model, when no model
+/// was kept, when either is an alias that cannot be told apart from an
+/// id, and when the human `picked` the model, which they know of.
+pub fn resumed_line(
+    before: Option<&str>,
+    now: &str,
+    picked: bool,
+    backend: &Backend,
+) -> Option<String> {
+    let before = before?;
+    let known = is_resolved(backend, before) && is_resolved(backend, now);
+    if picked || !known || same_model(backend, before, now) {
+        return None;
+    }
+    let name = |m: &str| match backend.is_local() {
+        true => local_llm::shown_name(bare(m)),
+        false => crate::usage::pretty_id(m),
+    };
+    Some(format!(
+        "Resumed on {}. This conversation last ran on {}.",
+        name(now),
+        name(before)
+    ))
+}
+
 /// Why opening something from a History menu may send a conversation
 /// held on a model server to Anthropic, which the human is asked about
 /// first.
@@ -229,6 +288,51 @@ pub fn shown(backend: &Backend, model: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resume_on_another_model_is_said_and_the_same_model_is_not() {
+        let claude = Backend::Claude;
+        let line = |before, now, picked| resumed_line(before, now, picked, &claude);
+        assert_eq!(
+            line(Some("claude-sonnet-5-5"), "claude-opus-5-5", false).as_deref(),
+            Some("Resumed on Opus 5.5. This conversation last ran on Sonnet 5.5.")
+        );
+        assert_eq!(line(Some("claude-opus-5-5"), "claude-opus-5-5", false), None);
+        // A wider context is the same model, either way round.
+        assert_eq!(line(Some("claude-opus-5-5"), "claude-opus-5-5[1m]", false), None);
+        assert_eq!(line(Some("claude-opus-5-5[1m]"), "claude-opus-5-5", false), None);
+        // So is its dated snapshot.
+        assert_eq!(
+            line(Some("claude-sonnet-4-5-20250929"), "claude-sonnet-4-5", false),
+            None
+        );
+        // Another version of the family is another model.
+        assert!(line(Some("claude-opus-5-1"), "claude-opus-5-5[1m]", false).is_some());
+        // Nothing kept, as for a session from before it was: no word.
+        assert_eq!(line(None, "claude-opus-5-5", false), None);
+        // An alias names no one model, so nothing can be said of it.
+        assert_eq!(line(Some("opus"), "claude-sonnet-5-5", false), None);
+        assert_eq!(line(Some("claude-sonnet-5-5"), "default", false), None);
+        assert_eq!(line(Some("opus[1m]"), "claude-opus-5-5", false), None);
+        // The human's own pick is no news to them.
+        assert_eq!(line(Some("claude-sonnet-5-5"), "claude-opus-5-5", true), None);
+    }
+
+    #[test]
+    fn a_model_servers_resume_goes_by_the_name_the_human_picked() {
+        let local = Backend::Local {
+            server: "http://localhost:11434".into(),
+        };
+        let line = |before, now| resumed_line(Some(before), now, false, &local);
+        // The copy Horadric made is the model it was made from.
+        assert_eq!(line("qwen3:14b", "qwen3:14b-hd64k"), None);
+        assert_eq!(
+            line("qwen3:14b-hd64k", "gemma3:27b-hd64k").as_deref(),
+            Some("Resumed on gemma3:27b. This conversation last ran on qwen3:14b.")
+        );
+        // A name without a number is still a model there.
+        assert!(line("coder", "llama").is_some());
+    }
 
     #[test]
     fn a_history_pick_that_may_leave_says_where_it_goes() {

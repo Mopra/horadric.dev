@@ -515,6 +515,7 @@ pub(super) fn adopt(
         created: None,
         prompts: Vec::new(),
         rested: false,
+        last_model: None,
     };
     {
         let mut n = lock(node);

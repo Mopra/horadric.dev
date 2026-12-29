@@ -669,6 +669,10 @@ pub struct SavedSession {
     /// there was a choice and one written now read the same.
     #[serde(default, skip_serializing_if = "Backend::is_claude")]
     pub backend: Backend,
+    /// The model it last ran on, see [`Session::last_model`]. None in a
+    /// file from before it was kept, and until the agent has named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model: Option<String>,
 }
 
 fn is_default(loot: &Loot) -> bool {
@@ -707,6 +711,7 @@ impl SavedSession {
             prompts: s.prompts.open(),
             rested: !s.unsure && matches!(s.phase, Phase::Idle | Phase::Done),
             backend: s.backend.clone(),
+            last_model: s.last_model.clone(),
         }
     }
 
@@ -729,6 +734,7 @@ impl SavedSession {
         s.loot = self.loot.clone();
         s.runeword = self.runeword.clone();
         s.backend = self.backend.clone();
+        s.last_model = self.last_model.clone();
         s.phase = Phase::Paused;
         s.since = now;
         s.created = self.created.map_or(now, |secs| {
@@ -971,7 +977,28 @@ mod tests {
             prompts: Vec::new(),
             rested: false,
             backend: Backend::Claude,
+            last_model: None,
         }
+    }
+
+    #[test]
+    fn the_last_model_is_kept_and_an_older_file_reads_without_one() {
+        let none = saved(&[], true);
+        let written = serde_json::to_string(&none).unwrap();
+        assert!(!written.contains("last_model"));
+        let read: SavedSession = serde_json::from_str(&written).unwrap();
+        assert_eq!(read.last_model, None);
+        let kept = SavedSession {
+            last_model: Some("claude-opus-5-5[1m]".into()),
+            ..none
+        };
+        let read: SavedSession =
+            serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+        // Through a paused tile and back, as a pause and a save take it.
+        let tile = read.to_session(SystemTime::now());
+        assert_eq!(tile.last_model.as_deref(), Some("claude-opus-5-5[1m]"));
+        let again = SavedSession::from_session(&tile, Vec::new(), false);
+        assert_eq!(again.last_model, kept.last_model);
     }
 
     #[test]

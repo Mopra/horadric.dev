@@ -94,6 +94,7 @@ mod tests {
                 prompts: Vec::new(),
                 rested: false,
                 backend: Default::default(),
+                last_model: None,
             },
             project: project.into(),
             at: 0,

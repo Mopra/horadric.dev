@@ -1064,6 +1064,8 @@ impl App {
             created: None,
             prompts: Vec::new(),
             rested: false,
+            // The model it ran on there says nothing of this machine's.
+            last_model: None,
         };
         // No one may be at this PC to answer Claude Code's trust prompt
         // for a folder it has never seen.

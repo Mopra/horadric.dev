@@ -316,6 +316,7 @@ impl Chat {
             }),
             ask: self.folio.first_ask(),
             model: self.folio.model.clone(),
+            reported: self.folio.reported.clone(),
             picked: self.folio.picked.clone(),
             context: (self.folio.context.as_ref()).map(|c| (c.used, c.limit)),
             title: self.folio.title.clone(),
@@ -933,6 +934,16 @@ pub fn broadcast(key: &str, text: &str) -> usize {
         redraw(id);
     }
     went.len()
+}
+
+/// Writes `text` into session `id`'s conversation as a notice, where it
+/// stays to be read. False when the chat is not there to take it.
+pub fn note(id: &str, text: &str) -> bool {
+    let told = with(id, |c| c.folio.note(text)).is_some();
+    if told {
+        redraw(id);
+    }
+    told
 }
 
 /// Says `text` above session `id`'s composer.

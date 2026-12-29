@@ -473,6 +473,10 @@ pub struct Folio {
     pub blocks: Vec<Block>,
     pub session_id: Option<String>,
     pub model: Option<String>,
+    /// The model the CLI itself named, in `init` or a switch's answer.
+    /// `model` may come from a reply in the history before that, which
+    /// is what the conversation ran on once and not what it runs on now.
+    pub reported: Option<String>,
     /// What the human last picked here, once the CLI took it. The model
     /// itself does not tell: the CLI moves a session to another on its own.
     pub picked: Option<String>,
@@ -1676,6 +1680,9 @@ impl Folio {
                     || mode != self.info.permission_mode;
                 self.session_id = id.or(self.session_id.take());
                 self.model = model.or(self.model.take());
+                if v["model"].is_string() {
+                    self.reported = self.model.clone();
+                }
                 changed
             }
             "status" => {
@@ -1919,6 +1926,7 @@ impl Folio {
                     return false;
                 };
                 self.model = Some(m.to_string());
+                self.reported = self.model.clone();
             }
             Sent::Context => self.context = Some(ContextUsage::from_response(body)),
             Sent::Initialize => {

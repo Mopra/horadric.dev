@@ -74,6 +74,9 @@ pub struct State {
     /// The model, and the context's tokens used of its window after the
     /// last turn: a headless CLI runs no status line to tell the tile.
     pub model: Option<String>,
+    /// The model the running CLI itself named, where `model` may be what
+    /// a reply in the history ran on.
+    pub reported: Option<String>,
     /// The model the human picked in this chat, kept for its next start.
     pub picked: Option<String>,
     pub context: Option<(u64, u64)>,
@@ -266,6 +269,7 @@ mod tests {
             failed: None,
             ask: None,
             model: None,
+            reported: None,
             picked: None,
             context: None,
             title: None,

@@ -6195,6 +6195,21 @@ impl App {
             return Ok(());
         };
         self.carry_later.remove(id);
+        // A conversation carried on is started with the model a new
+        // session would get, so it may come back on another than it last
+        // ran on: it says so once it names its model. Not one the human
+        // just moved to another backend, which says where it is now.
+        let carries = saved.prompted
+            && saved.claude_session_id.is_some()
+            && !saved.shell
+            && saved.ssh.is_none();
+        if carries && !self.moved.contains_key(id) {
+            if let Ok(mut r) = self.shared.registry.lock() {
+                if let Some(s) = r.get_mut(id) {
+                    s.await_model();
+                }
+            }
+        }
         // A console that crashed may still show its last screen. The resumed
         // one takes its pane's place.
         self.consoles.remove(id);
@@ -10520,6 +10535,11 @@ impl App {
         if let Some(status) = state.status() {
             session.status = Some(status);
         }
+        // Once the human picked a model in this run, what the CLI names
+        // is their choice and no news of the resume.
+        if let Some(model) = &state.reported {
+            session.hear_model(model, state.picked.is_some());
+        }
         let resync = state.live && self.resync.remove(id);
         let event = state.event(&session.phase, session.waits_on.as_deref(), resync);
         if let Some(event) = event {
@@ -10535,7 +10555,40 @@ impl App {
         if state.gone {
             self.folio_gone(id);
         }
+        self.tell_model_moves();
         self.reconcile(false);
+    }
+
+    /// Tells the human, once, of each session a resume brought back on
+    /// another model than it last ran on: a chat in its conversation,
+    /// where it stays to be read, a terminal in a toast whose click
+    /// shows it.
+    fn tell_model_moves(&mut self) {
+        let moved: Vec<(String, String, String)> = match self.shared.registry.lock() {
+            Ok(mut r) => {
+                let ids: Vec<String> = (r.all())
+                    .filter(|s| s.model_moved.is_some())
+                    .map(|s| s.id.clone())
+                    .collect();
+                (ids.into_iter())
+                    .filter_map(|id| {
+                        let s = r.get_mut(&id)?;
+                        Some((id, s.label().to_string(), s.model_moved.take()?))
+                    })
+                    .collect()
+            }
+            Err(_) => return,
+        };
+        for (id, name, line) in moved {
+            if self.folios.contains_key(&id) && crate::folio::note(&id, &line) {
+                continue;
+            }
+            self.alert_for = Some(id);
+            self.tasks.merge_for = None;
+            self.tasks.ship_for = None;
+            self.update_click = false;
+            self.toasts.show(Kind::Info, &name, &line);
+        }
     }
 
     /// A Folio whose claude.exe ended on its own pauses, as a terminal that
@@ -11558,6 +11611,7 @@ impl App {
         self.sync_discord();
         self.identify();
         self.announce();
+        self.tell_model_moves();
         self.journal_phases();
     }
 

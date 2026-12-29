@@ -274,6 +274,9 @@ pub fn told(msg: &Value) -> Vec<Told> {
 pub struct Status {
     /// The model's name as Claude Code shows it, "Opus 5.5".
     pub model: Option<String>,
+    /// The model's id, `claude-opus-5-5`, which says which model it is
+    /// where two share a name.
+    pub model_id: Option<String>,
     /// How full the context window is, in percent.
     pub context: Option<f32>,
     pub limits: Limits,
@@ -301,6 +304,11 @@ impl Status {
             model: v
                 .pointer("/model/display_name")
                 .and_then(Value::as_str)
+                .map(str::to_string),
+            model_id: v
+                .pointer("/model/id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
                 .map(str::to_string),
             context: v
                 .pointer("/context_window/used_percentage")

@@ -373,6 +373,20 @@ pub struct Session {
     /// the model before that.
     #[serde(skip)]
     pub model: Option<String>,
+    /// The id of the model the agent last said it runs on, in its status
+    /// line, its stream or a switch. Unlike `model` it outlives the
+    /// process and is saved, so a resume can tell that the conversation
+    /// came back on another.
+    #[serde(skip)]
+    pub last_model: Option<String>,
+    /// What `last_model` was when the conversation was resumed, until the
+    /// agent names its model again. See [`Session::await_model`].
+    #[serde(skip)]
+    pub resumed_from: Option<String>,
+    /// The line that says a resume changed the model, until the app has
+    /// shown it.
+    #[serde(skip)]
+    pub model_moved: Option<String>,
     /// Set while Claude Code rewrites its context, which can take a minute
     /// in which no other hook speaks. See [`Session::is_compacting`].
     #[serde(skip)]
@@ -472,6 +486,9 @@ impl Session {
             round: None,
             tasks: Tasks::default(),
             model: None,
+            last_model: None,
+            resumed_from: None,
+            model_moved: None,
             compacting: false,
             safeguard: None,
             prompts: Prompts::default(),
@@ -575,6 +592,33 @@ impl Session {
             _ if self.renamed => &self.name,
             Some(t) if t.custom || self.name_is_default() => &t.text,
             _ => &self.name,
+        }
+    }
+
+    /// The conversation is being resumed: the next model the agent names
+    /// is held against the one it last ran on. A resume passes the model
+    /// a new session would get, so an old conversation can come back on
+    /// another, a costlier one too, and the human is told once.
+    pub fn await_model(&mut self) {
+        self.resumed_from = self.last_model.clone();
+        self.model_moved = None;
+    }
+
+    /// The agent named the model it runs on, `picked` when the human
+    /// chose it here. Keeps it as the last one, and leaves the line for a
+    /// resume that changed it in [`Session::model_moved`].
+    pub fn hear_model(&mut self, id: &str, picked: bool) {
+        use crate::folio::models::{is_resolved, resumed_line};
+        let resolved = is_resolved(&self.backend, id);
+        // An alias says nothing of which model answers. The id follows.
+        if !(resolved || picked) {
+            return;
+        }
+        if let Some(before) = self.resumed_from.take() {
+            self.model_moved = resumed_line(Some(&before), id, picked, &self.backend);
+        }
+        if resolved && self.last_model.as_deref() != Some(id) {
+            self.last_model = Some(id.to_string());
         }
     }
 
@@ -690,6 +734,10 @@ impl Session {
             }
             HookEvent::STATUS => {
                 self.status = event.status.clone();
+                let id = (self.status.as_ref()).and_then(|s| s.model_id.clone());
+                if let Some(id) = id {
+                    self.hear_model(&id, false);
+                }
                 None
             }
             "SessionStart" => match event.source.as_deref() {
@@ -774,6 +822,9 @@ impl Session {
             "PostModelSwitch" => {
                 if let Some(to) = event.to_model.as_deref().filter(|m| !m.is_empty()) {
                     self.model = Some(to.to_string());
+                    // A switch is the human's `/model`, never the resume's
+                    // doing, so it is not what a resume is told about.
+                    self.hear_model(to, true);
                     if let Some(status) = &mut self.status {
                         status.model = Some(match self.backend.is_local() {
                             true => crate::local_llm::shown_name(to),
@@ -1749,6 +1800,44 @@ mod tests {
         assert_eq!(s.tasks.line().as_deref(), Some("3 of 3 tasks"));
         s.apply(&ev("UserPromptSubmit"), now());
         assert_eq!(s.tasks.line(), None);
+    }
+
+    #[test]
+    fn a_resume_on_another_model_leaves_its_line_once() {
+        let said = |id: &str| {
+            let mut e = ev(HookEvent::STATUS);
+            e.session_id.clear();
+            e.status = Some(Status {
+                model_id: Some(id.into()),
+                ..Status::default()
+            });
+            e
+        };
+        let mut s = Session::new("g1", "x", "");
+        // Nothing kept, nothing to hold the resume against.
+        s.await_model();
+        s.apply(&said("claude-sonnet-5-5"), now());
+        assert_eq!(s.model_moved, None);
+        assert_eq!(s.last_model.as_deref(), Some("claude-sonnet-5-5"));
+        // A pause keeps it, and the resume comes back on another.
+        s.apply(&ev(HookEvent::PAUSE), now());
+        s.await_model();
+        s.apply(&said("claude-opus-5-5[1m]"), now());
+        assert_eq!(
+            s.model_moved.take().as_deref(),
+            Some("Resumed on Opus 5.5. This conversation last ran on Sonnet 5.5.")
+        );
+        // Said once: a later switch in the same run is the human's.
+        s.apply(&said("claude-haiku-5-5"), now());
+        assert_eq!(s.model_moved, None);
+        assert_eq!(s.last_model.as_deref(), Some("claude-haiku-5-5"));
+        // A `/model` typed before the resumed session named its own is
+        // the human's pick, and an alias is not kept as the last model.
+        s.await_model();
+        s.apply(&hook(r#"{"session_id":"c1","hook_event_name":"PostModelSwitch","from_model":"claude-haiku-5-5","to_model":"opus","source":"command"}"#), now());
+        s.apply(&said("claude-opus-5-5"), now());
+        assert_eq!(s.model_moved, None);
+        assert_eq!(s.last_model.as_deref(), Some("claude-opus-5-5"));
     }
 
     #[test]
