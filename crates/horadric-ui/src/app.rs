@@ -11896,6 +11896,7 @@ impl App {
 
     /// Clicks and drags collected by the window procedures.
     fn apply_input(&mut self) {
+        web::close_shut();
         // The Forge's threads wake the app with this message too.
         crate::forge::drain();
         for (key, file) in crate::forge::take_written() {

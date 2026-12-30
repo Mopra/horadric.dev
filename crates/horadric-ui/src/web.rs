@@ -838,6 +838,8 @@ pub fn shutdown() {
     for tab in webs.into_values().flat_map(|w| w.tabs) {
         end(tab);
     }
+    // The message loop that would have closed them has ended.
+    close_shut();
     ENV.with(|e| *e.borrow_mut() = Env::None);
 }
 
@@ -859,11 +861,39 @@ fn end(tab: Tab) {
         }
     }
     if let Some(c) = tab.controller {
-        let _ = unsafe { c.Close() };
+        shut(c);
     }
     CONTEXTS.with(|c| c.borrow_mut().remove(&tab.id));
     fail(tab.calls, "the tab closed before the call was answered");
     settle(tab.waiting, tab.loading);
+}
+
+thread_local! {
+    /// WebViews let go of and not closed yet, see [`shut`].
+    static SHUT: RefCell<Vec<ICoreWebView2Controller>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Lets go of a WebView, closed once the message loop gets to it: many
+/// closes start inside a callback of the page's own, and WebView2 goes on
+/// using the page when that returns, so closing it there crashes the app.
+/// Parked until then, since the pane it is in may be destroyed first.
+fn shut(c: ICoreWebView2Controller) {
+    unsafe {
+        let _ = c.SetIsVisible(false);
+        let _ = c.SetParentWindow(park_hwnd());
+    }
+    SHUT.with(|s| s.borrow_mut().push(c));
+    app::wake();
+}
+
+/// Closes what [`shut`] let go of. Only for the message loop, never from
+/// a WebView2 callback.
+pub fn close_shut() {
+    // Taken first: closing may pump messages and come back here.
+    let gone = SHUT.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    for c in gone {
+        let _ = unsafe { c.Close() };
+    }
 }
 
 thread_local! {
@@ -1504,9 +1534,7 @@ pub fn rebuild() {
     for helper in helpers.into_values() {
         match helper {
             Helper::Making(waiting) => waiting.into_iter().for_each(|f| f(None)),
-            Helper::Ready(c) => {
-                let _ = unsafe { c.Close() };
-            }
+            Helper::Ready(c) => shut(c),
         }
     }
     let again = REBUILT.with(|r| may_rebuild(&mut r.borrow_mut(), Instant::now()));
@@ -2340,7 +2368,7 @@ fn ready(key: &str, id: u64, controller: ICoreWebView2Controller) {
         ))
     });
     let Some((pane, shown, pending, opener, focus)) = state else {
-        let _ = unsafe { controller.Close() };
+        shut(controller);
         return;
     };
     unsafe {
@@ -3034,7 +3062,7 @@ fn drop_helper(profile: &str) {
         }
     });
     if let Some(Helper::Ready(c)) = gone {
-        let _ = unsafe { c.Close() };
+        shut(c);
     }
 }
 
