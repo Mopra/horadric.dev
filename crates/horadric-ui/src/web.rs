@@ -838,6 +838,12 @@ pub fn shutdown() {
     for tab in webs.into_values().flat_map(|w| w.tabs) {
         end(tab);
     }
+    let helpers = HELPERS.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    for helper in helpers.into_values() {
+        if let Helper::Ready(c) = helper {
+            shut(c);
+        }
+    }
     // The message loop that would have closed them has ended.
     close_shut();
     ENV.with(|e| *e.borrow_mut() = Env::None);
@@ -2348,6 +2354,8 @@ fn lost(key: &str, id: u64) {
 /// open what was asked for, and hear its title and address change.
 fn ready(key: &str, id: u64, controller: ICoreWebView2Controller) {
     let Ok(view) = (unsafe { controller.CoreWebView2() }) else {
+        shut(controller);
+        lost(key, id);
         return;
     };
     let state = WEBS.with(|w| {
@@ -2554,13 +2562,9 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
     let owned = key.to_string();
     let popup = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
         let Some(args) = args else { return Ok(()) };
-        let deferral = unsafe { args.GetDeferral()? };
-        let mut tab = Tab::new(None);
-        tab.opener = Some((args, deferral));
-        tab.from = Some(id);
         // A popup its agent just clicked open is where the agent goes on,
         // and it comes up where its opener is: in front, or behind.
-        let front = WEBS.with(|w| {
+        let found = WEBS.with(|w| {
             let mut w = w.borrow_mut();
             let web = w.get_mut(&owned)?;
             let front = web.tab().is_some_and(|t| t.id == id);
@@ -2568,12 +2572,20 @@ fn listen(key: &str, id: u64, view: &ICoreWebView2) {
             let agents = opener
                 .called
                 .is_some_and(|at| at.elapsed() < POPUP_AFTER_CALL);
-            if agents {
-                tab.driver = opener.driver.take();
-            }
-            Some(front)
+            let driver = if agents { opener.driver.take() } else { None };
+            Some((front, driver))
         });
-        add_tab(&owned, tab, front.unwrap_or(true));
+        // A tab in the `shut` queue still runs its page: a popup of its
+        // would come up over what the user went on to.
+        let Some((front, driver)) = found else {
+            return unsafe { args.SetHandled(true) };
+        };
+        let deferral = unsafe { args.GetDeferral()? };
+        let mut tab = Tab::new(None);
+        tab.opener = Some((args, deferral));
+        tab.from = Some(id);
+        tab.driver = driver;
+        add_tab(&owned, tab, front);
         Ok(())
     }));
     // A page closing itself, a login popup done, closes its tab. Named by
@@ -3099,8 +3111,12 @@ pub fn delete_profile(profile: &str) {
         if let Err(e) = deleted {
             eprintln!("horadric: cannot delete browser profile {name}: {e}");
         }
-        // Deleting closes its WebViews, the helper's too.
-        HELPERS.with(|h| h.borrow_mut().remove(&name));
+        // Deleting closes its WebViews, but this may be the helper's own
+        // creation callback, which must not drop the last hold on it.
+        let gone = HELPERS.with(|h| h.borrow_mut().remove(&name));
+        if let Some(Helper::Ready(c)) = gone {
+            shut(c);
+        }
     });
 }
 
